@@ -3,7 +3,8 @@
 //    running on the exact same Pi-independent core (GBK/UTF-8 read/outline/ranges/edit/apply_patch/grep/check/fix/undo).
 // 2. `preferSourceOverUtf8: true` defense against short GBK files accidentally forming valid UTF-8 byte sequences.
 // 3. `enpin install-hook` (real Git pre-commit gate) and `enpin mcp-config` CLI helpers.
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as patchCore from "../src/edit/apply-patch-core";
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -1018,7 +1019,7 @@ describe("MCP 0.3.1 seven-tool surface, hidden legacy aliases, and unchanged pro
           name: toolName("fix"),
           arguments: { action: "undo", target: "app.c" },
         });
-        expect(f.result.isError).toBeUndefined();
+        expect(f.result.isError, JSON.stringify(f.result.content)).toBeUndefined();
         expect(f.result.structuredContent).toMatchObject({ ok: true, action: "undo", applied: true });
         expect(iconv.decode(readFileSync(path.join(dir, "app.c")), "GBK")).toContain("int v = 2;\r\n");
       } finally {
@@ -1078,7 +1079,7 @@ describe("MCP 0.3.1 seven-tool surface, hidden legacy aliases, and unchanged pro
     expect((symMiss?.result as any).content[0].text).not.toContain("enpin_grep");
 
     // A reportable INTERNAL fault on `patch` must still record `operation: "apply_patch"` in diagnostics.
-    writeFileSync(path.join(dir, "blocker"), "not a directory\n");
+    const failure = vi.spyOn(patchCore, "executeApplyPatch").mockRejectedValueOnce(new Error("Injected patch failure"));
     const faultRes = await handleRequest({
       jsonrpc: "2.0",
       id: "patch-fault",
@@ -1094,7 +1095,7 @@ describe("MCP 0.3.1 seven-tool surface, hidden legacy aliases, and unchanged pro
           ].join("\n"),
         },
       },
-    });
+    }).finally(() => failure.mockRestore());
     expect((faultRes?.result as any).isError).toBe(true);
     expect((faultRes?.result as any).structuredContent.error.code).toBe("INTERNAL");
     await rec.flush();
