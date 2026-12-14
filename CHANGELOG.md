@@ -26,6 +26,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Reliability & Hardening
 
+- Fixed lock files left behind when Windows uses an 8.3 short path for the temporary directory. Subsequent edits and undo can now reacquire the lock. Legacy managed Git hooks, client registrations and recovery records remain supported.
 - Windows writers retain a disk claim and validate live bytes before snapshot reuse. Rust defaults to `strict` and accepts an explicit `write-through` policy.
 - **CI/Release Native Gate Parity (`.github/workflows/{ci,release}.yml`, `tools/candidate-gate.mjs`)**: Builds, tests, signs (on Windows when configured), stages, and gates both `enpin-mcp` and `enpin-napi` binaries from the unmodified frozen tarball.
 

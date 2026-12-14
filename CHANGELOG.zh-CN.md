@@ -25,6 +25,7 @@
 
 ### 可靠性加固
 
+- 修复 Windows 临时目录使用 8.3 短路径时，写入后残留锁文件导致后续编辑和撤销超时的问题。兼容旧版托管 Git 钩子、客户端注册与恢复记录。
 - Windows 写入期间持续持有磁盘锁，复用缓存前核对实际字节。Rust 默认使用 `strict`，可显式选择 `write-through`。
 - **CI/发布双原生制品门禁（`.github/workflows/{ci,release}.yml`、`tools/candidate-gate.mjs`）**：同步构建、测试、签名（Windows 证书配置时）、打包并验收冻结归档中的 `enpin-mcp` 与 `enpin-napi` 双原生制品。
 

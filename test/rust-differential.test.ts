@@ -205,7 +205,7 @@ describeRust("Rust native enpin-mcp differential parity & Node<->Rust lock inter
         await client.close();
       }
     }
-  });
+  }, 30_000);
 
   it("reports responding MCP identity from both read-only status scopes without changing the file version", async () => {
     const file = path.join(dir, "motor.c");

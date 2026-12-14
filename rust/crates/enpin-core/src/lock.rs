@@ -213,7 +213,9 @@ pub fn canonical_path_from_handle_fast(
                             for i in 0..u16_count {
                                 u16s[2 + i] = u16::from_le_bytes([name_buf[4 + i * 2], name_buf[5 + i * 2]]);
                             }
-                            if u16s[2] == b'\\' as u16 {
+                            // FileNameInfo may preserve an 8.3 alias. Resolve the normalized
+                            // handle path so Node realpath and Rust share one lock key.
+                            if u16s[2] == b'\\' as u16 && !u16s[..2 + u16_count].contains(&(b'~' as u16)) {
                                 use std::os::windows::ffi::OsStringExt;
                                 return Some(PathBuf::from(std::ffi::OsString::from_wide(&u16s[..2 + u16_count])));
                             }
@@ -702,7 +704,11 @@ fn verify_pinned_claim_handle(
                     u16s[i] = u16::from_le_bytes([name_buf[4 + i * 2], name_buf[5 + i * 2]]);
                 }
                 let live_rel = String::from_utf16_lossy(&u16s[..u16_count]).to_lowercase();
-                return live_rel == expected_rel;
+                // FileNameInfo can retain a DOS short name while canonicalize expands it.
+                // On mismatch verify the original path by identity before deleting by handle.
+                if live_rel == expected_rel {
+                    return true;
+                }
             }
         }
     }
@@ -1205,6 +1211,20 @@ mod tests {
         let reacquired = acquire_os_lock(root.path(), "key", 0, true).unwrap();
         drop(reacquired);
         assert!(!claim_path.exists());
+    }
+
+    #[test]
+    fn claim_release_rechecks_identity_when_handle_spelling_differs() {
+        let root = tempfile::tempdir().unwrap();
+        let mut held = acquire_os_lock(root.path(), "alias", 0, true).unwrap();
+        let claim = held.file_claim.as_mut().unwrap();
+        let path = claim.claim_path.clone();
+        // Exercise the alias fallback even on volumes with 8.3 names disabled.
+        claim.expected_vol_rel_lower = Some(r"\users\runner~1\temp\alias.lock".into());
+        drop(held);
+        assert!(!path.exists());
+        drop(acquire_os_lock(root.path(), "alias", 0, true).unwrap());
+        assert!(!path.exists());
     }
 
     #[test]

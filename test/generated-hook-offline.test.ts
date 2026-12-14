@@ -29,11 +29,16 @@ describe("owned offline pre-commit hook", () => {
     gitRoot = path.join(fixture, "work tree");
     mkdirSync(gitRoot);
     const blank = path.join(fixture, "empty/settings");
+    const fakeHome = path.join(fixture, "fake-home");
     mkdirSync(path.dirname(blank));
+    mkdirSync(fakeHome);
     writeFileSync(blank, "");
     env = { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_ATTR_NOSYSTEM: "1",
       GIT_CONFIG_GLOBAL: blank, npm_config_offline: "true",
       npm_config_cache: path.join(fixture, "empty-cache"),
+      HOME: fakeHome, USERPROFILE: fakeHome, CODEX_HOME: path.join(fakeHome, ".codex"),
+      APPDATA: fakeHome, LOCALAPPDATA: fakeHome, ENPIN_HOME: fakeHome,
+      ENPIN_LOCK_DIR: path.join(fixture, "locks"), ENPIN_ENGINE: "node",
       ENPIN_DIAGNOSTICS: "0" };
     for (const key of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_CONFIG_COUNT"]) delete env[key];
     git("init", "-q");
@@ -92,6 +97,38 @@ describe("owned offline pre-commit hook", () => {
     const forced = install(CLI, "--force");
     expect(forced.status, forced.stderr).toBe(0);
     expect(readFileSync(hook, "utf8")).toContain('exec node "$enpin_cli" check --staged');
+  });
+
+  it("protects incomplete, tampered, or mixed-brand legacy pi-charset hooks in both install-hook and doctor", { timeout: 20_000 }, () => {
+    mkdirSync(path.dirname(hook));
+    const opts = " " + strictFlags.join(" ");
+    const cases = [
+      "#!/bin/sh\r\n# pi-charset-managed-hook\r\nset -e\r\nexit 0\r\n",
+      "#!/bin/sh\n# user owns this hook\n# pi-charset-managed-hook\nexit 27\n",
+      [
+        "#!/bin/sh", "# pi-charset-managed-hook", "set -e",
+        'if [ -f "/opt/tools/enpin-cli.mjs" ]; then', '  node "/opt/tools/enpin-cli.mjs" check --staged' + opts,
+        "else", "  npx --no-install pi-charset check --staged" + opts, "fi", "",
+      ].join("\n"),
+      [
+        "#!/bin/sh", "# pi-charset-managed-hook", "set -e",
+        'if [ -f "/opt/$USER/pi-charset-cli.mjs" ]; then', '  node "/opt/$USER/pi-charset-cli.mjs" check --staged' + opts,
+        "else", "  npx --no-install pi-charset check --staged" + opts, "fi", "",
+      ].join("\n"),
+    ];
+    for (const content of cases) {
+      writeFileSync(hook, content, { mode: 0o755 });
+      const refused = install(CLI, ...strictFlags);
+      expect(refused.status).toBe(1);
+      expect(refused.stderr).toContain("custom or unrecognized hook");
+      expect(readFileSync(hook, "utf8")).toBe(content);
+    }
+    const diag = run(process.execPath, CLI, "doctor", "--json");
+    expect(diag.status, diag.stderr).toBe(0);
+    const report = JSON.parse(diag.stdout);
+    expect(report.gitHook.preCommitState).toBe("custom_hook");
+    expect(report.gitHook.refreshCommand).toBeUndefined();
+    expect(report.protectionLayers.gitPreCommitEnforced).toBe(false);
   });
 
   const strictFlags = ["--encoding", "GBK", "--eol", "CRLF", "--prefer-legacy", "--strict-eol"];
@@ -172,6 +209,57 @@ describe("owned offline pre-commit hook", () => {
     expect(report.projectShadowing[0].detail).toContain('mcpServers["enpin"]');
     expect(install(CLI, ...strictFlags).status).toBe(0);
     expect(readFileSync(hook, "utf8")).toContain('exec node "$enpin_cli" check --staged ' + strictFlags.join(" "));
+  });
+
+  it("diagnoses legacy npx pi-charset hook, legacy-only .agents shadowing, and missing managed CLI", { timeout: 30_000 }, () => {
+    mkdirSync(path.dirname(hook));
+    const oldCli = "C:/Program Files/legacy/tools/pi-charset-cli.mjs";
+    const opts = " " + strictFlags.join(" ");
+    const legacyNpx = [
+      "#!/bin/sh", "# pi-charset-managed-hook", "set -e",
+      'if [ -f "' + oldCli + '" ]; then', '  node "' + oldCli + '" check --staged' + opts,
+      "else", "  npx --no-install pi-charset check --staged" + opts, "fi", "",
+    ].join("\n");
+    writeFileSync(hook, legacyNpx, { mode: 0o755 });
+    mkdirSync(path.join(gitRoot, ".agents", "config"), { recursive: true });
+    writeFileSync(
+      path.join(gitRoot, ".agents", "config", "mcp_config.json"),
+      JSON.stringify({ mcpServers: { "pi-charset": { command: "npx", args: ["-p", "pi-charset", "pi-charset-mcp"] } } }),
+    );
+    const beforeRes = run(process.execPath, CLI, "doctor", "--json");
+    expect(beforeRes.status, beforeRes.stderr).toBe(0);
+    const before = JSON.parse(beforeRes.stdout);
+    expect(before.gitHook.preCommitState).toBe("legacy_managed");
+    expect(before.gitHook.refreshCommand).toBe("enpin install-hook" + opts);
+    expect(before.protectionLayers.gitPreCommitEnforced).toBe(false);
+    expect(before.projectShadowing).toHaveLength(1);
+    expect(before.projectShadowing[0].shadowsGlobal).toBe(true);
+    expect(before.projectShadowing[0].detail).toContain('mcpServers["pi-charset"]');
+    expect(before.projectShadowing[0].detail).not.toContain('mcpServers["enpin"]');
+
+    expect(install(CLI, ...strictFlags).status).toBe(0);
+    const afterRes = run(process.execPath, CLI, "doctor", "--json");
+    expect(afterRes.status, afterRes.stderr).toBe(0);
+    const after = JSON.parse(afterRes.stdout);
+    expect(after.gitHook.preCommitState).toBe("enforced_managed");
+    expect(after.gitHook.refreshCommand).toBeUndefined();
+    expect(after.protectionLayers.gitPreCommitEnforced).toBe(true);
+
+    // Removing the recorded enpin CLI path transitions doctor to missing_managed_cli.
+    const movedPkg = path.join(fixture, "temp-enpin");
+    mkdirSync(path.join(movedPkg, "tools"), { recursive: true });
+    const tempCli = path.join(movedPkg, "tools", "enpin-cli.mjs");
+    copyFileSync(CLI, tempCli);
+    copyFileSync(path.join(ROOT, "tools", "runtime.mjs"), path.join(movedPkg, "tools", "runtime.mjs"));
+    writeFileSync(path.join(movedPkg, "package.json"), '{"version":"0.3.0"}');
+    expect(install(tempCli, ...strictFlags).status).toBe(0);
+    rmSync(tempCli);
+    const missingRes = run(process.execPath, CLI, "doctor", "--json");
+    expect(missingRes.status, missingRes.stderr).toBe(0);
+    const missing = JSON.parse(missingRes.stdout);
+    expect(missing.gitHook.preCommitState).toBe("missing_managed_cli");
+    expect(missing.gitHook.refreshCommand).toBe("enpin install-hook" + opts);
+    expect(missing.protectionLayers.gitPreCommitEnforced).toBe(false);
   });
 
   it("recognizes a complete prior local path with shell-escaped apostrophes and dollar signs", () => {

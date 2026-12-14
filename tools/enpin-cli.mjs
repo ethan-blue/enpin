@@ -558,6 +558,28 @@ function inspectManagedHook(raw) {
   return null;
 }
 
+function installedHookFlags(raw) {
+  return inspectManagedHook(raw)?.flags ?? null;
+}
+
+function readManagedHook(hookFile, existing) {
+  if (!existing?.isFile() || existing.size > 64 * 1024) return null;
+  try {
+    return inspectManagedHook(fs.readFileSync(hookFile));
+  } catch {
+    return null;
+  }
+}
+
+function isReadableFile(filePath) {
+  try {
+    fs.accessSync(filePath, fs.constants.R_OK);
+    return fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
 function runInstallHook(args) {
   const cwd = process.cwd();
   let strictEol = false;
@@ -608,9 +630,10 @@ function runInstallHook(args) {
   const extraFlags = extraParts.length ? " " + extraParts.join(" ") : "";
   const existing = fs.lstatSync(hookPath, { throwIfNoEntry: false });
   if (existing && !force) {
-    const installedFlags = existing.isFile() && existing.size <= 64 * 1024
-      ? inspectManagedHook(fs.readFileSync(hookPath))?.flags ?? null
-      : null;
+    let installedFlags = null;
+    if (existing.isFile() && existing.size <= 64 * 1024) {
+      try { installedFlags = installedHookFlags(fs.readFileSync(hookPath)); } catch { installedFlags = null; }
+    }
     if (installedFlags === null) {
       console.error(
         "[enpin install-hook] Refused to overwrite existing custom or unrecognized hook: " + hookPath + "\n" +
@@ -840,6 +863,7 @@ function detectProjectMcpShadowing(workspaceDir) {
       cwd: workspaceDir,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
+      windowsHide: true,
     }).trim();
     if (top) {
       const absTop = path.resolve(top);
@@ -861,7 +885,9 @@ function detectProjectMcpShadowing(workspaceDir) {
     try {
       const parsed = JSON.parse(fs.readFileSync(c.path, "utf8"));
       const servers = parsed && typeof parsed === "object" ? parsed.mcpServers : null;
-      const names = ["enpin", "pi-charset"].filter((name) => servers && typeof servers === "object" && Object.hasOwn(servers, name));
+      const names = ["enpin", "pi-charset"].filter(
+        (name) => servers && typeof servers === "object" && !Array.isArray(servers) && Object.hasOwn(servers, name),
+      );
       if (names.length) {
         findings.push({
           client: c.client,
@@ -1048,18 +1074,21 @@ async function runDoctor(args, core) {
   const incidents = await recorder.list();
 
   let gitHook = { inGitRepo: false, hooksDir: null, customHooksPath: null, preCommitState: "not_applicable" };
+  let resolvedHooks = null;
   try {
-    const { hooksDir, customHooksPath } = resolveEffectiveHooksDir(targetDir);
+    resolvedHooks = resolveEffectiveHooksDir(targetDir);
+  } catch { /* not a git repo */ }
+  if (resolvedHooks) {
+    const { hooksDir, customHooksPath } = resolvedHooks;
     const hookFile = path.join(hooksDir, "pre-commit");
     const existing = fs.lstatSync(hookFile, { throwIfNoEntry: false });
-    const managed = existing?.isFile() && existing.size <= 64 * 1024
-      ? inspectManagedHook(fs.readFileSync(hookFile)) : null;
+    const managed = readManagedHook(hookFile, existing);
     const preCommitState = !existing ? "not_installed" : !managed ? "custom_hook"
       : managed.brand === "pi-charset" ? "legacy_managed"
-      : !fs.existsSync(managed.cli) ? "missing_managed_cli" : "enforced_managed";
+      : !isReadableFile(managed.cli) ? "missing_managed_cli" : "enforced_managed";
     const refreshCommand = managed && preCommitState !== "enforced_managed" ? "enpin install-hook" + managed.flags : undefined;
     gitHook = { inGitRepo: true, hooksDir, customHooksPath, preCommitState, refreshCommand };
-  } catch { /* not a git repo */ }
+  }
 
   const projectShadowing = detectProjectMcpShadowing(targetDir);
   const registeredClients = clients.filter((c) => c.status === "registered").map((c) => c.id);
