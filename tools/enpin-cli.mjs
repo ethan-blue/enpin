@@ -492,35 +492,33 @@ async function runCheck(args, core) {
   process.exit(violations.length === 0 ? 0 : 1);
 }
 
-const MANAGED_HOOK_MARKER = "# enpin-managed-hook";
-const OFFLINE_HOOK_COMMAND = 'exec node "$enpin_cli" check --staged';
-const LEGACY_HOOK_FALLBACK = "  npx --no-install enpin check --staged";
 const HOOK_FLAGS = /^(?: --encoding [A-Za-z0-9._][A-Za-z0-9._-]*)?(?: --eol (?:CRLF|LF))?(?: --prefer-legacy)?(?: --strict-eol)?$/;
 
 function quoteHookWord(value) {
   return "'" + value.replace(/'/g, "'\\''") + "'";
 }
 
-function renderOfflineHook(cliPosix, version, flags) {
-  const missingNote = "[enpin pre-commit] Local enpin v" + version + " CLI is missing or unreadable. " +
-    'Restore or relink the intended local installation, then rerun "enpin install-hook' + flags + '" in this repository. ' +
+function renderOfflineHook(cliPosix, version, flags, brand = "enpin") {
+  const variable = brand === "enpin" ? "enpin_cli" : "pi_charset_cli";
+  const missingNote = `[${brand} pre-commit] Local ${brand} v` + version + " CLI is missing or unreadable. " +
+    'Restore or relink the intended local installation, then rerun "' + brand + ' install-hook' + flags + '" in this repository. ' +
     "No package manager or registry was used.";
   return [
     "#!/bin/sh",
-    MANAGED_HOOK_MARKER,
+    `# ${brand}-managed-hook`,
     "set -e",
-    "enpin_cli=" + quoteHookWord(cliPosix),
-    'if [ ! -f "$enpin_cli" ] || [ ! -r "$enpin_cli" ]; then',
+    variable + "=" + quoteHookWord(cliPosix),
+    'if [ ! -f "$' + variable + '" ] || [ ! -r "$' + variable + '" ]; then',
     "  printf '%s\\n' " + quoteHookWord(missingNote) + " >&2",
-    "  printf 'Expected CLI: %s\\n' \"$enpin_cli\" >&2",
+    "  printf 'Expected CLI: %s\\n' \"$" + variable + "\" >&2",
     "  exit 1",
     "fi",
-    OFFLINE_HOOK_COMMAND + flags,
+    'exec node "$' + variable + '" check --staged' + flags,
     "",
   ].join("\n");
 }
 
-function installedHookFlags(raw) {
+function inspectManagedHook(raw) {
   // Recognize two complete built-in forms as inert data, not arbitrary shell
   // syntax. A matching marker, command, or comment by itself does not prove ownership.
   const text = raw.toString("utf8");
@@ -528,30 +526,34 @@ function installedHookFlags(raw) {
   const normalized = text.replace(/\r\n/g, "\n");
   if (text !== normalized && text !== normalized.replace(/\n/g, "\r\n")) return null;
   const lines = normalized.split("\n");
-  const validPath = (s) => /^(?:\/|[A-Za-z]:\/)/.test(s) && s.endsWith("/enpin-cli.mjs") &&
+  const brand = lines[1] === "# pi-charset-managed-hook" ? "pi-charset" : "enpin";
+  const variable = brand === "enpin" ? "enpin_cli" : "pi_charset_cli";
+  const offlineCommand = 'exec node "$' + variable + '" check --staged';
+  const fallback = "  npx --no-install " + brand + " check --staged";
+  const validPath = (s) => /^(?:\/|[A-Za-z]:\/)/.test(s) && s.endsWith("/" + brand + "-cli.mjs") &&
     !/[\x00-\x1f\x7f]/.test(s);
-  if (lines.length === 11 && lines[3].startsWith("enpin_cli='") && lines[3].endsWith("'") &&
-      lines[9].startsWith(OFFLINE_HOOK_COMMAND)) {
-    const literal = lines[3].slice("enpin_cli=".length);
+  if (lines.length === 11 && lines[3].startsWith(variable + "='") && lines[3].endsWith("'") &&
+      lines[9].startsWith(offlineCommand)) {
+    const literal = lines[3].slice(variable.length + 1);
     const cli = literal.slice(1, -1).split("'\\''").join("'");
-    const version = lines[5].match(/Local enpin v([A-Za-z0-9.+-]{1,128}) CLI is missing/)?.[1];
-    const flags = lines[9].slice(OFFLINE_HOOK_COMMAND.length);
+    const version = lines[5].match(/Local (?:enpin|pi-charset) v([A-Za-z0-9.+-]{1,128}) CLI is missing/)?.[1];
+    const flags = lines[9].slice(offlineCommand.length);
     if (validPath(cli) && version && HOOK_FLAGS.test(flags) &&
-        renderOfflineHook(cli, version, flags) === normalized) return flags;
+        renderOfflineHook(cli, version, flags, brand) === normalized) return { brand, flags, cli };
   }
   if (lines.length === 9 && lines[3].startsWith('if [ -f "') && lines[3].endsWith('" ]; then') &&
-      lines[6].startsWith(LEGACY_HOOK_FALLBACK)) {
+      lines[6].startsWith(fallback)) {
     const cli = lines[3].slice('if [ -f "'.length, -'" ]; then'.length);
-    const flags = lines[6].slice(LEGACY_HOOK_FALLBACK.length);
+    const flags = lines[6].slice(fallback.length);
     // Earlier generated hooks put this field in double quotes. Only infer
     // policy when the recorded path could not have expanded at execution time.
     if (!validPath(cli) || /["$\x60\\]/.test(cli) || !HOOK_FLAGS.test(flags)) return null;
     const legacy = [
-      "#!/bin/sh", MANAGED_HOOK_MARKER, "set -e", 'if [ -f "' + cli + '" ]; then',
+      "#!/bin/sh", `# ${brand}-managed-hook`, "set -e", 'if [ -f "' + cli + '" ]; then',
       '  node "' + cli + '" check --staged' + flags,
-      "else", LEGACY_HOOK_FALLBACK + flags, "fi", "",
+      "else", fallback + flags, "fi", "",
     ].join("\n");
-    if (legacy === normalized) return flags;
+    if (legacy === normalized) return { brand, flags, cli };
   }
   return null;
 }
@@ -607,7 +609,7 @@ function runInstallHook(args) {
   const existing = fs.lstatSync(hookPath, { throwIfNoEntry: false });
   if (existing && !force) {
     const installedFlags = existing.isFile() && existing.size <= 64 * 1024
-      ? installedHookFlags(fs.readFileSync(hookPath))
+      ? inspectManagedHook(fs.readFileSync(hookPath))?.flags ?? null
       : null;
     if (installedFlags === null) {
       console.error(
@@ -859,12 +861,13 @@ function detectProjectMcpShadowing(workspaceDir) {
     try {
       const parsed = JSON.parse(fs.readFileSync(c.path, "utf8"));
       const servers = parsed && typeof parsed === "object" ? parsed.mcpServers : null;
-      if (servers && typeof servers === "object" && Object.prototype.hasOwnProperty.call(servers, "enpin")) {
+      const names = ["enpin", "pi-charset"].filter((name) => servers && typeof servers === "object" && Object.hasOwn(servers, name));
+      if (names.length) {
         findings.push({
           client: c.client,
           path: c.path,
           shadowsGlobal: true,
-          detail: 'Defines mcpServers["enpin"], which shadows user-level AGY mcp_config.json.',
+          detail: `Defines ${names.map((name) => `mcpServers["${name}"]`).join(" and ")}, which may shadow user-level AGY mcp_config.json.`,
         });
       }
     } catch (e) {
@@ -1048,10 +1051,14 @@ async function runDoctor(args, core) {
   try {
     const { hooksDir, customHooksPath } = resolveEffectiveHooksDir(targetDir);
     const hookFile = path.join(hooksDir, "pre-commit");
-    const preCommitState = fs.existsSync(hookFile)
-      ? (fs.readFileSync(hookFile, "utf8").includes("# enpin-managed-hook") ? "enforced_managed" : "custom_hook")
-      : "not_installed";
-    gitHook = { inGitRepo: true, hooksDir, customHooksPath, preCommitState };
+    const existing = fs.lstatSync(hookFile, { throwIfNoEntry: false });
+    const managed = existing?.isFile() && existing.size <= 64 * 1024
+      ? inspectManagedHook(fs.readFileSync(hookFile)) : null;
+    const preCommitState = !existing ? "not_installed" : !managed ? "custom_hook"
+      : managed.brand === "pi-charset" ? "legacy_managed"
+      : !fs.existsSync(managed.cli) ? "missing_managed_cli" : "enforced_managed";
+    const refreshCommand = managed && preCommitState !== "enforced_managed" ? "enpin install-hook" + managed.flags : undefined;
+    gitHook = { inGitRepo: true, hooksDir, customHooksPath, preCommitState, refreshCommand };
   } catch { /* not a git repo */ }
 
   const projectShadowing = detectProjectMcpShadowing(targetDir);
@@ -1122,6 +1129,7 @@ async function runDoctor(args, core) {
       `ripgrep:     ${payload.ripgrep ?? "NOT FOUND (grep will fail or fall back)"}`,
       `Package MCP smoke: ${smoke.ok ? `OK — ${smoke.detail}` : `FAILED — ${smoke.detail}`}`,
       `Git hook:    ${gitHook.inGitRepo ? `${gitHook.hooksDir}${gitHook.customHooksPath ? ` (core.hooksPath=${gitHook.customHooksPath})` : ""} [${gitHook.preCommitState}]` : "not a git repository"}`,
+      ...(gitHook.refreshCommand ? [`Refresh hook: ${gitHook.refreshCommand}`] : []),
       ...(projectShadowing.length
         ? [
             `Shadowing:   WARNING — ${projectShadowing.length} project .agents MCP config(s) detected:`,

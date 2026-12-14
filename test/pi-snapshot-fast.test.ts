@@ -24,7 +24,7 @@ const after = "value=2\r\n";
 beforeEach(() => {
   clearConfigCache();
   clearDecodedReadCache();
-  root = realpathSync(mkdtempSync(join(tmpdir(), "pi-snapshot-fast-")));
+  root = realpathSync.native(mkdtempSync(join(tmpdir(), "pi-snapshot-fast-")));
   file = join(root, "source.c");
   scope = createReadScope();
   writeFileSync(file, before);

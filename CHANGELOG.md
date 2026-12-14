@@ -9,7 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-## [0.2.6] - 2026-12-14
+## [0.3.0] - 2026-12-14
 
 - Renamed the project to Enpin. The standalone MCP server and CLI run without Pi. See the [migration guide](docs/INSTALL.md) for command, configuration and tool compatibility.
 

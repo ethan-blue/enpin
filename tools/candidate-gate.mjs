@@ -181,7 +181,9 @@ const suites = [
   "test/shared-daemon.test.ts",
   ...(stagedNapiReady ? ["test/napi-bridge.test.ts"] : []),
 ];
-const vitest = spawnSync(process.execPath, [path.join(ROOT, "node_modules", "vitest", "vitest.mjs"), "run", ...suites], {
+const vitest = spawnSync(process.execPath, [path.join(ROOT, "node_modules", "vitest", "vitest.mjs"), "run",
+  // A packaged test starts multiple processes and may issue dozens of disk-synced RPCs.
+  "--testTimeout=45000", "--maxWorkers=2", ...suites], {
   cwd: ROOT, encoding: "utf8", windowsHide: true, timeout: 20 * 60 * 1000,
   env: {
     ...process.env,

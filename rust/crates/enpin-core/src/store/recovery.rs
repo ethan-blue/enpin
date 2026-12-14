@@ -45,8 +45,12 @@ struct Intent {
 
 impl Intent {
     fn id(&self) -> io::Result<String> {
+        self.id_in_domain(b"enpin/windows-recoverable-remove/v1\0")
+    }
+
+    fn id_in_domain(&self, domain: &[u8]) -> io::Result<String> {
         let mut digest = Sha256::new();
-        digest.update(b"enpin/windows-recoverable-remove/v1\0");
+        digest.update(domain);
         digest.update(serde_json::to_vec(self)?);
         Ok(format!("{:x}", digest.finalize()))
     }
@@ -210,7 +214,9 @@ fn open_intent(workspace_path: &Path, id: &str) -> io::Result<(Workspace, Source
         return Err(invalid("recovery intent exceeds size limit"));
     }
     let intent: Intent = serde_json::from_slice(&bytes)?;
-    if intent.format != FORMAT || intent.id()? != id || !lower_hex(&intent.version, 40)
+    // Historical records bind the same fields under the original v1 domain.
+    if intent.format != FORMAT || !lower_hex(&intent.version, 40)
+        || (intent.id()? != id && intent.id_in_domain(b"pi-charset/windows-recoverable-remove/v1\0")? != id)
         || intent.workspace != workspace.root().id || intent.vault != workspace.vault.id
         || intent.object.volume != intent.workspace.volume
     {

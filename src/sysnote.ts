@@ -22,7 +22,7 @@ export async function configAppliesTo(cwd: string): Promise<boolean> {
     } catch {
       continue;
     }
-    if (entries.some((e) => !e.isDirectory() && e.name === CONFIG_FILENAME) && depth > 0) return true;
+    if (entries.some((e) => !e.isDirectory() && (e.name === CONFIG_FILENAME || e.name === ".pi-charset.json")) && depth > 0) return true;
     if (depth >= 3) continue;
     for (const e of entries) {
       if (e.isDirectory() && !e.name.startsWith(".") && !SCAN_SKIP_DIRS.has(e.name)) {

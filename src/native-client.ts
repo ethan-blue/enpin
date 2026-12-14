@@ -351,7 +351,7 @@ export class NativeCharsetClient {
     try {
       const msg = await this.sendRawRequest("tools/call", { name, arguments: args }, signal);
       if (msg.error && typeof msg.error === "object") {
-        recordNativeIncident("MCP_PROTOCOL_ERROR", name.replace(/^charset_/, ""), "transport");
+        recordNativeIncident("MCP_PROTOCOL_ERROR", name.replace(/^(?:enpin|charset)_/, ""), "transport");
         const em = (msg.error as { message?: string }).message ?? "Native JSON-RPC error";
         return { isError: true, text: em };
       }
@@ -374,7 +374,7 @@ export class NativeCharsetClient {
       if (err instanceof Error && err.name === "AbortError") throw err;
       if (!this.closed && !(err instanceof NativeProcessFailure)
           && !(err instanceof Error && err.message.endsWith("client reset"))) {
-        recordNativeIncident("MCP_PROTOCOL_ERROR", name.replace(/^charset_/, ""), "transport");
+        recordNativeIncident("MCP_PROTOCOL_ERROR", name.replace(/^(?:enpin|charset)_/, ""), "transport");
       }
       return null;
     }

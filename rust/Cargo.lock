@@ -349,7 +349,7 @@ dependencies = [
 
 [[package]]
 name = "enpin-core"
-version = "0.2.6"
+version = "0.3.0"
 dependencies = [
  "aho-corasick",
  "encoding_rs",
@@ -371,7 +371,7 @@ dependencies = [
 
 [[package]]
 name = "enpin-mcp"
-version = "0.2.6"
+version = "0.3.0"
 dependencies = [
  "ignore",
  "parking_lot",
@@ -384,7 +384,7 @@ dependencies = [
 
 [[package]]
 name = "enpin-napi"
-version = "0.2.6"
+version = "0.3.0"
 dependencies = [
  "parking_lot",
  "enpin-core",

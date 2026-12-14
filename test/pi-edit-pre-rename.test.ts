@@ -17,7 +17,7 @@ const before = Buffer.from("value=1\r\n");
 const after = Buffer.from("value=2\r\n");
 
 beforeEach(() => {
-  root = realpathSync(mkdtempSync(join(tmpdir(), "pi-edit-pre-rename-")));
+  root = realpathSync.native(mkdtempSync(join(tmpdir(), "pi-edit-pre-rename-")));
   file = join(root, "source.c");
   writeFileSync(file, before);
   vi.stubEnv("ENPIN_EXPERIMENTAL_SKIP_TEMP_SYNC", "0");

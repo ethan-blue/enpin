@@ -773,7 +773,7 @@ impl LiveWatcher {
                     active = true;
                     for dir in root.ancestors().skip(1) {
                         if w.watch(dir, RecursiveMode::NonRecursive).is_err() {
-                            for name in [".enpin.json", ".gitignore", ".ignore"] {
+                            for name in [".enpin.json", ".pi-charset.json", ".gitignore", ".ignore"] {
                                 let p = dir.join(name);
                                 fallback_stamps.push((p.clone(), policy_file_stamp(&p)));
                             }
@@ -890,7 +890,7 @@ impl RootIndex {
         {
             check_cancel(cancel)?;
             if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
-                if entry.file_name() == ".enpin.json" {
+                if matches!(entry.file_name().to_str(), Some(".enpin.json" | ".pi-charset.json")) {
                     has_nested_config = true;
                 }
                 let Ok(m) = entry.metadata() else { continue };
@@ -1056,7 +1056,7 @@ impl RootIndex {
             let mut saw_config = false;
             for entry in WalkBuilder::new(&canon).hidden(false).git_ignore(true).ignore(true).build().flatten() {
                 if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
-                    if entry.file_name() == ".enpin.json" {
+                    if matches!(entry.file_name().to_str(), Some(".enpin.json" | ".pi-charset.json")) {
                         saw_config = true;
                     }
                     self.upsert_or_remove_path(&entry.into_path(), store);
@@ -1219,7 +1219,7 @@ impl RootIndex {
                 if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
                     continue;
                 }
-                if entry.file_name() == ".enpin.json" {
+                if matches!(entry.file_name().to_str(), Some(".enpin.json" | ".pi-charset.json")) {
                     saw_nested_config = true;
                 }
                 let p = entry.into_path();

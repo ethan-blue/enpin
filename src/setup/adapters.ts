@@ -252,6 +252,8 @@ function isNativeBinaryCommand(command: string): boolean {
 
 function isRunnableEntrypoint(command: string | undefined, args: readonly string[] | undefined): boolean {
   if (!command || !Array.isArray(args)) return false;
+  if ([command, args[0]].some(v => typeof v === "string" && /^pi-charset-mcp(?:[.-]|$)/i.test(path.basename(v)))) return false;
+  if (/^npx(?:\.cmd)?$/i.test(path.basename(command)) && args.some(arg => /^pi-charset(?:-mcp)?(?:@|$)/.test(arg))) return false;
   if (isNativeBinaryCommand(command)) {
     return fs.existsSync(command);
   }
@@ -322,7 +324,14 @@ function readJsonMcpEntry(configPath: string): {
   }
 }
 
+function backupForRead(root: string, name: string): string {
+  const current = path.join(root, name);
+  if (fs.existsSync(current) || path.basename(root) !== "setup-backups" || path.basename(path.dirname(root)) !== "enpin") return current;
+  return path.join(path.dirname(root), "..", "pi-charset", "setup-backups", name);
+}
+
 interface SetupBackupRecord {
+  readonly serverKey?: string;
   readonly id: HostClientId;
   readonly kind: "json" | "toml";
   readonly savedAt: string;
@@ -340,11 +349,13 @@ function saveBackupRecord(backupRoot: string, record: SetupBackupRecord): void {
 }
 
 function readBackupRecord(backupRoot: string, id: HostClientId): { found: boolean; record?: SetupBackupRecord } {
-  const file = path.join(backupRoot, `${id}.json`);
+  const file = backupForRead(backupRoot, `${id}.json`);
   if (!fs.existsSync(file)) return { found: false };
   try {
     const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as SetupBackupRecord;
-    return { found: true, record: parsed };
+    if (parsed.id !== id) return { found: false };
+    const legacy = path.dirname(file) !== backupRoot;
+    return { found: true, record: legacy ? { ...parsed, serverKey: "pi-charset" } : parsed };
   } catch {
     return { found: false };
   }
@@ -370,16 +381,18 @@ function updateJsonMcpConfig(
       ? { ...(root.mcpServers as Record<string, unknown>) }
       : {};
   const prev = cur.entry;
+  const key = serverKey(servers);
 
   if (desired === null) {
     if (!prev) return { action: "unchanged", detail: `Not registered in ${configPath}` };
     if (dryRun) return { action: "uninstalled", detail: `[dry-run] Would remove enpin from ${configPath}` };
-    delete servers[serverKey(servers)];
+    delete servers[key];
     root.mcpServers = servers;
     atomicWriteText(configPath, JSON.stringify(root, null, 2) + "\n");
     saveBackupRecord(backupRoot, {
       id,
       kind: "json",
+      serverKey: key,
       savedAt: new Date().toISOString(),
       previous: prev,
       postEntryHash: null,
@@ -396,12 +409,13 @@ function updateJsonMcpConfig(
   }
   // Preserve ALL existing user settings on the enpin server entry (env, cwd, disabledTools, timeout, approval, unknown keys).
   const nextEntry: Record<string, unknown> = prev ? { ...prev, command: desired.command, args: desired.args } : { command: desired.command, args: desired.args };
-  servers[serverKey(servers)] = nextEntry;
+  servers[key] = nextEntry;
   root.mcpServers = servers;
   atomicWriteText(configPath, JSON.stringify(root, null, 2) + "\n");
   saveBackupRecord(backupRoot, {
     id,
     kind: "json",
+    serverKey: key,
     savedAt: new Date().toISOString(),
     previous: prev ?? null,
     postEntryHash: canonicalJsonHash(nextEntry),
@@ -422,6 +436,11 @@ function rollbackJsonMcpConfig(
   const cur = readJsonMcpEntry(configPath);
   if (cur.parseError) {
     return { action: "failed", status: "degraded", detail: `Refused rollback on invalid JSON at ${configPath}: ${cur.parseError}` };
+  }
+  const currentKey = serverKey(cur.root?.mcpServers as Record<string, unknown> | undefined);
+  const key = bak.record.serverKey ?? currentKey;
+  if (cur.malformedEntryError || (key !== "pi-charset" && key !== "enpin") || (cur.entry && key !== currentKey)) {
+    return { action: "failed", status: "degraded", detail: "Refused rollback after a registration key change or conflict." };
   }
   const curHash = cur.entry !== undefined ? canonicalJsonHash(cur.entry) : null;
   if (bak.record.postEntryHash !== undefined && curHash !== bak.record.postEntryHash) {
@@ -444,8 +463,8 @@ function rollbackJsonMcpConfig(
     root.mcpServers && typeof root.mcpServers === "object" && !Array.isArray(root.mcpServers)
       ? { ...(root.mcpServers as Record<string, unknown>) }
       : {};
-  if (prev === null) delete servers[serverKey(servers)];
-  else servers[serverKey(servers)] = prev;
+  if (prev === null) delete servers[key];
+  else servers[key] = prev;
   root.mcpServers = servers;
   atomicWriteText(configPath, JSON.stringify(root, null, 2) + "\n");
   return {
@@ -870,7 +889,8 @@ function rollbackCodexTomlConfig(
 
 function adapterPaths(home: string, explicitHome = false): Record<HostClientId, { label: string; configPath: string; dirHint: string; cliBin?: string }> {
   // Respect CODEX_HOME for real user environments; explicit isolated homeDir overrides take priority.
-  const codexDir = !explicitHome && process.env.CODEX_HOME && process.env.CODEX_HOME.trim()
+  const isolatedHome = explicitHome || Boolean(process.env.ENPIN_HOME ?? process.env.PI_CHARSET_HOME);
+  const codexDir = !isolatedHome && process.env.CODEX_HOME && process.env.CODEX_HOME.trim()
     ? path.resolve(process.env.CODEX_HOME.trim())
     : path.join(home, ".codex");
   return {
@@ -945,7 +965,7 @@ function saveRuleBackup(backupRoot: string, record: RuleBackupRecord): void {
 }
 
 function readRuleBackup(backupRoot: string, targetPath: string): { found: boolean; record?: RuleBackupRecord } {
-  const file = path.join(backupRoot, `${ruleBackupKey(targetPath)}.json`);
+  const file = backupForRead(backupRoot, `${ruleBackupKey(targetPath)}.json`);
   if (!fs.existsSync(file)) return { found: false };
   try {
     return { found: true, record: JSON.parse(fs.readFileSync(file, "utf8")) as RuleBackupRecord };
@@ -1033,6 +1053,7 @@ function updateHostRuleFile(
   backupRoot: string,
   desired: boolean,
   dryRun: boolean,
+  legacyOnly = false,
 ): HostRuleActionResult {
   const aliases = target.aliases.length ? target.aliases : undefined;
   if (target.brokenSymlink) {
@@ -1052,6 +1073,9 @@ function updateHostRuleFile(
   const eol = body.includes("\r\n") ? "\r\n" : "\n";
   const blockNorm = eol === "\r\n" ? HOST_RULES_BLOCK.replace(/\n/g, "\r\n") : HOST_RULES_BLOCK;
 
+  if (legacyOnly && !body.includes("<!-- pi-charset:rules:start -->")) {
+    return { client: target.client, path: target.targetPath, action: "unchanged", detail: "No legacy rules to migrate" };
+  }
   const { sIdx, eIdx, endLength } = ruleBounds(body);
   if ((sIdx !== -1) !== (eIdx !== -1) || (sIdx !== -1 && eIdx < sIdx)) {
     return {
@@ -1278,8 +1302,8 @@ export function inspectHostRules(opts: { homeDir?: string; skipCliProbe?: boolea
             client: c.id,
             path: target.targetPath,
             ...(aliases ? { aliases } : {}),
-            status: "installed",
-            detail: `Managed enpin rules installed${aliases ? ` (shared via ${aliases.length} symlink alias(es))` : ""}`,
+            status: text.includes("<!-- pi-charset:rules:start -->") ? "missing" : "installed",
+            detail: text.includes("<!-- pi-charset:rules:start -->") ? "Legacy pi-charset rules. Run enpin doctor --fix." : `Managed enpin rules installed${aliases ? ` (shared via ${aliases.length} symlink alias(es))` : ""}`,
           });
         } else if ((sIdx !== -1) !== (eIdx !== -1) || (sIdx !== -1 && eIdx < sIdx)) {
           out.push({
@@ -1443,10 +1467,18 @@ export function inspectClients(opts: { homeDir?: string; skipCliProbe?: boolean 
         continue;
       }
       let hasExt = false;
+      let hasLegacy = false;
       if (fs.existsSync(info.configPath)) {
         try {
           const raw = fs.readFileSync(info.configPath, "utf8");
-          hasExt = raw.includes("enpin");
+          const settings = JSON.parse(raw);
+          for (const pkg of Array.isArray(settings?.packages) ? settings.packages : []) {
+            const src = typeof pkg === "string" ? pkg : pkg?.source;
+            if (typeof src !== "string") continue;
+            const name = path.basename(src).replace(/^npm:/, "").split("@")[0].replace(/\.git$/, "");
+            if (name === "enpin") hasExt = true;
+            if (name === "pi-charset") hasLegacy = true;
+          }
         } catch { /* ignore */ }
       }
       out.push({
@@ -1455,8 +1487,8 @@ export function inspectClients(opts: { homeDir?: string; skipCliProbe?: boolean 
         detected: true,
         cliPath,
         configPath: info.configPath,
-        status: hasExt ? "registered" : "unregistered",
-        detail: hasExt ? "enpin referenced in Pi settings" : "Install via `pi install npm:enpin`",
+        status: hasLegacy ? "degraded" : hasExt ? "registered" : "unregistered",
+        detail: hasLegacy ? (hasExt ? "Both Pi extensions are configured. Remove pi-charset to avoid duplicate tools." : "Remove pi-charset before installing Enpin.") : hasExt ? "enpin referenced in Pi settings" : "Install via `pi install npm:enpin`",
       });
       continue;
     }
@@ -1587,7 +1619,7 @@ export function runSetup(opts: SetupOptions = {}): {
         configPath: info.configPath,
         action: "skipped",
         status: piInsp.status,
-        detail: piInsp.status === "registered" ? "Already configured in Pi" : "Manage Pi extension via `pi install npm:enpin`",
+        detail: piInsp.detail,
       });
       continue;
     }
@@ -1657,8 +1689,7 @@ export function runSetup(opts: SetupOptions = {}): {
 export function repairDegradedRegistrations(opts: { homeDir?: string; stateDir?: string; nodePath?: string; mcpEntryPath?: string; nativeBinPath?: string | null } = {}): SetupActionResult[] {
   const inspections = inspectClients({ homeDir: opts.homeDir, skipCliProbe: Boolean(opts.homeDir) });
   const degraded = inspections.filter((c) => c.id !== "pi" && c.status === "degraded" && c.entrypoint !== undefined);
-  if (degraded.length === 0) return [];
-  const res = runSetup({
+  const results = degraded.length ? runSetup({
     clients: degraded.map((c) => c.id),
     homeDir: opts.homeDir,
     stateDir: opts.stateDir,
@@ -1667,6 +1698,19 @@ export function repairDegradedRegistrations(opts: { homeDir?: string; stateDir?:
     nativeBinPath: opts.nativeBinPath,
     rules: false,
     skipSmokeTest: true,
-  });
-  return res.results;
+  }).results : [];
+  const home = defaultHome(opts.homeDir);
+  const backupRoot = defaultBackupRoot(home, opts.stateDir);
+  for (const c of inspections) {
+    if (c.id === "pi" || !c.entrypoint || results.some(r => r.id === c.id && r.action === "failed")) continue;
+    for (const target of resolveRuleTargetsForClient(home, Boolean(opts.homeDir), c.id)) {
+      if (target.brokenSymlink || !fs.existsSync(target.targetPath)) continue;
+      const rule = updateHostRuleFile(target, backupRoot, true, false, true);
+      if (rule.action === "updated" || rule.action === "failed") {
+        results.push({ id: c.id, label: c.label, configPath: target.targetPath, action: rule.action,
+          status: rule.action === "updated" ? "registered" : "degraded", detail: rule.detail });
+      }
+    }
+  }
+  return results;
 }

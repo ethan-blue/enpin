@@ -3,7 +3,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -150,7 +150,7 @@ describeRust("Rust native enpin-mcp differential parity & Node<->Rust lock inter
   let dir: string;
 
   beforeEach(() => {
-    dir = mkdtempSync(path.join(tmpdir(), "enpin-rust-diff-"));
+    dir = realpathSync.native(mkdtempSync(path.join(tmpdir(), "enpin-rust-diff-")));
   });
 
   afterEach(() => {
@@ -429,7 +429,7 @@ describeRust("Rust native enpin-mcp differential parity & Node<->Rust lock inter
     }
   });
 
-  it("invalidates native decode and grep caches when only a per-directory preference changes", async () => {
+  it.each([".enpin.json", ".pi-charset.json"])("invalidates native decode and grep caches when only a per-directory preference changes in %s", async (configName) => {
     const raw = Buffer.from("2f2f20c2a90d0a", "hex");
     const cfg = path.join(dir, ".enpin.json");
     const subdir = path.join(dir, "src");
@@ -454,7 +454,7 @@ describeRust("Rust native enpin-mcp differential parity & Node<->Rust lock inter
       // Both files and ConfigResolver are warm before introducing/changing the rule.
       writeFileSync(cfg, '{"sourceEncoding":"GBK","preferSourceOverUtf8":false}');
       // Make nested config creation explicit; existing root defaults do not silently override it.
-      const nestedConfig = path.join(subdir, ".enpin.json");
+      const nestedConfig = path.join(subdir, configName);
       writeFileSync(nestedConfig, '{"sourceEncoding":"GBK","preferSourceOverUtf8":false}');
       await expect.poll(async () => (await tool("enpin_read", { path: "src/probe.c" })).structuredContent.encoding).toBe("UTF-8");
       await waitForGrep("©");
@@ -767,7 +767,7 @@ describeRust("Rust native enpin-mcp differential parity & Node<->Rust lock inter
       mcpEntryPath: NODE_MCP_BIN,
       nativeBinPath: RUST_MCP_BIN,
     });
-    expect(nativeUp.ok).toBe(true);
+    expect(nativeUp.ok, JSON.stringify(nativeUp)).toBe(true);
     expect(nativeUp.smoke?.ok).toBe(true);
     expect(nativeUp.smoke?.engine).toBe("rust-native");
 

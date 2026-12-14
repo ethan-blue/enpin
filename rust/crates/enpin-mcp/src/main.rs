@@ -1354,7 +1354,7 @@ fn handle_jsonrpc(state: &ServerState, req: &Value, cancel: Option<Arc<AtomicBoo
                 let error = &result["structuredContent"];
                 let code = error["code"].as_str().unwrap_or("unknown");
                 let outcome = error["outcome"].as_str().unwrap_or("unknown");
-                incidents::record(&state.client, code, tool_name.strip_prefix("charset_").unwrap_or("unknown"), outcome);
+                incidents::record(&state.client, code, tool_name.strip_prefix("enpin_").unwrap_or("unknown"), outcome);
             }
             result
         }

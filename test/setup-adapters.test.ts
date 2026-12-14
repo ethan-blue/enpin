@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
-import { inspectClients, repairDegradedRegistrations, runSetup } from "../src/setup/adapters";
+import { inspectClients, inspectHostRules, repairDegradedRegistrations, runSetup } from "../src/setup/adapters";
 
 const CLI_BIN = path.resolve(process.cwd(), "tools", "enpin-cli.mjs");
 const MCP_ENTRY = path.resolve(process.cwd(), "tools", "enpin-mcp.mjs");
@@ -188,4 +188,30 @@ it("updates old TOML and JSON registrations without creating a second server", (
   expect(Object.keys(servers)).toEqual(["pi-charset"]);
   expect(servers["pi-charset"].env.KEEP).toBe("1");
   expect(servers["pi-charset"].args[0]).toBe(MCP_ENTRY);
+});
+
+it("migrates old tool rules, preserves a legacy key through uninstall and rollback, and detects duplicate Pi packages", () => {
+  const dir = path.join(fakeHome, ".gemini", "config");
+  mkdirSync(dir, { recursive: true });
+  const json = path.join(dir, "mcp_config.json");
+  writeFileSync(json, JSON.stringify({ mcpServers: { "pi-charset": { command: "npx", args: ["-p", "pi-charset", "pi-charset-mcp"] } } }));
+  const codex = path.join(fakeHome, ".codex");
+  mkdirSync(codex);
+  const rules = path.join(codex, "AGENTS.md");
+  writeFileSync(rules, "Keep\n<!-- pi-charset:rules:start -->\ncharset_read\n<!-- pi-charset:rules:end -->\n");
+  writeFileSync(path.join(codex, "config.toml"), '[mcp_servers.pi-charset]\ncommand = "node"\nargs = [' + JSON.stringify(MCP_ENTRY) + ']\n');
+  mkdirSync(path.join(fakeHome, ".pi", "agent"), { recursive: true });
+  writeFileSync(path.join(fakeHome, ".pi", "agent", "settings.json"), JSON.stringify({ packages: ["npm:pi-charset", { source: "npm:enpin" }] }));
+  const opts = { homeDir: fakeHome, stateDir, mcpEntryPath: MCP_ENTRY, skipCliProbe: true };
+  const status = inspectClients(opts);
+  expect(status.find(c => c.id === "pi")?.status).toBe("degraded");
+  expect(status.find(c => c.id === "agy")?.status).toBe("degraded");
+  expect(inspectHostRules(opts).find(c => c.client === "codex")?.status).toBe("missing");
+  repairDegradedRegistrations(opts);
+  expect(readFileSync(rules, "utf8")).toContain("Keep\n<!-- enpin:rules:start -->");
+  const original = JSON.parse(readFileSync(json, "utf8"));
+  expect(original.mcpServers["pi-charset"].args[0]).toBe(MCP_ENTRY);
+  expect(runSetup({ ...opts, clients: ["agy"], uninstall: true }).ok).toBe(true);
+  expect(runSetup({ ...opts, clients: ["agy"], rollback: true }).ok).toBe(true);
+  expect(JSON.parse(readFileSync(json, "utf8"))).toEqual(original);
 });

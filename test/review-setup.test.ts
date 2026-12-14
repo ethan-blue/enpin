@@ -327,7 +327,7 @@ describe("Installer & host adapter hardening matrix", () => {
     });
     expect(doc.status).toBe(0);
     const docJson = JSON.parse(doc.stdout);
-    expect(docJson.protectionLayers.hostRulesInstalled).toBe(true);
+    expect(docJson.protectionLayers.hostRulesInstalled, JSON.stringify(docJson.hostRules)).toBe(true);
     expect(docJson.protectionLayers.hostRulesMissingClients).toEqual([]);
     expect(docJson.hostRules.filter((r: { status: string }) => r.status === "installed").length).toBeGreaterThanOrEqual(4);
 

@@ -7,8 +7,8 @@
 Enpin 提供独立的 MCP 服务和命令行工具，支持 UTF-8 与传统编码。Pi 扩展按需安装。
 
 ```sh
-# 新包发布后才能使用以下命令。当前请按仓库首页的源码说明安装。
-npm install -g enpin
+# 从 GitHub Releases 下载并核对 SHA256SUMS 后安装。
+npm install -g ./enpin-0.3.0.tgz
 enpin-mcp --help
 ```
 
@@ -18,7 +18,8 @@ enpin-mcp --help
 - 运行 `enpin setup --dry-run` 检查客户端，再运行 `enpin setup`。新注册使用 `enpin`，已有的 `pi-charset` 注册原位更新。手动配置的绝对路径需指向新入口，避免同时注册两个服务。重新连接后使用 `enpin_*`，服务器也接受旧的 `charset_*` 调用。
 - 从目标目录逐级向上查找配置，同目录优先使用 `.enpin.json`，其次是 `.pi-charset.json`。`ENPIN_*` 环境变量优先于对应的 `PI_CHARSET_*`。
 - 恢复记录优先使用 `.enpin-recovery`，也可继续使用原有的 `.pi-charset-recovery`。请勿同时创建两个目录。新旧版本沿用同一文件锁。
-- 旧版 Git 钩子可能仍指向旧的绝对路径。检查现有钩子内容后，再用 `enpin install-hook --force` 替换。
+- 先用 `pi remove npm:pi-charset` 移除旧版 Pi 扩展，再安装 Enpin，避免重复加载。全局 npm 安装前先用 `npm uninstall -g pi-charset` 释放旧命令名。
+- `enpin doctor --fix` 可更新旧托管规则和失效的入口。对旧版 Git 钩子，检查原策略后运行 `enpin install-hook`。不要强制覆盖自定义钩子。
 
 ## 1. 环境要求
 
@@ -51,7 +52,7 @@ pi update --extensions
 pi install git:github.com/ethan-blue/enpin
 
 # 指定版本标签安装
-pi install git:github.com/ethan-blue/enpin@v0.2.6 -l
+pi install git:github.com/ethan-blue/enpin@v0.3.0 -l
 ```
 
 使用 `git:` 源安装时，Pi 会将仓库克隆至 `.pi/git/github.com/ethan-blue/enpin`（或 `~/.pi/agent/git/...`）并自动执行 `npm install`。

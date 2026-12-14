@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
-import { copyFileSync, existsSync, mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, isAbsolute, join } from "node:path";
+import { delimiter, dirname, isAbsolute, join } from "node:path";
 import iconv from "iconv-lite";
 import { searchFiles, buildEncodingPasses, findRg, resetRgCache } from "../src/grep";
 import { clearConfigCache, type FoundConfig } from "../src/config";
@@ -31,13 +31,12 @@ it.skipIf(process.platform !== "win32")("recovers from an unlaunchable preferred
 
   const home = join(root, "home");
   const preferred = join(home, ".pi", "agent", "bin");
-  const fallback = join(root, "path");
+  // Chocolatey launchers rely on files next to the original executable.
+  const fallback = dirname(valid);
   const src = join(root, "src");
   mkdirSync(preferred, { recursive: true });
-  mkdirSync(fallback);
   mkdirSync(src);
   writeFileSync(join(preferred, "rg.exe"), "ordinary non-executable text");
-  copyFileSync(valid, join(fallback, "rg.exe"));
   writeFileSync(join(src, "motor.c"), "int NEEDLE = 7;\n");
 
   vi.stubEnv("USERPROFILE", home);

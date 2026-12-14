@@ -1,6 +1,6 @@
 # Single-file edit & high-concurrency architecture
 
-`v0.2.6` candidate
+`v0.3.0`
 
 ## Implemented unified Rust core (`enpin-napi` + shared local daemon)
 

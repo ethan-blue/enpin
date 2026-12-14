@@ -130,14 +130,14 @@ describe("owned offline pre-commit hook", () => {
     expect(readFileSync(index)).toEqual(beforeIndex);
   });
 
-  it("recognizes the entire legacy template, not just its command, and preserves flags on upgrade", () => {
+  it.each(["enpin", "pi-charset"])("recognizes only a complete %s legacy hook and preserves flags on upgrade", (brand) => {
     mkdirSync(path.dirname(hook));
-    const oldCli = "C:/Program Files/原来的安装/tooling/enpin-cli.mjs";
+    const oldCli = "C:/Program Files/原来的安装/tooling/" + brand + "-cli.mjs";
     const opts = " " + strictFlags.join(" ");
     const old = [
-      "#!/bin/sh", "# enpin-managed-hook", "set -e",
+      "#!/bin/sh", "# " + brand + "-managed-hook", "set -e",
       'if [ -f "' + oldCli + '" ]; then', '  node "' + oldCli + '" check --staged' + opts,
-      "else", "  npx --no-install enpin check --staged" + opts, "fi", "",
+      "else", "  npx --no-install " + brand + " check --staged" + opts, "fi", "",
     ].join("\r\n");
     writeFileSync(hook, old, { mode: 0o755 });
     const omitted = install(CLI);
@@ -155,6 +155,23 @@ describe("owned offline pre-commit hook", () => {
     expect(upgraded.status, upgraded.stderr).toBe(0);
     expect(readFileSync(hook, "utf8")).toContain('exec node "$enpin_cli" check --staged' + opts);
     expect(readFileSync(hook, "utf8")).not.toContain("npx");
+  });
+
+  it("diagnoses a legacy offline hook and both project registrations before migration", { timeout: 15_000 }, () => {
+    expect(install(CLI, ...strictFlags).status).toBe(0);
+    const legacy = readFileSync(hook, "utf8").replaceAll("enpin_cli", "pi_charset_cli").replaceAll("enpin", "pi-charset");
+    writeFileSync(hook, legacy);
+    mkdirSync(path.join(gitRoot, ".agents"));
+    writeFileSync(path.join(gitRoot, ".agents", "mcp_config.json"), JSON.stringify({ mcpServers: { enpin: {}, "pi-charset": {} } }));
+    const result = run(process.execPath, CLI, "doctor", "--json");
+    const report = JSON.parse(result.stdout);
+    expect(report.gitHook.preCommitState).toBe("legacy_managed");
+    expect(report.gitHook.refreshCommand).toBe("enpin install-hook " + strictFlags.join(" "));
+    expect(report.protectionLayers.gitPreCommitEnforced).toBe(false);
+    expect(report.projectShadowing[0].detail).toContain('mcpServers["pi-charset"]');
+    expect(report.projectShadowing[0].detail).toContain('mcpServers["enpin"]');
+    expect(install(CLI, ...strictFlags).status).toBe(0);
+    expect(readFileSync(hook, "utf8")).toContain('exec node "$enpin_cli" check --staged ' + strictFlags.join(" "));
   });
 
   it("recognizes a complete prior local path with shell-escaped apostrophes and dollar signs", () => {
