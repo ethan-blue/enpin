@@ -250,10 +250,29 @@ function isNativeBinaryCommand(command: string): boolean {
   return (base.startsWith("enpin-mcp") || base.startsWith("pi-charset-mcp")) && !base.endsWith(".mjs") && !base.endsWith(".js");
 }
 
+function isLegacyPiCharsetArg(arg: string, isRunnerArg = false): boolean {
+  const trimmed = arg.trim();
+  if (!trimmed) return false;
+  const base = path.basename(trimmed);
+  if (/^pi-charset(?:-mcp)?(?:[.-]|@|$)/i.test(base)) return true;
+  if (/(?:^|=|:)pi-charset(?:-mcp)?(?:@|$)/i.test(trimmed)) return true;
+  if (/(?:^|[\\/])node_modules[\\/]pi-charset(?:[\\/]|$)/i.test(trimmed)) return true;
+  if (isRunnerArg && /(?:^|[=/:\\])pi-charset(?:-mcp)?(?:@|[./\\]|$)/i.test(trimmed)) return true;
+  return false;
+}
+
 function isRunnableEntrypoint(command: string | undefined, args: readonly string[] | undefined): boolean {
   if (!command || !Array.isArray(args)) return false;
-  if ([command, args[0]].some(v => typeof v === "string" && /^pi-charset-mcp(?:[.-]|$)/i.test(path.basename(v)))) return false;
-  if (/^npx(?:\.cmd)?$/i.test(path.basename(command)) && args.some(arg => /^pi-charset(?:-mcp)?(?:@|$)/.test(arg))) return false;
+  if (isLegacyPiCharsetArg(command)) return false;
+  if (args[0] !== undefined && (typeof args[0] !== "string" || isLegacyPiCharsetArg(args[0]))) return false;
+  const cmdBase = path.basename(command);
+  if (/^(?:npx|npm|pnpm|bunx)(?:\.(?:cmd|exe|bat|ps1))?$/i.test(cmdBase)) {
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i];
+      if (arg === "--cwd") { i++; continue; }
+      if (typeof arg === "string" && isLegacyPiCharsetArg(arg, true)) return false;
+    }
+  }
   if (isNativeBinaryCommand(command)) {
     return fs.existsSync(command);
   }
@@ -310,13 +329,14 @@ function readJsonMcpEntry(configPath: string): {
     if (records && Object.hasOwn(records, "enpin") && Object.hasOwn(records, "pi-charset")) {
       return { exists: true, root, malformedEntryError: "Both enpin and pi-charset are registered. Keep one before running setup." };
     }
-    const rawEntry = records?.[serverKey(records)];
+    const key = serverKey(records);
+    const rawEntry = records?.[key];
     if (rawEntry !== undefined && (typeof rawEntry !== "object" || rawEntry === null || Array.isArray(rawEntry))) {
-      return { exists: true, root, malformedEntryError: `Existing mcpServers["enpin"] is malformed (expected object)` };
+      return { exists: true, root, malformedEntryError: `Existing mcpServers[${JSON.stringify(key)}] is malformed (expected object)` };
     }
     const entry = rawEntry as JsonMcpRecord | undefined;
     if (entry && isRemoteMcpObject(entry)) {
-      return { exists: true, root, entry, malformedEntryError: `Existing mcpServers["enpin"] uses a remote transport; refusing to overwrite with local stdio` };
+      return { exists: true, root, entry, malformedEntryError: `Existing mcpServers[${JSON.stringify(key)}] uses a remote transport; refusing to overwrite with local stdio` };
     }
     return { exists: true, root, entry };
   } catch (e) {
@@ -325,9 +345,10 @@ function readJsonMcpEntry(configPath: string): {
 }
 
 function backupForRead(root: string, name: string): string {
-  const current = path.join(root, name);
-  if (fs.existsSync(current) || path.basename(root) !== "setup-backups" || path.basename(path.dirname(root)) !== "enpin") return current;
-  return path.join(path.dirname(root), "..", "pi-charset", "setup-backups", name);
+  const resolved = path.resolve(root);
+  const current = path.join(resolved, name);
+  if (fs.existsSync(current) || path.basename(resolved) !== "setup-backups" || path.basename(path.dirname(resolved)) !== "enpin") return current;
+  return path.join(path.dirname(resolved), "..", "pi-charset", "setup-backups", name);
 }
 
 interface SetupBackupRecord {
@@ -354,8 +375,8 @@ function readBackupRecord(backupRoot: string, id: HostClientId): { found: boolea
   try {
     const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as SetupBackupRecord;
     if (parsed.id !== id) return { found: false };
-    const legacy = path.dirname(file) !== backupRoot;
-    return { found: true, record: legacy ? { ...parsed, serverKey: "pi-charset" } : parsed };
+    const legacy = path.resolve(path.dirname(file)) !== path.resolve(backupRoot);
+    return { found: true, record: legacy ? { ...parsed, serverKey: parsed.serverKey ?? "pi-charset" } : parsed };
   } catch {
     return { found: false };
   }
@@ -1073,8 +1094,14 @@ function updateHostRuleFile(
   const eol = body.includes("\r\n") ? "\r\n" : "\n";
   const blockNorm = eol === "\r\n" ? HOST_RULES_BLOCK.replace(/\n/g, "\r\n") : HOST_RULES_BLOCK;
 
-  if (legacyOnly && !body.includes("<!-- pi-charset:rules:start -->")) {
-    return { client: target.client, path: target.targetPath, action: "unchanged", detail: "No legacy rules to migrate" };
+  if (legacyOnly && !body.includes("<!-- pi-charset:rules:start -->") && !body.includes("<!-- pi-charset:rules:end -->")) {
+    return {
+      client: target.client,
+      path: target.targetPath,
+      ...(aliases ? { aliases } : {}),
+      action: "unchanged",
+      detail: "No legacy rules to migrate",
+    };
   }
   const { sIdx, eIdx, endLength } = ruleBounds(body);
   if ((sIdx !== -1) !== (eIdx !== -1) || (sIdx !== -1 && eIdx < sIdx)) {
@@ -1475,7 +1502,16 @@ export function inspectClients(opts: { homeDir?: string; skipCliProbe?: boolean 
           for (const pkg of Array.isArray(settings?.packages) ? settings.packages : []) {
             const src = typeof pkg === "string" ? pkg : pkg?.source;
             if (typeof src !== "string") continue;
-            const name = path.basename(src).replace(/^npm:/, "").split("@")[0].replace(/\.git$/, "");
+            let name = path.basename(src).replace(/^npm:/, "").split("#")[0].split("@")[0].replace(/\.git$/, "");
+            if (!src.startsWith("npm:") && !src.startsWith("git:") && !/^[a-z]+:\/\//i.test(src)) {
+              try {
+                const pkgJsonPath = path.resolve(path.dirname(info.configPath), src, "package.json");
+                if (fs.existsSync(pkgJsonPath)) {
+                  const pkgName = JSON.parse(fs.readFileSync(pkgJsonPath, "utf8"))?.name;
+                  if (typeof pkgName === "string") name = pkgName.replace(/^@[^/]+\//, "");
+                }
+              } catch { /* fallback to basename */ }
+            }
             if (name === "enpin") hasExt = true;
             if (name === "pi-charset") hasLegacy = true;
           }
@@ -1488,7 +1524,13 @@ export function inspectClients(opts: { homeDir?: string; skipCliProbe?: boolean 
         cliPath,
         configPath: info.configPath,
         status: hasLegacy ? "degraded" : hasExt ? "registered" : "unregistered",
-        detail: hasLegacy ? (hasExt ? "Both Pi extensions are configured. Remove pi-charset to avoid duplicate tools." : "Remove pi-charset before installing Enpin.") : hasExt ? "enpin referenced in Pi settings" : "Install via `pi install npm:enpin`",
+        detail: hasLegacy
+          ? (hasExt
+              ? "Conflicting Pi packages detected (both enpin and pi-charset). Remove pi-charset (`pi remove npm:pi-charset`) to avoid duplicate tools."
+              : "Legacy pi-charset Pi package detected. Remove pi-charset (`pi remove npm:pi-charset`) before installing Enpin.")
+          : hasExt
+            ? "enpin referenced in Pi settings"
+            : "Install via `pi install npm:enpin`",
       });
       continue;
     }
@@ -1702,13 +1744,19 @@ export function repairDegradedRegistrations(opts: { homeDir?: string; stateDir?:
   const home = defaultHome(opts.homeDir);
   const backupRoot = defaultBackupRoot(home, opts.stateDir);
   for (const c of inspections) {
-    if (c.id === "pi" || !c.entrypoint || results.some(r => r.id === c.id && r.action === "failed")) continue;
+    if (c.id === "pi" || !c.detected || results.some(r => r.id === c.id && r.action === "failed")) continue;
     for (const target of resolveRuleTargetsForClient(home, Boolean(opts.homeDir), c.id)) {
       if (target.brokenSymlink || !fs.existsSync(target.targetPath)) continue;
       const rule = updateHostRuleFile(target, backupRoot, true, false, true);
       if (rule.action === "updated" || rule.action === "failed") {
-        results.push({ id: c.id, label: c.label, configPath: target.targetPath, action: rule.action,
-          status: rule.action === "updated" ? "registered" : "degraded", detail: rule.detail });
+        results.push({
+          id: c.id,
+          label: c.label,
+          configPath: target.targetPath,
+          action: rule.action,
+          status: rule.action === "updated" ? (c.entrypoint ? "registered" : c.status) : "degraded",
+          detail: rule.detail,
+        });
       }
     }
   }

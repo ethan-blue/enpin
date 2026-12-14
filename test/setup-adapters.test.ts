@@ -2,7 +2,8 @@
 // inside isolated temporary HOME directories (never touches real user settings).
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { inspectClients, inspectHostRules, repairDegradedRegistrations, runSetup } from "../src/setup/adapters";
@@ -214,4 +215,146 @@ it("migrates old tool rules, preserves a legacy key through uninstall and rollba
   expect(runSetup({ ...opts, clients: ["agy"], uninstall: true }).ok).toBe(true);
   expect(runSetup({ ...opts, clients: ["agy"], rollback: true }).ok).toBe(true);
   expect(JSON.parse(readFileSync(json, "utf8"))).toEqual(original);
+});
+
+it("flags legacy pi-charset and npx entrypoints as degraded in doctor without false-flagging enpin checkouts", () => {
+  const legacyDir = path.join(fakeHome, "legacy-install");
+  const legacyMcp = path.join(legacyDir, "pi-charset-mcp.mjs");
+  const legacyNodeModulesMcp = path.join(legacyDir, "node_modules", "pi-charset", "tools", "enpin-mcp.mjs");
+  mkdirSync(path.dirname(legacyNodeModulesMcp), { recursive: true });
+  writeFileSync(legacyMcp, "// legacy\n", "utf8");
+  writeFileSync(legacyNodeModulesMcp, "// legacy pkg\n", "utf8");
+
+  const agyJson = path.join(fakeHome, ".gemini", "config", "mcp_config.json");
+  const claudeJson = path.join(fakeHome, ".claude.json");
+  const cursorJson = path.join(fakeHome, ".cursor", "mcp.json");
+  const codexToml = path.join(fakeHome, ".codex", "config.toml");
+  for (const file of [agyJson, claudeJson, cursorJson, codexToml]) {
+    mkdirSync(path.dirname(file), { recursive: true });
+  }
+
+  writeFileSync(agyJson, JSON.stringify({ mcpServers: { enpin: { command: "npx", args: ["--package=pi-charset@0.2.8", "pi-charset-mcp"] } } }));
+  writeFileSync(claudeJson, JSON.stringify({ mcpServers: { "pi-charset": { command: process.execPath, args: [legacyMcp] } } }));
+  writeFileSync(cursorJson, JSON.stringify({ mcpServers: { "pi-charset": { command: process.execPath, args: [legacyNodeModulesMcp] } } }));
+  writeFileSync(codexToml, `[mcp_servers.enpin]\ncommand = ${JSON.stringify(process.execPath)}\nargs = [${JSON.stringify(MCP_ENTRY)}, "--client", "codex"]\n`);
+
+  const inspected = inspectClients({ homeDir: fakeHome, skipCliProbe: true });
+  expect(inspected.find((c) => c.id === "agy")?.status).toBe("degraded");
+  expect(inspected.find((c) => c.id === "claude")?.status).toBe("degraded");
+  expect(inspected.find((c) => c.id === "cursor")?.status).toBe("degraded");
+  expect(inspected.find((c) => c.id === "codex")?.status).toBe("registered");
+
+  const env = { ...process.env, ENPIN_HOME: fakeHome, ENPIN_DIAGNOSTICS_DIR: path.join(fakeHome, "diag") };
+  const doc = spawnSync(process.execPath, [CLI_BIN, "doctor", fakeHome, "--json"], {
+    cwd: fakeHome,
+    env,
+    encoding: "utf8",
+    windowsHide: true,
+  });
+  expect(doc.status).toBe(0);
+  const parsed = JSON.parse(doc.stdout);
+  expect(parsed.clients.find((c: { id: string }) => c.id === "agy")?.status).toBe("degraded");
+  expect(parsed.clients.find((c: { id: string }) => c.id === "claude")?.status).toBe("degraded");
+  expect(parsed.clients.find((c: { id: string }) => c.id === "cursor")?.status).toBe("degraded");
+});
+
+it("doctor --fix upgrades legacy managed rules in place while preserving custom rules and skipping unmanaged clients", () => {
+  const codexDir = path.join(fakeHome, ".codex");
+  const claudeDir = path.join(fakeHome, ".claude");
+  const geminiCfgDir = path.join(fakeHome, ".gemini", "config");
+  mkdirSync(codexDir, { recursive: true });
+  mkdirSync(claudeDir, { recursive: true });
+  mkdirSync(geminiCfgDir, { recursive: true });
+
+  // Codex has NO config.toml entry yet, only legacy managed rules wrapped in CRLF custom rules.
+  const codexRules = path.join(codexDir, "AGENTS.md");
+  writeFileSync(
+    codexRules,
+    "# Header Custom\r\nKeep me.\r\n\r\n<!-- pi-charset:rules:start -->\r\nOld charset_read rules\r\n<!-- pi-charset:rules:end -->\r\n\r\n# Footer Custom\r\nAlso keep me.\r\n",
+    "utf8",
+  );
+  // Claude has only custom rules (no managed markers), and AGY has no GEMINI.md at all.
+  const claudeRules = path.join(claudeDir, "CLAUDE.md");
+  const customClaude = "# Custom Claude Guidance\nDo not touch.\n";
+  writeFileSync(claudeRules, customClaude, "utf8");
+  const geminiRules = path.join(fakeHome, ".gemini", "GEMINI.md");
+
+  const before = inspectHostRules({ homeDir: fakeHome, skipCliProbe: true });
+  expect(before.find((r) => r.client === "codex")?.status).toBe("missing");
+
+  const repaired = repairDegradedRegistrations({ homeDir: fakeHome, stateDir, mcpEntryPath: MCP_ENTRY });
+  expect(repaired.some((r) => r.id === "codex" && r.action === "updated")).toBe(true);
+
+  const codexAfter = readFileSync(codexRules, "utf8");
+  expect(codexAfter).toContain("# Header Custom\r\nKeep me.\r\n");
+  expect(codexAfter).toContain("<!-- enpin:rules:start -->\r\n");
+  expect(codexAfter).toContain("# Footer Custom\r\nAlso keep me.\r\n");
+  expect(codexAfter).not.toContain("Old charset_read rules");
+  expect(readFileSync(claudeRules, "utf8")).toBe(customClaude);
+  expect(existsSync(geminiRules)).toBe(false);
+
+  // Malformed legacy end-only marker fails cleanly instead of silently claiming unchanged.
+  writeFileSync(claudeRules, "# Custom\n<!-- pi-charset:rules:end -->\n", "utf8");
+  const malformedRepair = repairDegradedRegistrations({ homeDir: fakeHome, stateDir, mcpEntryPath: MCP_ENTRY });
+  expect(malformedRepair.some((r) => r.id === "claude" && r.action === "failed")).toBe(true);
+});
+
+it("reports conflict and removal guidance when both Pi packages exist, without false-flagging local enpin checkouts", () => {
+  const piAgentDir = path.join(fakeHome, ".pi", "agent");
+  mkdirSync(piAgentDir, { recursive: true });
+  const settingsPath = path.join(piAgentDir, "settings.json");
+
+  writeFileSync(
+    settingsPath,
+    JSON.stringify({ packages: ["git:github.com/example/pi-charset.git#v0.2.0", { source: "npm:enpin" }] }),
+    "utf8",
+  );
+  const conflict = inspectClients({ homeDir: fakeHome, skipCliProbe: true }).find((c) => c.id === "pi")!;
+  expect(conflict.status).toBe("degraded");
+  expect(conflict.detail).toMatch(/conflict/i);
+  expect(conflict.detail).toMatch(/remove pi-charset/i);
+
+  // A local checkout folder named `pi-charset` whose package.json declares `name: "enpin"` is healthy.
+  const localCheckout = path.join(fakeHome, "src", "pi-charset");
+  mkdirSync(localCheckout, { recursive: true });
+  writeFileSync(path.join(localCheckout, "package.json"), JSON.stringify({ name: "enpin" }), "utf8");
+  writeFileSync(settingsPath, JSON.stringify({ packages: [path.relative(piAgentDir, localCheckout)] }), "utf8");
+  const clean = inspectClients({ homeDir: fakeHome, skipCliProbe: true }).find((c) => c.id === "pi")!;
+  expect(clean.status).toBe("registered");
+});
+
+it("rolls back legacy pi-charset JSON backups without serverKey via sibling backup fallback", () => {
+  const canonicalJsonHash = (value: Record<string, unknown>): string => {
+    const sorted: Record<string, unknown> = {};
+    for (const k of Object.keys(value).sort()) sorted[k] = value[k];
+    return createHash("sha256").update(JSON.stringify(sorted), "utf8").digest("hex");
+  };
+
+  const agyJson = path.join(fakeHome, ".gemini", "config", "mcp_config.json");
+  mkdirSync(path.dirname(agyJson), { recursive: true });
+  const prevEntry = { command: "node", args: ["very-old.mjs"], env: { LEGACY: "1" } };
+  const installedEntry = { command: "node", args: ["old-pi-charset-mcp.mjs", "--client", "agy"] };
+  writeFileSync(agyJson, JSON.stringify({ mcpServers: { "pi-charset": installedEntry, keep: { command: "python", args: ["k.py"] } } }), "utf8");
+
+  const enpinBackupDir = path.join(fakeHome, "state-root", "enpin", "setup-backups");
+  const legacyBackupDir = path.join(fakeHome, "state-root", "pi-charset", "setup-backups");
+  mkdirSync(legacyBackupDir, { recursive: true });
+  writeFileSync(
+    path.join(legacyBackupDir, "agy.json"),
+    JSON.stringify({
+      id: "agy",
+      kind: "json",
+      savedAt: "2026-01-01T00:00:00.000Z",
+      previous: prevEntry,
+      postEntryHash: canonicalJsonHash(installedEntry),
+    }),
+    "utf8",
+  );
+
+  const rb = runSetup({ clients: ["agy"], homeDir: fakeHome, stateDir: enpinBackupDir, rollback: true });
+  expect(rb.ok).toBe(true);
+  expect(rb.results[0].action).toBe("rolled_back");
+  const doc = JSON.parse(readFileSync(agyJson, "utf8"));
+  expect(Object.keys(doc.mcpServers).sort()).toEqual(["keep", "pi-charset"]);
+  expect(doc.mcpServers["pi-charset"]).toEqual(prevEntry);
 });
