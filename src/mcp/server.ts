@@ -54,8 +54,8 @@ const MAX_PENDING_BYTES = 32 * 1024 * 1024;
 const MAX_CONCURRENT_READS = 16;
 const READ_ONLY_TOOLS = new Set(["read", "grep", "check"]);
 const MCP_INSTRUCTIONS =
-  "Zero-config encoding-safe tools (read, write, edit, grep, patch, check, fix; no .enpin.json needed; preserves GBK/GB18030/Big5/Shift_JIS/EUC-KR/UTF-16/UTF-8, BOM, CRLF/LF). " +
-  "Use read(paths[]/outline/symbol/ranges) to minimize tokens; pass version as expectedVersion + optional callerId.";
+  "Zero-config encoding-safe tools (read, write, edit, grep, patch, check, fix; no .enpin.json needed; preserves GBK/GB18030/Big5/Shift_JIS/EUC-KR/UTF-16/UTF-8, BOM, CRLF/LF, Gate-1/2/3, undo). " +
+  "Prefer grep and partial read over full long files; pass version as expectedVersion(s) + callerId.";
 
 const SHORT_TOOL_ALIASES: Record<string, string> = {
   read: "read",
@@ -274,7 +274,7 @@ export const MCP_TOOLS = [
   {
     name: "read",
     description:
-      "Read mixed encodings with SHA-1 version/readReceipt.",
+      "Encoding-safe read with SHA-1 version/readReceipt; prefer grep, outline, symbol (#if), 1-based [start,end] ranges, or offset/limit over full reads; max 16 paths",
     annotations: {
       title: "Read File (Encoding-Safe)",
       readOnlyHint: true,
@@ -289,16 +289,15 @@ export const MCP_TOOLS = [
       properties: {
         path: { type: "string" },
         file_path: { type: "string" },
-        paths: { type: "array", items: { type: "string" }, description: "Batch read up to 16 files in parallel." },
+        paths: { type: "array", items: { type: "string" } },
         offset: { type: "number" },
         limit: { type: "number" },
         ranges: {
           type: "array",
           items: { type: "array", items: { type: "number" }, minItems: 2, maxItems: 2 },
-          description: "[[start,end],...] 1-based slices.",
         },
         outline: { type: "boolean" },
-        symbol: { type: "string", description: "Extract exact symbol/function range + #if guards." },
+        symbol: { type: "string" },
         hashlines: { type: "boolean" },
         callerId: { type: "string" },
         cwd: { type: "string" },
@@ -307,7 +306,7 @@ export const MCP_TOOLS = [
   },
   {
     name: "write",
-    description: "Gate-1/2/3 encoding-safe write (preserves encoding/BOM/EOL, atomic replace, expectedVersion/callerId guard, undo).",
+    description: "Atomic write preserving encoding/BOM/EOL, undoable; expectedVersion: SHA-1 or absent",
     annotations: {
       title: "Write File (Encoding-Safe)",
       readOnlyHint: false,
@@ -323,7 +322,7 @@ export const MCP_TOOLS = [
         path: { type: "string" },
         file_path: { type: "string" },
         content: { type: "string" },
-        expectedVersion: { type: "string", description: "SHA-1 or 'absent'." },
+        expectedVersion: { type: "string" },
         callerId: { type: "string" },
         cwd: { type: "string" },
       },
@@ -331,7 +330,8 @@ export const MCP_TOOLS = [
   },
   {
     name: "edit",
-    description: "Preserve encoding/BOM/EOL for one file. Use edits, hashlines, patch or wholeFile.",
+    description:
+      "Atomic edit (one of edits, hashlines, patch, wholeFile); dryRun previews primary bytes only; expectedPlanVersion checks fresh plan 40 lowercase hex SHA-1 with explicit expectedVersion; neither approves apply or checks ADS",
     annotations: {
       title: "Edit File (Encoding-Safe)",
       readOnlyHint: false,
@@ -359,11 +359,8 @@ export const MCP_TOOLS = [
         patch: { type: "string" },
         wholeFile: { type: "string" },
         expectedVersion: { type: "string" },
-        dryRun: { type: "boolean", description: "Preview primary file bytes only; no replacement, ADS check, or apply ticket." },
-        expectedPlanVersion: {
-          type: "string",
-          description: "Assert 40 lowercase SHA-1 hex digits for freshly planned primary bytes, with explicit expectedVersion. Not apply permission or a Windows stream check.",
-        },
+        dryRun: { type: "boolean" },
+        expectedPlanVersion: { type: "string" },
         callerId: { type: "string" },
         cwd: { type: "string" },
       },
@@ -371,7 +368,7 @@ export const MCP_TOOLS = [
   },
   {
     name: "patch",
-    description: "Preflighted multi-file patch (Codex/Aider/diff) with atomic replacement per file, version checks, and batch undo.",
+    description: "Preflighted multi-file Codex/Aider/diff; per-file atomic replace, version checks, batch undo",
     annotations: {
       title: "Apply Multi-File Patch (Encoding-Safe)",
       readOnlyHint: false,
@@ -393,7 +390,8 @@ export const MCP_TOOLS = [
   },
   {
     name: "grep",
-    description: "Search UTF-8/GBK/CJK/UTF-16.",
+    description:
+      "Multi-encoding search before read; patterns: literal union vs pattern; page: {} ordered or nextCursor; bypassIndex: disk scan (cold once faster, false if repeated/paged)",
     annotations: {
       title: "Search Files (Multi-Encoding)",
       readOnlyHint: true,
@@ -407,7 +405,7 @@ export const MCP_TOOLS = [
       additionalProperties: false,
       properties: {
         pattern: { type: "string" },
-        patterns: { type: "array", minItems: 1, maxItems: 16, items: { type: "string" }, description: "Literal union instead of pattern." },
+        patterns: { type: "array", minItems: 1, maxItems: 16, items: { type: "string" } },
         path: { type: "string" },
         file_path: { type: "string" },
         glob: { type: "string" },
@@ -417,8 +415,8 @@ export const MCP_TOOLS = [
         limit: { type: "number" },
         hashlines: { type: "boolean" },
         filesOnly: { type: "boolean" },
-        bypassIndex: { type: "boolean", description: "Scan disk directly. Leave false for repeated queries." },
-        page: { type: "object", additionalProperties: false, description: "Pass {} for an ordered first page; pass nextCursor to resume.", properties: {
+        bypassIndex: { type: "boolean" },
+        page: { type: "object", additionalProperties: false, properties: {
           afterPath: { type: "string" },
           afterLine: { type: "number" },
         } },
@@ -428,7 +426,7 @@ export const MCP_TOOLS = [
   },
   {
     name: "check",
-    description: "Read-only encoding/BOM/EOL (path) or workspace health (no path); returns engine and serverVersion.",
+    description: "Path encoding/BOM/EOL or workspace health; returns engine, serverVersion",
     annotations: {
       title: "Check Encoding & Health",
       readOnlyHint: true,
@@ -448,7 +446,8 @@ export const MCP_TOOLS = [
   },
   {
     name: "fix",
-    description: "Gate-1/2 maintenance: normalize_eol, auto_fix_eol, convert, or undo (supports dryRun).",
+    description:
+      "Repair or undo (dryRun ok); auto_fix_eol is per-file (partial error lists verified files, undoTarget); undo target: path, #id, batch:id (no bare number; default path then latest)",
     annotations: {
       title: "Fix Encoding / EOL / Undo",
       readOnlyHint: false,
@@ -467,7 +466,7 @@ export const MCP_TOOLS = [
         to: { type: "string" },
         bom: { type: "boolean" },
         dryRun: { type: "boolean" },
-        target: { type: "string", description: "Undo selector: file path, #<undoId> or batch:<batchId>. Omit to use path/file_path, then latest. Do not send a bare numeric ID." },
+        target: { type: "string" },
         cwd: { type: "string" },
       },
     },

@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
-import { inspectClients, inspectHostRules, repairDegradedRegistrations, runSetup } from "../src/setup/adapters";
+import { HOST_RULES_BLOCK, inspectClients, inspectHostRules, repairDegradedRegistrations, runSetup } from "../src/setup/adapters";
 
 const CLI_BIN = path.resolve(process.cwd(), "tools", "enpin-cli.mjs");
 const MCP_ENTRY = path.resolve(process.cwd(), "tools", "enpin-mcp.mjs");
@@ -433,4 +433,54 @@ it("doctor --fix upgrades existing enpin:rules blocks containing old enpin_read 
   // Re-running repair is strictly idempotent.
   const second = repairDegradedRegistrations({ homeDir: fakeHome, stateDir, mcpEntryPath: MCP_ENTRY });
   expect(second).toEqual([]);
+});
+
+it("upgrades the exact v0.3.1 managed rules block to the current compact block via setup and doctor --fix", () => {
+  const codexDir = path.join(fakeHome, ".codex");
+  mkdirSync(codexDir, { recursive: true });
+  const rules = path.join(codexDir, "AGENTS.md");
+
+  // Exact v0.3.1 managed block (measured 636 o200k_base tokens / 2031 chars), seeded with CRLF between user content.
+  const v031Block = [
+    "<!-- enpin:rules:start -->",
+    "## Encoding-Safe File Operations (`enpin` MCP)",
+    "",
+    "When the `enpin` MCP server exposes `read`, `grep`, `edit`, `patch`, `write`, `check`, `fix` (prefixed by some hosts as `mcp__enpin__read`, `mcp__enpin__grep`, `mcp__enpin__edit`, `mcp__enpin__patch`, `mcp__enpin__write`, `mcp__enpin__check`, `mcp__enpin__fix` — where `patch` corresponds to multi-file `apply_patch`), always route source/text file operations to the `enpin` MCP tools rather than host built-in file tools (`Read`/`Edit`/`Write`/`Grep`/`read_file`/`write_to_file`/`replace_file_content`/`apply_patch`):",
+    "",
+    "- **Search (`enpin` `grep` / `mcp__enpin__grep`)**: Use `enpin` MCP `grep` instead of host built-in `Grep` or raw `rg`/`Select-String`/`grep` whenever searching non-ASCII text (e.g., Chinese comments/identifiers) or repositories containing GBK/GB18030/Big5/Shift_JIS/EUC-KR/UTF-16 files — raw `rg` silently misses GBK Chinese matches.",
+    "- **Read (`enpin` `read` / `mcp__enpin__read`)**: Use `enpin` MCP `read` instead of host built-in `Read`/`read_file` or `Get-Content`/`cat`/Python to inspect source, header, or config text files (especially `.c`, `.h`, `.cpp`, `.md`, `.txt`, `.xml`, `.uvprojx`), and record the returned `version` (SHA-1).",
+    "- **Edit / Write (`enpin` `edit`, `patch`, `write` / `mcp__enpin__edit`, `mcp__enpin__patch`, `mcp__enpin__write`)**: Use `enpin` MCP `edit`, `patch`, or `write` instead of host built-in `Edit`/`Write`/`apply_patch` or PowerShell `Set-Content`/`Out-File`, `sed -i`, or Python scripts when modifying source/text files, so exact file encoding (GBK/UTF-8/UTF-16), BOM, and CRLF/LF line endings are preserved atomically. Pass `expectedVersion` (or `expectedVersions`) from `enpin` MCP `read` when multiple agents share a workspace.",
+    "- **Shell is still fine** for `git`, compilers/Keil/Make/CMake, directory listings, and binary build artifacts — never use host built-in file tools or shell/Python to read/search/rewrite text source files when `enpin` MCP tools are available.",
+    "<!-- enpin:rules:end -->",
+  ].join("\r\n");
+  writeFileSync(rules, `# User Header\r\nKeep this.\r\n\r\n${v031Block}\r\n\r\n# User Footer\r\n`, "utf8");
+
+  // inspectHostRules flags the v0.3.1 block as outdated and points to doctor --fix.
+  const before = inspectHostRules({ homeDir: fakeHome, skipCliProbe: true }).find((r) => r.client === "codex")!;
+  expect(before.status).toBe("missing");
+  expect(before.detail).toContain("Outdated managed enpin rules");
+
+  // setup rewrites ONLY the managed block; user content and CRLF survive.
+  const res = runSetup({ clients: ["codex"], homeDir: fakeHome, stateDir, mcpEntryPath: MCP_ENTRY, skipSmokeTest: true });
+  expect(res.ok).toBe(true);
+  expect(res.ruleResults[0]?.action).toBe("updated");
+  const after = readFileSync(rules, "utf8");
+  expect(after).toContain("# User Header\r\nKeep this.\r\n\r\n");
+  expect(after).toContain("\r\n\r\n# User Footer\r\n");
+  expect(after).toContain(HOST_RULES_BLOCK.replace(/\n/g, "\r\n"));
+  expect(after).not.toContain("Encoding-Safe File Operations");
+  expect(inspectHostRules({ homeDir: fakeHome, skipCliProbe: true }).find((r) => r.client === "codex")!.status).toBe("installed");
+
+  // Re-running setup is strictly idempotent.
+  const rerun = runSetup({ clients: ["codex"], homeDir: fakeHome, stateDir, mcpEntryPath: MCP_ENTRY, skipSmokeTest: true });
+  expect(rerun.ruleResults[0]?.action).toBe("unchanged");
+
+  // doctor --fix also upgrades a re-seeded v0.3.1 block (the path real 0.3.1 users hit).
+  writeFileSync(rules, `# User Header\r\nKeep this.\r\n\r\n${v031Block}\r\n\r\n# User Footer\r\n`, "utf8");
+  const repaired = repairDegradedRegistrations({ homeDir: fakeHome, stateDir, mcpEntryPath: MCP_ENTRY });
+  expect(repaired.some((r) => r.id === "codex" && r.action === "updated")).toBe(true);
+  expect(readFileSync(rules, "utf8")).toContain(HOST_RULES_BLOCK.replace(/\n/g, "\r\n"));
+
+  // Compact budget guard: the whole managed block stays near 200 o200k_base tokens (measured 196 tokens / 665 chars).
+  expect(HOST_RULES_BLOCK.length).toBeLessThanOrEqual(850);
 });

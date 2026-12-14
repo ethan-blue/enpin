@@ -946,14 +946,12 @@ function ruleBounds(body: string) {
 
 export const HOST_RULES_BLOCK = [
   HOST_RULES_START,
-  "## Encoding-Safe File Operations (`enpin` MCP)",
+  "## Enpin MCP file rules",
   "",
-  "When the `enpin` MCP server exposes `read`, `grep`, `edit`, `patch`, `write`, `check`, `fix` (prefixed by some hosts as `mcp__enpin__read`, `mcp__enpin__grep`, `mcp__enpin__edit`, `mcp__enpin__patch`, `mcp__enpin__write`, `mcp__enpin__check`, `mcp__enpin__fix` — where `patch` corresponds to multi-file `apply_patch`), always route source/text file operations to the `enpin` MCP tools rather than host built-in file tools (`Read`/`Edit`/`Write`/`Grep`/`read_file`/`write_to_file`/`replace_file_content`/`apply_patch`):",
+  "When available, use `enpin` MCP for source/text files (`read`, `grep`, `edit`, `patch`, `write`, `check`, `fix`, e.g. `mcp__enpin__read`). Avoid encoding errors and preserve BOM and CRLF/LF across GBK, GB18030, Big5, Shift_JIS, EUC-KR and UTF-16.",
   "",
-  "- **Search (`enpin` `grep` / `mcp__enpin__grep`)**: Use `enpin` MCP `grep` instead of host built-in `Grep` or raw `rg`/`Select-String`/`grep` whenever searching non-ASCII text (e.g., Chinese comments/identifiers) or repositories containing GBK/GB18030/Big5/Shift_JIS/EUC-KR/UTF-16 files — raw `rg` silently misses GBK Chinese matches.",
-  "- **Read (`enpin` `read` / `mcp__enpin__read`)**: Use `enpin` MCP `read` instead of host built-in `Read`/`read_file` or `Get-Content`/`cat`/Python to inspect source, header, or config text files (especially `.c`, `.h`, `.cpp`, `.md`, `.txt`, `.xml`, `.uvprojx`), and record the returned `version` (SHA-1).",
-  "- **Edit / Write (`enpin` `edit`, `patch`, `write` / `mcp__enpin__edit`, `mcp__enpin__patch`, `mcp__enpin__write`)**: Use `enpin` MCP `edit`, `patch`, or `write` instead of host built-in `Edit`/`Write`/`apply_patch` or PowerShell `Set-Content`/`Out-File`, `sed -i`, or Python scripts when modifying source/text files, so exact file encoding (GBK/UTF-8/UTF-16), BOM, and CRLF/LF line endings are preserved atomically. Pass `expectedVersion` (or `expectedVersions`) from `enpin` MCP `read` when multiple agents share a workspace.",
-  "- **Shell is still fine** for `git`, compilers/Keil/Make/CMake, directory listings, and binary build artifacts — never use host built-in file tools or shell/Python to read/search/rewrite text source files when `enpin` MCP tools are available.",
+  "- Prefer `outline`, `symbol`, `ranges` or `offset`/`limit` for large files. Use the SHA-1 `version` from `read` as `expectedVersion` for edit/write or map paths to versions in `expectedVersions` for patch.",
+  "- Never bypass Enpin with host built-in file tools, shell or Python. Shell is fine for git, builds and listings.",
   HOST_RULES_END,
 ].join("\n");
 

@@ -42,8 +42,8 @@ const MAX_PENDING_REQUESTS: usize = 64;
 const MAX_PENDING_BYTES: usize = 32 * 1024 * 1024;
 
 const MCP_INSTRUCTIONS: &str = concat!(
-    "Zero-config encoding-safe tools (no .enpin.json needed; preserves GBK/GB18030/Big5/Shift_JIS/EUC-KR/UTF-16/UTF-8, BOM, CRLF/LF). ",
-    "Use paths[]/outline/symbol/ranges to minimize tokens; pass version as expectedVersion + optional callerId."
+    "Zero-config encoding-safe tools (read, write, edit, grep, patch, check, fix; no .enpin.json needed; preserves GBK/GB18030/Big5/Shift_JIS/EUC-KR/UTF-16/UTF-8, BOM, CRLF/LF, Gate-1/2/3, undo). ",
+    "Prefer grep and partial read over full long files; pass version as expectedVersion(s) + callerId."
 );
 
 fn write_outcome_content(out: &enpin_core::store::WriteOutcome, path: &Path) -> Value {
@@ -61,7 +61,7 @@ fn mcp_tools_schema() -> Value {
     json!([
         {
             "name": "read",
-            "description": "Encoding-safe read (GBK/GB18030/CJK/UTF-16/UTF-8) returning SHA-1 version/readReceipt. Supports batch paths[], outline, symbol, ranges, offset/limit, hashlines.",
+            "description": "Encoding-safe read with SHA-1 version/readReceipt; prefer grep, outline, symbol (#if), 1-based [start,end] ranges, or offset/limit over full reads; max 16 paths",
             "annotations": { "title": "Read File (Encoding-Safe)", "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
             "_meta": { "antigravity/alwaysLoad": true },
             "inputSchema": {
@@ -70,12 +70,12 @@ fn mcp_tools_schema() -> Value {
                 "properties": {
                     "path": { "type": "string" },
                     "file_path": { "type": "string" },
-                    "paths": { "type": "array", "items": { "type": "string" }, "description": "Batch read up to 16 files in parallel." },
+                    "paths": { "type": "array", "items": { "type": "string" } },
                     "offset": { "type": "number" },
                     "limit": { "type": "number" },
-                    "ranges": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }, "description": "[[start,end],...] 1-based slices." },
+                    "ranges": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 } },
                     "outline": { "type": "boolean" },
-                    "symbol": { "type": "string", "description": "Extract exact symbol/function range + #if guards." },
+                    "symbol": { "type": "string" },
                     "hashlines": { "type": "boolean" },
                     "callerId": { "type": "string" },
                     "cwd": { "type": "string" }
@@ -84,7 +84,7 @@ fn mcp_tools_schema() -> Value {
         },
         {
             "name": "write",
-            "description": "Gate-1/2/3 encoding-safe write (preserves encoding/BOM/EOL, atomic replace, expectedVersion/callerId guard, undo).",
+            "description": "Atomic write preserving encoding/BOM/EOL, undoable; expectedVersion: SHA-1 or absent",
             "annotations": { "title": "Write File (Encoding-Safe)", "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false },
             "inputSchema": {
                 "type": "object",
@@ -94,7 +94,7 @@ fn mcp_tools_schema() -> Value {
                     "path": { "type": "string" },
                     "file_path": { "type": "string" },
                     "content": { "type": "string" },
-                    "expectedVersion": { "type": "string", "description": "SHA-1 or 'absent'." },
+                    "expectedVersion": { "type": "string" },
                     "callerId": { "type": "string" },
                     "cwd": { "type": "string" }
                 }
@@ -102,7 +102,7 @@ fn mcp_tools_schema() -> Value {
         },
         {
             "name": "edit",
-            "description": "Atomic encoding/BOM/EOL-preserving edit. Pass one of: edits, hashlines, patch, or wholeFile.",
+            "description": "Atomic edit (one of edits, hashlines, patch, wholeFile); dryRun previews primary bytes only; expectedPlanVersion checks fresh plan 40 lowercase hex SHA-1 with explicit expectedVersion; neither approves apply or checks ADS",
             "annotations": { "title": "Edit File (Encoding-Safe)", "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false },
             "_meta": { "antigravity/alwaysLoad": true },
             "inputSchema": {
@@ -117,10 +117,7 @@ fn mcp_tools_schema() -> Value {
                     "wholeFile": { "type": "string" },
                     "expectedVersion": { "type": "string" },
                     "dryRun": { "type": "boolean" },
-                    "expectedPlanVersion": {
-                        "type": "string", "pattern": "^[0-9a-f]{40}$",
-                        "description": "Require the encoded primary bytes of the fresh plan to match this SHA-1. Requires explicit original expectedVersion; not an apply authorization."
-                    },
+                    "expectedPlanVersion": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
                     "callerId": { "type": "string" },
                     "cwd": { "type": "string" }
                 }
@@ -128,7 +125,7 @@ fn mcp_tools_schema() -> Value {
         },
         {
             "name": "patch",
-            "description": "Preflighted multi-file patch (Codex/Aider/diff) with atomic replacement per file, version checks, and batch undo.",
+            "description": "Preflighted multi-file Codex/Aider/diff; per-file atomic replace, version checks, batch undo",
             "annotations": { "title": "Apply Multi-File Patch (Encoding-Safe)", "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false },
             "inputSchema": {
                 "type": "object",
@@ -144,7 +141,7 @@ fn mcp_tools_schema() -> Value {
         },
         {
             "name": "grep",
-            "description": "Multi-encoding in-process search (UTF-8/GBK/GB18030/CJK/UTF-16) with incremental trigram index. Supports filesOnly and hashlines.",
+            "description": "Multi-encoding search before read; patterns: literal union vs pattern; page: {} ordered or nextCursor; bypassIndex: disk scan (cold once faster, false if repeated/paged)",
             "annotations": { "title": "Search Files (Multi-Encoding)", "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
             "_meta": { "antigravity/alwaysLoad": true },
             "inputSchema": {
@@ -152,7 +149,7 @@ fn mcp_tools_schema() -> Value {
                 "additionalProperties": false,
                 "properties": {
                     "pattern": { "type": "string" },
-                    "patterns": { "type": "array", "minItems": 1, "maxItems": 16, "items": { "type": "string" }, "description": "Search for any of these literals in one pass. Pass pattern or patterns." },
+                    "patterns": { "type": "array", "minItems": 1, "maxItems": 16, "items": { "type": "string" } },
                     "path": { "type": "string" },
                     "file_path": { "type": "string" },
                     "glob": { "type": "string" },
@@ -162,8 +159,8 @@ fn mcp_tools_schema() -> Value {
                     "limit": { "type": "number" },
                     "filesOnly": { "type": "boolean" },
                     "hashlines": { "type": "boolean" },
-                    "bypassIndex": { "type": "boolean", "description": "bypassIndex: skip the trigram index and scan disk directly. Cold first page on a large tree: true is faster; fetching several pages: leave false so later pages reuse the index." },
-                    "page": { "type": "object", "additionalProperties": false, "description": "Pass {} for an ordered first page; pass nextCursor to resume.", "properties": {
+                    "bypassIndex": { "type": "boolean" },
+                    "page": { "type": "object", "additionalProperties": false, "properties": {
                         "afterPath": { "type": "string" },
                         "afterLine": { "type": "number" }
                     } },
@@ -173,7 +170,7 @@ fn mcp_tools_schema() -> Value {
         },
         {
             "name": "check",
-            "description": "Read-only encoding/BOM/EOL (path) or workspace health (no path); returns engine and serverVersion.",
+            "description": "Path encoding/BOM/EOL or workspace health; returns engine, serverVersion",
             "annotations": { "title": "Check File or Workspace Encoding", "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
             "inputSchema": {
                 "type": "object",
@@ -187,7 +184,7 @@ fn mcp_tools_schema() -> Value {
         },
         {
             "name": "fix",
-            "description": "Gate-1/2 maintenance: normalize_eol, auto_fix_eol, convert, or undo (supports dryRun). Auto-fix is not cross-file atomic; a partial error may include the verified files and their undo target.",
+            "description": "Repair or undo (dryRun ok); auto_fix_eol is per-file (partial error lists verified files, undoTarget); undo target: path, #id, batch:id (no bare number; default path then latest)",
             "annotations": { "title": "Fix Encoding / Line Endings / Undo", "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false },
             "inputSchema": {
                 "type": "object",
@@ -200,7 +197,7 @@ fn mcp_tools_schema() -> Value {
                     "to": { "type": "string" },
                     "bom": { "type": "boolean" },
                     "dryRun": { "type": "boolean" },
-                    "target": { "type": "string", "description": "Undo selector: file path, #<undoId> or batch:<batchId>. Omit to use path/file_path, then latest. Do not send a bare numeric ID." },
+                    "target": { "type": "string" },
                     "cwd": { "type": "string" }
                 }
             }
