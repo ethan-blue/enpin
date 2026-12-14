@@ -55,7 +55,7 @@ describe("Property tests for historical bug classes & implicit invariants", () =
     clearDecodedReadCache();
     clearReadBaselines();
     clearJournal();
-    dir = mkdtempSync(path.join(tmpdir(), "pi-charset-prop-"));
+    dir = mkdtempSync(path.join(tmpdir(), "enpin-prop-"));
   });
 
   afterEach(() => {
@@ -126,7 +126,7 @@ describe("Property tests for historical bug classes & implicit invariants", () =
     const gbkPath = path.join(dir, "guard.c");
     const origBytes = iconv.encode("// 嵌入式保护测试文件\r\nint x = 1;\r\n", "GBK");
     writeFileSync(gbkPath, origBytes);
-    writeFileSync(path.join(dir, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK", unmappable: "error" }));
+    writeFileSync(path.join(dir, ".enpin.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK", unmappable: "error" }));
 
     // No-op edit plans across all 3 planners always report changed=false.
     const text = "// 嵌入式保护测试文件\nint x = 1;\n";

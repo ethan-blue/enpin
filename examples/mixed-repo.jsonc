@@ -1,7 +1,7 @@
 // Multi-module mixed-encoding repository: UTF-8 by default, with a dedicated GBK legacy subdirectory.
 // If GBK and UTF-8 files coexist in the same directory, omit directory overrides and rely on per-file byte classification.
 {
-  "$schema": "https://raw.githubusercontent.com/ethan-blue/pi-charset/main/schema/pi-charset.schema.json",
+  "$schema": "https://raw.githubusercontent.com/ethan-blue/enpin/main/schema/enpin.schema.json",
   "sourceEncoding": "UTF-8",
   "overrides": [{ "pattern": "legacy-gbk/**", "encoding": "GBK" }]
 }

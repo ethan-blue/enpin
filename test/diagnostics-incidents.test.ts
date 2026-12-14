@@ -9,7 +9,7 @@ import { promisify } from "node:util";
 import { buildIssueUrl, IncidentRecorder, issueDraft, normalizeIncident } from "../src/diagnostics/incidents";
 
 const execFileAsync = promisify(execFile);
-const CLI_BIN = path.resolve(process.cwd(), "tools", "pi-charset-cli.mjs");
+const CLI_BIN = path.resolve(process.cwd(), "tools", "enpin-cli.mjs");
 const DIST_INCIDENTS = path.resolve(process.cwd(), "dist", "diagnostics", "incidents.js");
 
 const runtime = { client: "agy", packageVersion: "0.1.8" };
@@ -49,7 +49,7 @@ describe("Local privacy-first incident recorder", () => {
     expect(draft.body).toMatch(/not proof of root cause/);
     expect(draft.body).not.toMatch(/PRIVATE_C_CODE|TOKEN_SECRET/);
     const url = buildIssueUrl(v!);
-    expect(url).toContain("https://github.com/ethan-blue/pi-charset/issues/new");
+    expect(url).toContain("https://github.com/ethan-blue/enpin/issues/new");
   });
 
   it("ignores expected safety rejections and replaces unknown dimensions instead of echoing them", () => {
@@ -156,8 +156,8 @@ describe("Local privacy-first incident recorder", () => {
     const afterMany = await check.list();
     expect(afterMany).toHaveLength(2);
 
-    // Verify `pi-charset feedback list | preview | issue-url | clear` over real CLI with PI_CHARSET_DIAGNOSTICS_DIR.
-    const env = { ...process.env, PI_CHARSET_DIAGNOSTICS_DIR: procRoot };
+    // Verify `enpin feedback list | preview | issue-url | clear` over real CLI with ENPIN_DIAGNOSTICS_DIR.
+    const env = { ...process.env, ENPIN_DIAGNOSTICS_DIR: procRoot };
     const listOut = spawnSync(process.execPath, [CLI_BIN, "feedback", "list"], { env, encoding: "utf8", windowsHide: true });
     expect(listOut.status).toBe(0);
     const items = JSON.parse(listOut.stdout);
@@ -170,7 +170,7 @@ describe("Local privacy-first incident recorder", () => {
 
     const urlOut = spawnSync(process.execPath, [CLI_BIN, "feedback", "issue-url", fp], { env, encoding: "utf8", windowsHide: true });
     expect(urlOut.status).toBe(0);
-    expect(urlOut.stdout.trim()).toMatch(/^https:\/\/github\.com\/ethan-blue\/pi-charset\/issues\/new\?/);
+    expect(urlOut.stdout.trim()).toMatch(/^https:\/\/github\.com\/ethan-blue\/enpin\/issues\/new\?/);
 
     const cleared = spawnSync(process.execPath, [CLI_BIN, "feedback", "clear"], { env, encoding: "utf8", windowsHide: true });
     expect(cleared.status).toBe(0);

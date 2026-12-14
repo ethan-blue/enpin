@@ -1,7 +1,7 @@
-// Persistent stdio JSON-RPC client connecting Pi's thin TypeScript adapter to the native Rust `pi-charset-mcp` core.
+// Persistent stdio JSON-RPC client connecting Pi's thin TypeScript adapter to the native Rust `enpin-mcp` core.
 // Reuses a single long-lived child process per Pi session, verifies exact version parity on handshake,
 // forwards AbortSignal as `notifications/cancelled`, recovers from crashes with bounded retries, and
-// falls back transparently to the TypeScript reference core when unavailable or opted out (`PI_CHARSET_ENGINE=node`).
+// falls back transparently to the TypeScript reference core when unavailable or opted out (`ENPIN_ENGINE=node`).
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -50,6 +50,8 @@ export interface NativeClientStatus {
   readonly reason: string;
 }
 
+class NativeProcessFailure extends Error {}
+
 interface PendingRequest {
   resolve: (msg: Record<string, unknown>) => void;
   reject: (err: Error) => void;
@@ -67,10 +69,10 @@ function makeAbortError(message = "Operation aborted"): Error {
   return err;
 }
 
-/** Resolve the native Rust binary, honoring `PI_CHARSET_ENGINE=node` and explicit `PI_CHARSET_RUST_MCP_BIN`. */
+/** Resolve the native Rust binary, honoring `ENPIN_ENGINE=node` and explicit `ENPIN_RUST_MCP_BIN`. */
 export function resolvePiNativeBinary(packageRoot?: string): string | null {
-  if ((process.env.PI_CHARSET_ENGINE ?? "").trim().toLowerCase() === "node") return null;
-  const override = process.env.PI_CHARSET_RUST_MCP_BIN?.trim();
+  if (((process.env.ENPIN_ENGINE ?? process.env.PI_CHARSET_ENGINE) ?? "").trim().toLowerCase() === "node") return null;
+  const override = (process.env.ENPIN_RUST_MCP_BIN ?? process.env.PI_CHARSET_RUST_MCP_BIN)?.trim();
   if (override) {
     return fs.existsSync(override) ? path.resolve(override) : null;
   }
@@ -84,10 +86,11 @@ export class NativeCharsetClient {
   private readyPromise: Promise<boolean> | null = null;
   private verifiedVersion: string | null = null;
   private nextId = 1;
-  private stdoutBuf = "";
+  private readonly stdoutParts: string[] = [];
   private pending = new Map<number, PendingRequest>();
   private crashTimestamps: number[] = [];
   private disabledReason: string | null = null;
+  private lastNativeFailed = false;
   private closed = false;
 
   constructor(cwd: string, options?: { binaryPath?: string | null; packageRoot?: string }) {
@@ -96,8 +99,8 @@ export class NativeCharsetClient {
       ? options.binaryPath
       : resolvePiNativeBinary(options?.packageRoot);
     if (!this.binaryPath) {
-      this.disabledReason = (process.env.PI_CHARSET_ENGINE ?? "").trim().toLowerCase() === "node"
-        ? "opted out via PI_CHARSET_ENGINE=node"
+      this.disabledReason = ((process.env.ENPIN_ENGINE ?? process.env.PI_CHARSET_ENGINE) ?? "").trim().toLowerCase() === "node"
+        ? "opted out via ENPIN_ENGINE=node"
         : "native binary not present for this platform";
     }
     LIVE_CLIENTS.add(this);
@@ -105,28 +108,35 @@ export class NativeCharsetClient {
   }
 
   status(): NativeClientStatus {
-    const active = !this.disabledReason && !this.closed && this.binaryPath !== null;
+    const fallback = this.disabledReason ?? (this.closed
+      ? "client closed"
+      : this.lastNativeFailed ? "last native attempt failed; eligible calls may retry" : null);
+    const running = this.proc !== null && this.proc.exitCode === null
+      && this.proc.signalCode === null && this.verifiedVersion === PLUGIN_VERSION;
     return {
-      engine: active ? "rust-native" : "node",
+      engine: fallback ? "node" : "rust-native",
       binaryPath: this.binaryPath,
-      running: this.proc !== null && this.proc.exitCode === null,
-      version: this.verifiedVersion,
-      reason: this.disabledReason ?? (this.proc ? "persistent child connected" : "ready (lazy start)"),
+      running,
+      version: running ? this.verifiedVersion : null,
+      reason: fallback ?? (running ? "persistent child verified"
+        : this.readyPromise ? "starting (not yet verified)" : "lazy start (not yet verified)"),
     };
   }
 
   /** Ensure the persistent Rust child is spawned and version-verified; returns false to trigger clean TS fallback. */
   async ensureReady(): Promise<boolean> {
     if (this.closed || this.disabledReason || !this.binaryPath) return false;
-    if (this.proc && this.proc.exitCode === null && this.verifiedVersion === PLUGIN_VERSION) {
+    if (this.proc && this.proc.exitCode === null && this.proc.signalCode === null && this.verifiedVersion === PLUGIN_VERSION) {
       return true;
     }
     if (this.readyPromise) return this.readyPromise;
 
-    this.readyPromise = this.startAndHandshake().finally(() => {
-      this.readyPromise = null;
+    const attempt = this.startAndHandshake().finally(() => {
+      // A reset may let a replacement start before this attempt unwinds.
+      if (this.readyPromise === attempt) this.readyPromise = null;
     });
-    return this.readyPromise;
+    this.readyPromise = attempt;
+    return attempt;
   }
 
   private async startAndHandshake(): Promise<boolean> {
@@ -139,7 +149,7 @@ export class NativeCharsetClient {
     }
 
     this.killImmediate();
-    this.stdoutBuf = "";
+    this.stdoutParts.length = 0;
 
     let child: ChildProcessWithoutNullStreams;
     try {
@@ -154,24 +164,20 @@ export class NativeCharsetClient {
       (child.stdin as unknown as { unref?: () => void }).unref?.();
       (child.stdout as unknown as { unref?: () => void }).unref?.();
       (child.stderr as unknown as { unref?: () => void }).unref?.();
-    } catch (err) {
-      this.disabledReason = `spawn failed: ${err instanceof Error ? err.message : String(err)}`;
-      recordNativeIncident("CLIENT_STARTUP_FAILED", "initialize", "startup");
+    } catch {
+      this.noteFailure(true);
       return false;
     }
 
     this.proc = child;
-    child.stdout.setEncoding("utf8").on("data", (chunk: string) => this.onStdout(chunk));
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+      if (this.proc === child) this.onStdout(chunk);
+    });
     child.stderr.resume();
-    child.stdin.on("error", () => {
-      if (this.proc === child) this.handleChildExit(child);
-    });
-    child.on("error", () => {
-      if (this.proc === child) this.handleChildExit(child);
-    });
-    child.on("exit", () => {
-      if (this.proc === child) this.handleChildExit(child);
-    });
+    const onFailure = () => this.failChild(child);
+    child.stdin.on("error", onFailure);
+    child.on("error", onFailure);
+    child.on("exit", onFailure);
 
     try {
       const initMsg = await this.sendRawRequest(
@@ -179,42 +185,55 @@ export class NativeCharsetClient {
         {
           protocolVersion: "2025-03-26",
           capabilities: {},
-          clientInfo: { name: "pi-charset-extension", version: PLUGIN_VERSION },
+          clientInfo: { name: "enpin-extension", version: PLUGIN_VERSION },
         },
         undefined,
         INIT_TIMEOUT_MS,
       );
+      if (this.proc !== child || this.closed) return false;
       const result = initMsg.result as { serverInfo?: { engine?: string; version?: string } } | undefined;
       const engine = result?.serverInfo?.engine;
       const version = result?.serverInfo?.version;
       if (engine !== "rust-native" || version !== PLUGIN_VERSION) {
-        recordNativeIncident("CLIENT_STARTUP_FAILED", "initialize", "startup");
-        this.disabledReason = `native binary version/engine mismatch (got engine=${String(engine)} version=${String(version)}, expected rust-native ${PLUGIN_VERSION})`;
-        this.killImmediate();
+        // Compatibility failures stay disabled, unlike a retryable launch failure.
+        this.disabledReason = "native binary version/engine mismatch";
+        this.failChild(child);
         return false;
       }
       this.verifiedVersion = version;
+      this.lastNativeFailed = false;
       return true;
     } catch {
-      if (!this.closed && this.proc === child) recordNativeIncident("CLIENT_STARTUP_FAILED", "initialize", "startup");
-      this.crashTimestamps.push(Date.now());
-      this.killImmediate();
+      this.failChild(child);
       return false;
     }
   }
 
   private onStdout(chunk: string): void {
-    this.stdoutBuf += chunk;
-    let nl: number;
-    while ((nl = this.stdoutBuf.indexOf("\n")) !== -1) {
-      const line = this.stdoutBuf.slice(0, nl).trim();
-      this.stdoutBuf = this.stdoutBuf.slice(nl + 1);
+    // Scan each chunk once. Joining an unfinished frame on every read is quadratic.
+    let start = 0;
+    while (start < chunk.length) {
+      const nl = chunk.indexOf("\n", start);
+      if (nl < 0) {
+        this.stdoutParts.push(chunk.slice(start));
+        return;
+      }
+      let line = chunk.slice(start, nl);
+      start = nl + 1;
+      if (this.stdoutParts.length) {
+        this.stdoutParts.push(line);
+        line = this.stdoutParts.join("");
+        this.stdoutParts.length = 0;
+      }
+      line = line.trim();
       if (!line) continue;
       let msg: Record<string, unknown>;
       try {
         msg = JSON.parse(line) as Record<string, unknown>;
       } catch {
-        recordNativeIncident("MCP_PROTOCOL_ERROR", "unknown", "transport");
+        if (this.verifiedVersion === PLUGIN_VERSION) {
+          recordNativeIncident("MCP_PROTOCOL_ERROR", "unknown", "transport");
+        }
         continue;
       }
       const id = typeof msg.id === "number" ? msg.id : null;
@@ -228,20 +247,21 @@ export class NativeCharsetClient {
     }
   }
 
-  private handleChildExit(child: ChildProcessWithoutNullStreams): void {
-    if (this.proc === child) {
-      this.proc = null;
-      this.verifiedVersion = null;
-    }
-    if (!this.closed) {
-      this.crashTimestamps.push(Date.now());
-    }
-    const err = new Error("Native pi-charset-mcp process exited");
-    for (const [id, entry] of this.pending) {
-      this.pending.delete(id);
-      entry.cleanupAbort?.();
-      entry.reject(err);
-    }
+  private noteFailure(startup: boolean): void {
+    this.lastNativeFailed = true;
+    this.crashTimestamps.push(Date.now());
+    if (startup) recordNativeIncident("CLIENT_STARTUP_FAILED", "initialize", "startup");
+    else recordNativeIncident("MCP_PROTOCOL_ERROR", "unknown", "transport");
+  }
+
+  private failChild(child: ChildProcessWithoutNullStreams): void {
+    // Spawn errors, stdin errors, exit and the handshake rejection can report the
+    // same failure. Only the current owner can retire and account for that child.
+    if (this.proc !== child || this.closed) return;
+    const startup = this.verifiedVersion !== PLUGIN_VERSION;
+    this.killImmediate();
+    this.rejectAllPending(new NativeProcessFailure("Native enpin-mcp process exited"));
+    this.noteFailure(startup);
   }
 
   private sendRawRequest(
@@ -254,8 +274,9 @@ export class NativeCharsetClient {
       return Promise.reject(makeAbortError());
     }
     const child = this.proc;
-    if (!child || child.exitCode !== null || child.stdin.destroyed) {
-      return Promise.reject(new Error("Native pi-charset-mcp process is not running"));
+    if (!child || child.exitCode !== null || child.signalCode !== null || child.stdin.destroyed) {
+      if (child) this.failChild(child);
+      return Promise.reject(new NativeProcessFailure("Native enpin-mcp process is not running"));
     }
 
     const id = this.nextId++;
@@ -351,7 +372,8 @@ export class NativeCharsetClient {
       };
     } catch (err) {
       if (err instanceof Error && err.name === "AbortError") throw err;
-      if (!this.closed && !(err instanceof Error && err.message.endsWith("client reset"))) {
+      if (!this.closed && !(err instanceof NativeProcessFailure)
+          && !(err instanceof Error && err.message.endsWith("client reset"))) {
         recordNativeIncident("MCP_PROTOCOL_ERROR", name.replace(/^charset_/, ""), "transport");
       }
       return null;
@@ -378,8 +400,7 @@ export class NativeCharsetClient {
     }
   }
 
-  private rejectAllPending(reason: string): void {
-    const err = new Error(reason);
+  private rejectAllPending(err: Error): void {
     for (const [id, entry] of this.pending) {
       this.pending.delete(id);
       entry.cleanupAbort?.();
@@ -392,8 +413,10 @@ export class NativeCharsetClient {
     const child = this.proc;
     this.proc = null;
     this.verifiedVersion = null;
+    this.readyPromise = null;
     this.crashTimestamps = [];
-    this.rejectAllPending("Native pi-charset-mcp client reset");
+    this.lastNativeFailed = false;
+    this.rejectAllPending(new Error("Native enpin-mcp client reset"));
     if (!child) return;
     await this.gracefulStop(child);
   }
@@ -404,7 +427,8 @@ export class NativeCharsetClient {
     const child = this.proc;
     this.proc = null;
     this.verifiedVersion = null;
-    this.rejectAllPending("Native pi-charset-mcp client closed");
+    this.readyPromise = null;
+    this.rejectAllPending(new Error("Native enpin-mcp client closed"));
     if (!child) return;
     await this.gracefulStop(child);
   }

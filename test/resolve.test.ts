@@ -32,7 +32,7 @@ describe("resolveReadEncoding", () => {
 
   it("非 force 模式下字节判定结果优先于 override 声明", async () => {
     writeFileSync(
-      join(root, ".pi-charset.json"),
+      join(root, ".enpin.json"),
       JSON.stringify({ sourceEncoding: "GB18030", overrides: [{ pattern: "docs/**", encoding: "UTF-8" }] }),
     );
     mkdirSync(join(root, "docs"));
@@ -44,7 +44,7 @@ describe("resolveReadEncoding", () => {
 
   it("force:true 强制按配置编码解码", async () => {
     writeFileSync(
-      join(root, ".pi-charset.json"),
+      join(root, ".enpin.json"),
       JSON.stringify({ sourceEncoding: "GB18030", overrides: [{ pattern: "docs/**", encoding: "UTF-8", force: true }] }),
     );
     mkdirSync(join(root, "docs"));
@@ -79,7 +79,7 @@ describe("resolveWriteEncoding", () => {
 
   it("new file honors override", async () => {
     writeFileSync(
-      join(root, ".pi-charset.json"),
+      join(root, ".enpin.json"),
       JSON.stringify({ sourceEncoding: "GB18030", overrides: [{ pattern: "utf/**", encoding: "UTF-8" }] }),
     );
     mkdirSync(join(root, "utf"));
@@ -385,7 +385,7 @@ describe("readStrategy:\"config\" 模式", () => {
 
   it("readStrategy 非法值回退为 auto 并记录 warning", async () => {
     writeFileSync(
-      join(root, ".pi-charset.json"),
+      join(root, ".enpin.json"),
       JSON.stringify({ sourceEncoding: "GBK", readStrategy: "magic" }),
     );
     const p = join(root, "x.txt");
@@ -397,7 +397,7 @@ describe("readStrategy:\"config\" 模式", () => {
 });
 
 describe("配置热更新缓存失效", () => {
-  it("修改 .pi-charset.json 后下一次解析自动加载新配置", async () => {
+  it("修改 .enpin.json 后下一次解析自动加载新配置", async () => {
     const p = join(root, "legacy.bin");
     writeFileSync(p, Buffer.from("caf\xe9 na\xefve\r\n", "latin1"));
     putConfig(root, {

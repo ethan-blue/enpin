@@ -12,7 +12,7 @@ import {
   withCooperativeFileLocks,
 } from "../src/file-lock";
 
-const MCP_BIN = path.resolve(process.cwd(), "tools", "pi-charset-mcp.mjs");
+const MCP_BIN = path.resolve(process.cwd(), "tools", "enpin-mcp.mjs");
 
 function runMcpCall(
   cwd: string,
@@ -47,7 +47,7 @@ describe("Cross-process cooperative file locks & 2-OS-process concurrency", () =
   let lockRoot: string;
 
   beforeEach(() => {
-    dir = mkdtempSync(path.join(tmpdir(), "pi-charset-xlock-"));
+    dir = mkdtempSync(path.join(tmpdir(), "enpin-xlock-"));
     lockRoot = path.join(dir, ".locks");
   });
 
@@ -63,13 +63,13 @@ describe("Cross-process cooperative file locks & 2-OS-process concurrency", () =
     const initialVersion = createHash("sha1").update(orig).digest("hex");
 
     const sharedEnv = {
-      PI_CHARSET_LOCK_DIR: lockRoot,
-      PI_CHARSET_TEST_PAUSE_BEFORE_RENAME_MS: "150",
+      ENPIN_LOCK_DIR: lockRoot,
+      ENPIN_TEST_PAUSE_BEFORE_RENAME_MS: "150",
     };
 
     const [p1, p2] = await Promise.all([
       runMcpCall(dir, sharedEnv, {
-        name: "charset_edit",
+        name: "enpin_edit",
         arguments: {
           path: "race.c",
           edits: [{ oldText: "int rpm = 100;", newText: "int rpm = 200; // 进程A" }],
@@ -77,7 +77,7 @@ describe("Cross-process cooperative file locks & 2-OS-process concurrency", () =
         },
       }),
       runMcpCall(dir, sharedEnv, {
-        name: "charset_edit",
+        name: "enpin_edit",
         arguments: {
           path: "race.c",
           edits: [{ oldText: "int rpm = 100;", newText: "int rpm = 300; // 进程B" }],
@@ -100,8 +100,8 @@ describe("Cross-process cooperative file locks & 2-OS-process concurrency", () =
   });
 
   it("times out with LOCK_BUSY without stealing an active lock directory by age", async () => {
-    const prevLockDir = process.env.PI_CHARSET_LOCK_DIR;
-    process.env.PI_CHARSET_LOCK_DIR = lockRoot;
+    const prevLockDir = process.env.ENPIN_LOCK_DIR;
+    process.env.ENPIN_LOCK_DIR = lockRoot;
     try {
       const target = path.join(dir, "busy.c");
       writeFileSync(target, "int a = 1;\n", "utf8");
@@ -119,14 +119,14 @@ describe("Cross-process cooperative file locks & 2-OS-process concurrency", () =
       expect(existsSync(ownerPath)).toBe(true);
       expect(JSON.parse(readFileSync(ownerPath, "utf8")).token).toBe("external-owner");
     } finally {
-      if (prevLockDir === undefined) delete process.env.PI_CHARSET_LOCK_DIR;
-      else process.env.PI_CHARSET_LOCK_DIR = prevLockDir;
+      if (prevLockDir === undefined) delete process.env.ENPIN_LOCK_DIR;
+      else process.env.ENPIN_LOCK_DIR = prevLockDir;
     }
   });
 
   it("refuses to delete a lock directory if owner.json token was externally replaced, and cleans up normally on thrown errors", async () => {
-    const prevLockDir = process.env.PI_CHARSET_LOCK_DIR;
-    process.env.PI_CHARSET_LOCK_DIR = lockRoot;
+    const prevLockDir = process.env.ENPIN_LOCK_DIR;
+    process.env.ENPIN_LOCK_DIR = lockRoot;
     try {
       const target = path.join(dir, "cleanup.c");
       writeFileSync(target, "a\n", "utf8");
@@ -166,14 +166,14 @@ describe("Cross-process cooperative file locks & 2-OS-process concurrency", () =
       });
       expect(existsSync(ldir)).toBe(true);
     } finally {
-      if (prevLockDir === undefined) delete process.env.PI_CHARSET_LOCK_DIR;
-      else process.env.PI_CHARSET_LOCK_DIR = prevLockDir;
+      if (prevLockDir === undefined) delete process.env.ENPIN_LOCK_DIR;
+      else process.env.ENPIN_LOCK_DIR = prevLockDir;
     }
   });
 
   it("rejects recursive re-entry and out-of-order nested locking with LOCK_ORDER_VIOLATION, and canonicalizes nonexistent child aliases", async () => {
-    const prevLockDir = process.env.PI_CHARSET_LOCK_DIR;
-    process.env.PI_CHARSET_LOCK_DIR = lockRoot;
+    const prevLockDir = process.env.ENPIN_LOCK_DIR;
+    process.env.ENPIN_LOCK_DIR = lockRoot;
     try {
       const a = path.join(dir, "a.c");
       const b = path.join(dir, "b.c");
@@ -199,8 +199,8 @@ describe("Cross-process cooperative file locks & 2-OS-process concurrency", () =
       const k2 = await canonicalLockKey(path.join(dir, "new-dir", "child.c"));
       expect(k1).toBe(k2);
     } finally {
-      if (prevLockDir === undefined) delete process.env.PI_CHARSET_LOCK_DIR;
-      else process.env.PI_CHARSET_LOCK_DIR = prevLockDir;
+      if (prevLockDir === undefined) delete process.env.ENPIN_LOCK_DIR;
+      else process.env.ENPIN_LOCK_DIR = prevLockDir;
     }
   });
 });

@@ -1,7 +1,8 @@
-// Pure, Pi-independent multi-encoding ripgrep core shared by the Pi grep tool and pi-charset-mcp:
+// Pure, Pi-independent multi-encoding ripgrep core shared by the Pi grep tool and enpin-mcp:
 // - Runs per-encoding ripgrep passes (UTF-8 + encodable CJK families in zero-config mode, or all configured encodings).
 // - Verifies matches against each file's classified encoding and deduplicates by file:line.
-import { execFile, spawn, spawnSync } from "node:child_process";
+import { execFile, spawn, spawnSync, type ChildProcessByStdio } from "node:child_process";
+import type { Readable } from "node:stream";
 import { accessSync, constants, existsSync, readFileSync } from "node:fs";
 import { access, stat } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -9,7 +10,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { findNearestConfig, findNearestConfigSync, resolveFileRule, type FoundConfig } from "./config";
 import { classifyFileWithRaw } from "./encoding/classify";
-import { sameFileStamp, type FileStamp } from "./encoding/file-stamp";
+import { sameFileStamp, stampFromStat, type FileStamp } from "./encoding/file-stamp";
 import { canEncodeAll, decodeToUtf8, isSingleByteEncoding, isStatefulEncoding, normalizeEncoding } from "./encoding/converter";
 import { lineHash } from "./edit/hashline";
 import { resolveEditPath } from "./edit/paths";
@@ -193,6 +194,49 @@ export async function findRgAsync(): Promise<string | null> {
   return _rgPromise;
 }
 
+
+function isWindowsSpawnError(error: unknown): error is NodeJS.ErrnoException {
+  return process.platform === "win32" && error instanceof Error &&
+    (error as NodeJS.ErrnoException).syscall === "spawn";
+}
+
+async function verifiedWindowsPathFallback(preferred: string, signal?: AbortSignal): Promise<string | null> {
+  if (process.platform !== "win32" || signal?.aborted || !path.isAbsolute(preferred)) return null;
+  const normalized = path.normalize(preferred).toLowerCase();
+  if (!piAgentRgCandidates().some((bin) => path.normalize(bin).toLowerCase() === normalized)) return null;
+  const fileStamp = async (bin: string): Promise<FileStamp | undefined> => {
+    try {
+      const st = await stat(bin, { bigint: true });
+      return st.isFile() ? stampFromStat(st) : undefined;
+    } catch { return undefined; }
+  };
+  const failed = await fileStamp(preferred);
+  const deadline = performance.now() + 1500;
+  for (const entry of (process.env.PATH ?? "").split(path.delimiter)) {
+    const dir = entry.replace(/^"(.*)"$/, "$1");
+    if (!path.isAbsolute(dir)) continue;
+    const bin = path.join(dir, "rg.exe");
+    if (bin.toLowerCase() === normalized) continue;
+    const before = await fileStamp(bin);
+    if (!before || (failed && before.dev === failed.dev && before.ino === failed.ino)) continue;
+    const remaining = Math.ceil(deadline - performance.now());
+    if (signal?.aborted || remaining <= 0) return null;
+    let healthy = false;
+    try {
+      healthy = await new Promise<boolean>((resolve) =>
+        execFile(bin, ["--version"], { windowsHide: true, timeout: Math.min(1000, remaining),
+          maxBuffer: 8192, encoding: "utf8", signal }, (err, stdout) =>
+          resolve(!err && /^ripgrep \d+\.\d+/i.test(stdout))));
+    } catch (error) {
+      if (!isWindowsSpawnError(error)) throw error;
+    }
+    if (!healthy || signal?.aborted) return null;
+    const after = await fileStamp(bin);
+    return after && sameFileStamp(before, after) ? bin : null;
+  }
+  return null;
+}
+
 export function resetRgCache(): void {
   _rgCache = undefined;
   _rgPromise = null;
@@ -346,21 +390,31 @@ function runRgPass(
   accept: (match: RawMatch) => boolean,
   signal?: AbortSignal,
   stop?: AbortSignal,
-): Promise<{ matches: RawMatch[]; error: string | null; hitLimit: boolean }> {
+): Promise<{ matches: RawMatch[]; error: string | null; hitLimit: boolean; binaryFailed: boolean }> {
   return new Promise((resolve, reject) => {
     const matches: RawMatch[] = [];
     let stderr = "";
     let hitLimit = false;
     let settled = false;
     const stopNow = () => { hitLimit = true; child.kill(); };
-    const done = (error: string | null) => {
+    let spawned = false;
+    let sawMatchEvent = false;
+    const done = (error: string | null, abnormal = false) => {
       if (settled) return;
       settled = true;
       signal?.removeEventListener("abort", abort);
       stop?.removeEventListener("abort", stopNow);
-      resolve({ matches, error, hitLimit });
+      const binaryFailed = abnormal && !sawMatchEvent && !hitLimit && !signal?.aborted && !stop?.aborted;
+      resolve({ matches, error, hitLimit, binaryFailed });
     };
-    const child = spawn(rg, args, { stdio: ["ignore", "pipe", "pipe"] });
+    let child: ChildProcessByStdio<null, Readable, Readable>;
+    try {
+      child = spawn(rg, args, { stdio: ["ignore", "pipe", "pipe"] });
+    } catch (error) {
+      if (!isWindowsSpawnError(error)) throw error;
+      resolve({ matches, error: error.message, hitLimit, binaryFailed: !signal?.aborted && !stop?.aborted });
+      return;
+    }
     const abort = () => child.kill();
     let carry = "";
     child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
@@ -377,6 +431,7 @@ function runRgPass(
         let ev: { type?: string; data?: { path?: { text?: string }; line_number?: number; lines?: { text?: string } } };
         try { ev = JSON.parse(line); } catch { continue; }
         if (ev.type !== "match") continue;
+        sawMatchEvent = true;
         const match: RawMatch = {
           file: ev.data?.path?.text ?? "",
           line: ev.data?.line_number as number,
@@ -402,10 +457,11 @@ function runRgPass(
       }
     });
     child.stderr?.on("data", (c: Buffer) => (stderr += c.toString()));
-    child.on("error", (e) => done(e.message));
+    child.on("spawn", () => { spawned = true; });
+    child.on("error", (e) => done(e.message, !spawned));
     child.on("close", (code) => {
       const ok = code === 0 || code === 1 || hitLimit;
-      done(ok ? null : stderr.trim() || `rg exited with code ${code}`);
+      done(ok ? null : stderr.trim() || `rg exited with code ${code}`, !ok && code !== 2);
     });
     signal?.addEventListener("abort", abort, { once: true });
     if (signal?.aborted) abort();
@@ -415,7 +471,7 @@ function runRgPass(
 }
 
 function ruleContextFor(abs: string, _root: FoundConfig | null) {
-  // The nearest configuration to the hit decides its decode policy: a nested .pi-charset.json overrides
+  // The nearest configuration to the hit decides its decode policy: a nested .enpin.json overrides
   // the search root's declaration for the files under it, exactly as read does for the same file.
   const found = findNearestConfigSync(path.dirname(abs));
   if (!found) return null;
@@ -450,7 +506,11 @@ export interface SearchResult {
 export async function searchFiles(rootAbs: string, input: GrepInput, signal?: AbortSignal): Promise<SearchResult | null> {
   const rg = await findRgAsync();
   if (!rg) return null;
+  return searchWithRg(rg, rootAbs, input, signal, process.platform === "win32");
+}
 
+async function searchWithRg(rg: string, rootAbs: string, input: GrepInput, signal: AbortSignal | undefined,
+                            mayFallback: boolean, originalFailure?: SearchResult): Promise<SearchResult | null> {
   let searchPath: string;
   try { searchPath = resolveEditPath(input.path || ".", rootAbs); } catch { return null; }
   let isDir = true;
@@ -550,6 +610,7 @@ export async function searchFiles(rootAbs: string, input: GrepInput, signal?: Ab
 
   const full = new AbortController();
   let accepted = 0;
+  let binaryFailures = 0;
   await Promise.all(passes.map(async (enc) => {
     if (signal?.aborted) return;
     const passKeys = new Set<string>();
@@ -559,7 +620,7 @@ export async function searchFiles(rootAbs: string, input: GrepInput, signal?: Ab
     if (full.signal.aborted) passStop.abort();
     const pageMatches: RawMatch[] = [];
     const passLimit = filesOnly || page ? 0 : effectiveLimit;
-    const { matches, error } = await runRgPass(rg, buildRgArgs(input, enc, searchPath), passLimit, (match) => {
+    const { matches, error, binaryFailed } = await runRgPass(rg, buildRgArgs(input, enc, searchPath), passLimit, (match) => {
       if (signal?.aborted || !match.file || typeof match.line !== "number") return false;
       match.file = path.resolve(searchPath, match.file);
       if (page) {
@@ -593,6 +654,7 @@ export async function searchFiles(rootAbs: string, input: GrepInput, signal?: Ab
     }, signal, passStop.signal);
     full.signal.removeEventListener("abort", onFull);
     if (error) {
+      if (binaryFailed) binaryFailures++;
       failedPasses.push({ encoding: enc, error });
       skipped.push(`${enc}（${error.slice(0, 60)}）`);
       for (const key of passKeys) seen.delete(key);
@@ -609,7 +671,7 @@ export async function searchFiles(rootAbs: string, input: GrepInput, signal?: Ab
 
   if (used.length === 0 && failedPasses.length > 0 && !signal?.aborted) {
     const primaryError = failedPasses[0].error;
-    return {
+    const failure: SearchResult = {
       text: `[GREP_FAILED] Search failed across all encoding passes (${failedPasses.map((f) => f.encoding).join(", ")}): ${primaryError}`,
       details: { searchedWith: used, skippedPasses: skipped, failedPasses, status: "failed" },
       searchedWith: used,
@@ -618,6 +680,17 @@ export async function searchFiles(rootAbs: string, input: GrepInput, signal?: Ab
       status: "failed",
       error: primaryError,
     };
+    // Don't retry successful, partial, non-matching or normal rg status-2 outcomes.
+    if (binaryFailures > 0 && binaryFailures === passes.length) {
+      if (originalFailure) return originalFailure;
+      if (mayFallback) {
+        const alternate = await verifiedWindowsPathFallback(rg, signal);
+        if (alternate && !signal?.aborted) {
+          return (await searchWithRg(alternate, rootAbs, input, signal, false, failure)) ?? failure;
+        }
+      }
+    }
+    return failure;
   }
 
   const emitHashlines = input.hashlines !== undefined ? input.hashlines : found?.config.hashlines === true;

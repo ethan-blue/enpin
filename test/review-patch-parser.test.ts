@@ -18,7 +18,7 @@ describe("Unified diff parser strictness & git diff/apply parity", () => {
   let dir: string;
 
   beforeEach(() => {
-    dir = mkdtempSync(path.join(tmpdir(), "pi-charset-diff-review-"));
+    dir = mkdtempSync(path.join(tmpdir(), "enpin-diff-review-"));
   });
 
   afterEach(() => {
@@ -141,5 +141,47 @@ describe("Unified diff parser strictness & git diff/apply parity", () => {
     expect(() =>
       planPatchEdits(before, "@@ -99999999999999999999,1 +1,1 @@\n-a\n+x\n"),
     ).toThrow(/Invalid unified hunk range/i);
+  });
+});
+
+// Seeded Git-shaped inputs keep these planner-only tests independent of a Git executable.
+describe("Single-file patch admission", () => {
+  const hunk = "@@ -1 +1 @@\n-alpha\n+first\n";
+  const section = (name: string) => `diff --git a/${name} b/${name}\n--- a/${name}\n+++ b/${name}\n${hunk}`;
+  const twoUpdates = section("a.c") + section("b.c");
+  const mixedBatch = "*** Begin Patch\n*** Update File: a.c\n*** Move to: moved.c\n@@\n-alpha\n+first\n" +
+    "*** Add File: added.c\n+added\n*** Delete File: removed.c\n*** End Patch\n";
+
+  it("rejects multi-file and structural patches rather than planning a partial edit", () => {
+    const rejected = [
+      twoUpdates,
+      mixedBatch,
+      "diff --git a/a.c b/moved.c\nsimilarity index 80%\nrename from a.c\nrename to moved.c\n" +
+        "--- a/a.c\n+++ b/moved.c\n" + hunk,
+      "--- /dev/null\t1970-01-01 00:00:00 +0000\n+++ b/a.c\n@@ -0,0 +1 @@\n+first\n",
+      "--- a/a.c\n+++ /dev/null\t1970-01-01 00:00:00 +0000\n@@ -1 +0,0 @@\n-alpha\n",
+    ];
+    for (const patch of rejected) {
+      expect(() => planPatchEdits("alpha\n", patch)).toThrow(expect.objectContaining({ code: "INVALID_INPUT" }));
+    }
+    expect(parseMultiFilePatch(twoUpdates)).toMatchObject([
+      { type: "update", path: "a.c" }, { type: "update", path: "b.c" },
+    ]);
+    expect(parseMultiFilePatch(mixedBatch)).toMatchObject([
+      { type: "update", path: "a.c", moveTo: "moved.c" },
+      { type: "add", path: "added.c", content: "added\n" },
+      { type: "delete", path: "removed.c" },
+    ]);
+  });
+
+  it("preserves ordinary labels, literal C hunk text, and standard EOF planning", () => {
+    const labels = "--- old name.c\n+++ different.c\n";
+    const comment = "/*\nrename from text\nrename to text\n--- /dev/null\n+++ /dev/null\n*/\n";
+    // The lookalike metadata is hunk context, not the file header.
+    const context = comment.trimEnd().split("\n").map((line) => ` ${line}\n`).join("");
+    const patch = labels + "@@ -1,7 +1,7 @@\n" + context + "-alpha\n+first\n";
+    expect(planPatchEdits(comment + "alpha\n", patch).after).toBe(comment + "first\n");
+    expect(planPatchEdits("alpha\n", "--- a/dev/null\n+++ b/dev/null\n" + hunk).after).toBe("first\n");
+    expect(planPatchEdits("alpha\n", labels + hunk + "\\ No newline at end of file\n").after).toBe("first");
   });
 });

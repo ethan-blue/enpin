@@ -62,7 +62,7 @@ beforeEach(() => {
   mkdirSync(join(root, "中文目录"), { recursive: true });
   mkdirSync(join(root, ".git", "objects"), { recursive: true });
   writeFileSync(
-    join(root, ".pi-charset.json"),
+    join(root, ".enpin.json"),
     JSON.stringify({
       sourceEncoding: "UTF-8",
       writeEncoding: "UTF-8",
@@ -210,7 +210,7 @@ describe("端到端验收矩阵", () => {
   it("A-15：配置文件 JSON 语法损坏时输出警告并按默认值保护受管源码", async () => {
     const sub = join(root, "broken");
     mkdirSync(sub, { recursive: true });
-    writeFileSync(join(sub, ".pi-charset.json"), '{ sourceEncoding: "GBK",, }');
+    writeFileSync(join(sub, ".enpin.json"), '{ sourceEncoding: "GBK",, }');
     const p = join(sub, "managed.c");
     writeFileSync(p, iconv.encode("/* 旧注释 */\r\n", "gbk"));
     clearEncodingNotes();
@@ -237,7 +237,7 @@ describe("端到端验收矩阵", () => {
     try {
       await expect(exec(writeTool(), "w", { path: p, content: "/* 尝试写入 */\r\n" })).rejects.toThrow(/EPERM|EACCES|失败/);
       const { readdirSync } = await import("node:fs");
-      expect(readdirSync(join(root, "src")).filter((f) => f.includes(".pi-charset.tmp"))).toEqual([]);
+      expect(readdirSync(join(root, "src")).filter((f) => f.includes(".enpin.tmp"))).toEqual([]);
       expect(sha256(readFileSync(p))).toBe(before["src/gbk头.h"]);
     } finally {
       chmodSync(p, 0o666);

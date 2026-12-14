@@ -1,6 +1,6 @@
 // Differential regressions for the v0.2.1 external review: every counterexample runs against the Node
 // reference and the native Rust core, and both must agree. Rust cases skip cleanly when the binary is not
-// built unless PI_CHARSET_REQUIRE_RUST=1 demands it.
+// built unless ENPIN_REQUIRE_RUST=1 demands it.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
@@ -11,9 +11,9 @@ import iconv from "iconv-lite";
 import { IncidentRecorder } from "../src/diagnostics/incidents";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-// Release gate: PI_CHARSET_*_MCP_BIN point these at the backends inside the candidate npm package.
-const NODE_MCP_BIN = process.env.PI_CHARSET_NODE_MCP_BIN ?? path.join(REPO_ROOT, "tools", "pi-charset-mcp.mjs");
-const RUST_MCP_BIN = process.env.PI_CHARSET_RUST_MCP_BIN ?? path.join(REPO_ROOT, "rust", "target", "release", process.platform === "win32" ? "pi-charset-mcp.exe" : "pi-charset-mcp");
+// Release gate: ENPIN_*_MCP_BIN point these at the backends inside the candidate npm package.
+const NODE_MCP_BIN = process.env.ENPIN_NODE_MCP_BIN ?? path.join(REPO_ROOT, "tools", "enpin-mcp.mjs");
+const RUST_MCP_BIN = process.env.ENPIN_RUST_MCP_BIN ?? path.join(REPO_ROOT, "rust", "target", "release", process.platform === "win32" ? "enpin-mcp.exe" : "enpin-mcp");
 
 export class JsonRpcClient {
   private proc: ChildProcessWithoutNullStreams;
@@ -69,20 +69,20 @@ export class JsonRpcClient {
   }
 }
 
-const REQUIRE_RUST = process.env.PI_CHARSET_REQUIRE_RUST === "1";
+const REQUIRE_RUST = process.env.ENPIN_REQUIRE_RUST === "1";
 const HAS_RUST = existsSync(RUST_MCP_BIN);
 if (REQUIRE_RUST && !HAS_RUST) {
-  throw new Error(`PI_CHARSET_REQUIRE_RUST=1 set, but Rust binary is missing at ${RUST_MCP_BIN}`);
+  throw new Error(`ENPIN_REQUIRE_RUST=1 set, but Rust binary is missing at ${RUST_MCP_BIN}`);
 }
 
 it.skipIf(!HAS_RUST)("records a native parse failure locally without retaining the request", async () => {
-  const root = mkdtempSync(path.join(tmpdir(), "pi-charset-native-diagnostic-"));
+  const root = mkdtempSync(path.join(tmpdir(), "enpin-native-diagnostic-"));
   try {
     const invalid = '{"private-fixture-marker":';
     for (const enabled of ["0", "1", "1"]) {
       const child = spawnSync(RUST_MCP_BIN, ["--client", "codex"], {
         cwd: root, input: invalid + "\n", encoding: "utf8", windowsHide: true,
-        env: { ...process.env, PI_CHARSET_DIAGNOSTICS: enabled, PI_CHARSET_DIAGNOSTICS_DIR: root },
+        env: { ...process.env, ENPIN_DIAGNOSTICS: enabled, ENPIN_DIAGNOSTICS_DIR: root },
       });
       expect(child.status, child.stderr).toBe(0);
       expect(JSON.parse(child.stdout).error.code).toBe(-32700);
@@ -114,7 +114,7 @@ const gbk = (t: string) => iconv.encode(t, "GBK");
 const GBK_BODY = "// 伺服控制核心\r\nint Motor_PosLoop(int a) { return a + 1; }\r\n";
 
 let dir: string;
-beforeEach(() => { dir = mkdtempSync(path.join(tmpdir(), "pi-charset-v21-review-")); });
+beforeEach(() => { dir = mkdtempSync(path.join(tmpdir(), "enpin-v21-review-")); });
 afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
 
 for (const backend of backends) {
@@ -124,18 +124,18 @@ for (const backend of backends) {
     afterEach(async () => { await client?.close(); });
 
     it.each(["UTF-16LE", "UTF-16BE"])("writes a new %s file that the same backend can read and write again", async (encoding) => {
-      writeFileSync(path.join(dir, ".pi-charset.json"), JSON.stringify({ sourceEncoding: encoding, newFileLineEnding: "CRLF" }));
+      writeFileSync(path.join(dir, ".enpin.json"), JSON.stringify({ sourceEncoding: encoding, newFileLineEnding: "CRLF" }));
       const args = { path: "new.txt", content: "// 控制\nvalue=17", expectedVersion: "absent" };
       const file = path.join(dir, args.path);
-      const initial = await client.call("charset_write", args);
+      const initial = await client.call("enpin_write", args);
       expect(initial.isError, initial.text).toBe(false);
       const before = iconv.encode("// 控制\r\nvalue=17", encoding, { addBOM: true });
       expect(readFileSync(file)).toEqual(before);
       expect(initial.structured).toMatchObject({ applied: true, verified: true, bom: true, encoding, bytesOnDisk: before.length, undoId: expect.any(Number) });
-      const read = await client.call("charset_read", { path: args.path });
+      const read = await client.call("enpin_read", { path: args.path });
       expect(read.isError, read.text).toBe(false);
       expect(read.structured).toMatchObject({ version: initial.structured.version, text: expect.stringContaining("// 控制") });
-      const changed = await client.call("charset_write", { ...args, content: args.content.replace("17", "29"), expectedVersion: read.structured.version });
+      const changed = await client.call("enpin_write", { ...args, content: args.content.replace("17", "29"), expectedVersion: read.structured.version });
       expect(changed.isError, changed.text).toBe(false);
       expect(readFileSync(file)).toEqual(iconv.encode("// 控制\r\nvalue=29", encoding, { addBOM: true }));
     });
@@ -144,19 +144,19 @@ for (const backend of backends) {
       const file = path.join(dir, "a.c");
       const before = gbk(GBK_BODY);
       writeFileSync(file, before);
-      writeFileSync(path.join(dir, ".pi-charset.json"), JSON.stringify({
+      writeFileSync(path.join(dir, ".enpin.json"), JSON.stringify({
         sourceEncoding: "GBK", writeEncoding: "UTF-8",
         overrides: [{ pattern: "*.c", encoding: "GBK", force }, { pattern: "?.c", encoding: "GBK", force: !force }],
       }));
       const changed = GBK_BODY.replace("a + 1", "a + 2");
-      const result = await client.call("charset_write", { path: file, content: changed });
+      const result = await client.call("enpin_write", { path: file, content: changed });
       expect(result.isError, result.text).toBe(!force);
       expect(readFileSync(file)).toEqual(force ? Buffer.from(changed) : before);
     });
 
     it("resumes ordered pages across file and encoding boundaries without dropping hits", async () => {
       mkdirSync(path.join(dir, "a"));
-      writeFileSync(path.join(dir, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GBK" }));
+      writeFileSync(path.join(dir, ".enpin.json"), JSON.stringify({ sourceEncoding: "GBK" }));
       writeFileSync(path.join(dir, "a", "next.c"), gbk("// 电机\r\n// 控制\r\n"));
       writeFileSync(path.join(dir, "a-first.txt"), "// 控制\n");
       writeFileSync(path.join(dir, "z.txt"), "// 电机\n// no\n// 控制\n");
@@ -164,7 +164,7 @@ for (const backend of backends) {
       const fetched: string[] = [];
       let page = {};
       for (let i = 0; i < 3; i++) {
-        const result = await client.call("charset_grep", { ...args, page });
+        const result = await client.call("enpin_grep", { ...args, page });
         expect(result.isError, result.text).toBe(false);
         fetched.push(...result.text.split("\n").filter((line) => /:[0-9]+:/.test(line)));
         if (i === 2) expect(result.structured.nextCursor).toBeUndefined();
@@ -174,18 +174,18 @@ for (const backend of backends) {
       expect(fetched).toEqual([
         "a-first.txt:1: // 控制", "a/next.c:1: // 电机", "a/next.c:2: // 控制", "z.txt:1: // 电机", "z.txt:3: // 控制",
       ]);
-      const invalid = await client.call("charset_grep", { ...args, page: { afterPath: "z.txt" } });
+      const invalid = await client.call("enpin_grep", { ...args, page: { afterPath: "z.txt" } });
       expect(invalid.isError).toBe(true);
     });
 
     it("merges literal patterns without duplicate hits or losing regular expression metacharacters", async () => {
       writeFileSync(path.join(dir, "one.c"), gbk("// 控制 a.b\r\n// axb\r\n// 控制\r\n"));
-      writeFileSync(path.join(dir, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GBK" }));
-      const result = await client.call("charset_grep", { patterns: ["控制", "a.b"], path: "one.c" });
+      writeFileSync(path.join(dir, ".enpin.json"), JSON.stringify({ sourceEncoding: "GBK" }));
+      const result = await client.call("enpin_grep", { patterns: ["控制", "a.b"], path: "one.c" });
       expect(result.isError, result.text).toBe(false);
       expect(result.text).toBe("one.c:1: // 控制 a.b\none.c:3: // 控制");
       expect(result.structured.text).toBe(result.text);
-      const invalid = await client.call("charset_grep", { pattern: "one", patterns: ["two"] });
+      const invalid = await client.call("enpin_grep", { pattern: "one", patterns: ["two"] });
       expect(invalid.isError).toBe(true);
     });
 
@@ -194,17 +194,17 @@ for (const backend of backends) {
       writeFileSync(file, gbk(GBK_BODY));
       const before = readFileSync(file);
       const invalid: [string, Record<string, unknown>][] = [
-        ["charset_fix", { action: "normalize_eol", to: "LF", dryRun: "true", path: "motor.c" }],
-        ["charset_fix", { action: "normalize_eol", to: "banana", path: "motor.c" }],
-        ["charset_fix", { action: "normalize_eol", to: "LF", path: "motor.c", unexpected: 1 }],
-        ["charset_fix", { action: "reencode", path: "motor.c" }],
-        ["charset_grep", { pattern: "Motor", limit: "10" }],
-        ["charset_grep", { pattern: "Motor", ignoreCase: "yes" }],
-        ["charset_grep", { pattern: 42 }],
-        ["charset_edit", { path: "motor.c", edits: [{ oldText: "a + 1", newText: 2 }] }],
-        ["charset_edit", { path: "motor.c", edits: "a + 1" }],
-        ["charset_write", { path: "motor.c", content: null }],
-        ["charset_read", { paths: "motor.c" }],
+        ["enpin_fix", { action: "normalize_eol", to: "LF", dryRun: "true", path: "motor.c" }],
+        ["enpin_fix", { action: "normalize_eol", to: "banana", path: "motor.c" }],
+        ["enpin_fix", { action: "normalize_eol", to: "LF", path: "motor.c", unexpected: 1 }],
+        ["enpin_fix", { action: "reencode", path: "motor.c" }],
+        ["enpin_grep", { pattern: "Motor", limit: "10" }],
+        ["enpin_grep", { pattern: "Motor", ignoreCase: "yes" }],
+        ["enpin_grep", { pattern: 42 }],
+        ["enpin_edit", { path: "motor.c", edits: [{ oldText: "a + 1", newText: 2 }] }],
+        ["enpin_edit", { path: "motor.c", edits: "a + 1" }],
+        ["enpin_write", { path: "motor.c", content: null }],
+        ["enpin_read", { paths: "motor.c" }],
       ];
       for (const [tool, args] of invalid) {
         const r = await client.call(tool, args);
@@ -215,7 +215,7 @@ for (const backend of backends) {
       // No invalid call touched the bytes, left a temporary file, or recorded an undo entry.
       expect(readFileSync(file).equals(before)).toBe(true);
       expect(readdirSync(dir).filter((n) => n.includes(".tmp"))).toEqual([]);
-      const undo = await client.call("charset_fix", { action: "undo", dryRun: true });
+      const undo = await client.call("enpin_fix", { action: "undo", dryRun: true });
       expect(undo.isError).toBe(true);
     });
 
@@ -224,47 +224,47 @@ for (const backend of backends) {
       const file = path.join(dir, "legacy", "motor.c");
       writeFileSync(file, gbk(GBK_BODY));
       const before = readFileSync(file);
-      writeFileSync(path.join(dir, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "UTF-8" }));
+      writeFileSync(path.join(dir, ".enpin.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "UTF-8" }));
 
-      const refused = await client.call("charset_write", { path: file, content: GBK_BODY.replace("a + 1", "a + 2") });
+      const refused = await client.call("enpin_write", { path: file, content: GBK_BODY.replace("a + 1", "a + 2") });
       expect(refused.isError, refused.text).toBe(true);
       expect(refused.text).toContain("GATE3_REJECTED");
       expect(readFileSync(file).equals(before)).toBe(true);
 
-      writeFileSync(path.join(dir, ".pi-charset.json"), JSON.stringify({
+      writeFileSync(path.join(dir, ".enpin.json"), JSON.stringify({
         sourceEncoding: "GBK", writeEncoding: "UTF-8", overrides: [{ pattern: "*.c", encoding: "GBK", force: true }],
       }));
       await client.notify("notifications/cancelled", { requestId: 0 });
-      const forced = await client.call("charset_write", { path: file, content: GBK_BODY.replace("a + 1", "a + 2") });
+      const forced = await client.call("enpin_write", { path: file, content: GBK_BODY.replace("a + 1", "a + 2") });
       expect(forced.isError, forced.text).toBe(false);
       expect(readFileSync(file)).toEqual(Buffer.from(GBK_BODY.replace("a + 1", "a + 2"), "utf8"));
     });
 
     it("follows an override's own encoding when the root declares no migration intent", async () => {
-      writeFileSync(path.join(dir, ".pi-charset.json"), JSON.stringify({
+      writeFileSync(path.join(dir, ".enpin.json"), JSON.stringify({
         sourceEncoding: "GB18030", overrides: [{ pattern: "*.txt", encoding: "Big5" }],
       }));
       const file = path.join(dir, "note.txt");
-      const r = await client.call("charset_write", { path: file, content: "繁體註解\r\n" });
+      const r = await client.call("enpin_write", { path: file, content: "繁體註解\r\n" });
       expect(r.isError, r.text).toBe(false);
       expect(readFileSync(file)).toEqual(iconv.encode("繁體註解\r\n", "Big5"));
     });
 
     it("applies the unmappable policies and new-file line endings identically", async () => {
-      writeFileSync(path.join(dir, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK", unmappable: "escape", newFileLineEnding: "CRLF" }));
-      const escaped = await client.call("charset_write", { path: path.join(dir, "a.c"), content: "// 中文 🚀 ok\n" });
+      writeFileSync(path.join(dir, ".enpin.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK", unmappable: "escape", newFileLineEnding: "CRLF" }));
+      const escaped = await client.call("enpin_write", { path: path.join(dir, "a.c"), content: "// 中文 🚀 ok\n" });
       expect(escaped.isError, escaped.text).toBe(false);
       expect(readFileSync(path.join(dir, "a.c"))).toEqual(gbk("// 中文 \\ud83d\\ude80 ok\r\n"));
 
-      writeFileSync(path.join(dir, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK", unmappable: "drop-to-gb18030" }));
+      writeFileSync(path.join(dir, ".enpin.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK", unmappable: "drop-to-gb18030" }));
       await client.notify("notifications/cancelled", { requestId: 0 });
-      const dropped = await client.call("charset_write", { path: path.join(dir, "b.c"), content: "// 中文𠀀 ok\n" });
+      const dropped = await client.call("enpin_write", { path: path.join(dir, "b.c"), content: "// 中文𠀀 ok\n" });
       expect(dropped.isError, dropped.text).toBe(false);
       expect(readFileSync(path.join(dir, "b.c"))).toEqual(iconv.encode("// 中文𠀀 ok\n", "GB18030"));
 
-      writeFileSync(path.join(dir, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK" }));
+      writeFileSync(path.join(dir, ".enpin.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK" }));
       await client.notify("notifications/cancelled", { requestId: 0 });
-      const strict = await client.call("charset_write", { path: path.join(dir, "c.c"), content: "// 🚀\n" });
+      const strict = await client.call("enpin_write", { path: path.join(dir, "c.c"), content: "// 🚀\n" });
       expect(strict.isError).toBe(true);
       expect(existsSync(path.join(dir, "c.c"))).toBe(false);
     });
@@ -272,15 +272,15 @@ for (const backend of backends) {
     it("serves fresh text after a same-length external edit with a restored mtime, and still refuses the stale write", async () => {
       const file = path.join(dir, "pos.c");
       writeFileSync(file, "int position = 100;\r\n");
-      const first = await client.call("charset_read", { path: file, callerId: "reader" });
+      const first = await client.call("enpin_read", { path: file, callerId: "reader" });
       expect(first.structured.version).toMatch(/^[0-9a-f]{40}$/);
       const stamp = statSync(file).mtime;
       writeFileSync(file, "int position = 200;\r\n");
       utimesSync(file, stamp, stamp);
-      const second = await client.call("charset_read", { path: file, callerId: "reader" });
+      const second = await client.call("enpin_read", { path: file, callerId: "reader" });
       expect(second.text).toContain("int position = 200;");
       expect(second.structured.version).not.toBe(first.structured.version);
-      const stale = await client.call("charset_write", { path: file, content: "int position = 300;\r\n", expectedVersion: first.structured.version, callerId: "reader" });
+      const stale = await client.call("enpin_write", { path: file, content: "int position = 300;\r\n", expectedVersion: first.structured.version, callerId: "reader" });
       expect(stale.isError).toBe(true);
       expect(stale.text).toContain("STALE");
       expect(readFileSync(file, "utf8")).toBe("int position = 200;\r\n");
@@ -290,7 +290,7 @@ for (const backend of backends) {
       const file = path.join(dir, "run.sh");
       writeFileSync(file, "echo one\n");
       chmodSync(file, 0o750);
-      const r = await client.call("charset_write", { path: file, content: "echo two\n" });
+      const r = await client.call("enpin_write", { path: file, content: "echo two\n" });
       expect(r.isError, r.text).toBe(false);
       expect(statSync(file).mode & 0o777).toBe(0o750);
     });
@@ -298,38 +298,38 @@ for (const backend of backends) {
     it("still honours the documented LLM coercions: JSON-string arrays and single-object edits", async () => {
       const file = path.join(dir, "drv.c");
       writeFileSync(file, gbk("// 驱动初始化\r\nint drv_init(void) { return 0; }\r\n"));
-      const read = await client.call("charset_read", { file_path: "drv.c", ranges: "[[2,2]]" });
+      const read = await client.call("enpin_read", { file_path: "drv.c", ranges: "[[2,2]]" });
       expect(read.isError, read.text).toBe(false);
       expect(read.text).toContain("int drv_init(void)");
       expect(read.text).not.toContain("驱动初始化");
-      const edit = await client.call("charset_edit", { file_path: "drv.c", edits: { oldText: "return 0;", newText: "return 1; // 完成" } });
+      const edit = await client.call("enpin_edit", { file_path: "drv.c", edits: { oldText: "return 0;", newText: "return 1; // 完成" } });
       expect(edit.isError, edit.text).toBe(false);
       expect(iconv.decode(readFileSync(file), "GBK")).toContain("return 1; // 完成 }\r\n");
-      const bad = await client.call("charset_edit", { file_path: "drv.c", edits: "not json" });
+      const bad = await client.call("enpin_edit", { file_path: "drv.c", edits: "not json" });
       expect(bad.isError).toBe(true);
       expect(bad.text).toContain("INVALID_INPUT");
     });
 
     it("keeps a UTF-8 file in UTF-8 inside a GBK tree unless force asks for conversion, and refuses a BOM into GB", async () => {
-      writeFileSync(path.join(dir, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK" }));
+      writeFileSync(path.join(dir, ".enpin.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK" }));
       const file = path.join(dir, "u8.c");
       writeFileSync(file, Buffer.from("// 中文 utf8\r\nint a = 1;\r\n", "utf8"));
-      const kept = await client.call("charset_edit", { path: file, edits: [{ oldText: "int a = 1;", newText: "int a = 2;" }] });
+      const kept = await client.call("enpin_edit", { path: file, edits: [{ oldText: "int a = 1;", newText: "int a = 2;" }] });
       expect(kept.isError, kept.text).toBe(false);
       expect(readFileSync(file)).toEqual(Buffer.from("// 中文 utf8\r\nint a = 2;\r\n", "utf8"));
-      const bom = await client.call("charset_write", { path: path.join(dir, "gb.c"), content: "\ufeff中文\n" });
+      const bom = await client.call("enpin_write", { path: path.join(dir, "gb.c"), content: "\ufeff中文\n" });
       expect(bom.isError, bom.text).toBe(true);
       expect(existsSync(path.join(dir, "gb.c"))).toBe(false);
     });
 
     it("rejects empty and over-limit patterns[] with INVALID_INPUT", async () => {
       writeFileSync(path.join(dir, "p.c"), "alpha\nbeta\n");
-      const emptyRes = await client.call("charset_grep", { patterns: [] });
+      const emptyRes = await client.call("enpin_grep", { patterns: [] });
       expect(emptyRes.isError).toBe(true);
       expect(emptyRes.text).toContain("INVALID_INPUT");
 
       const tooMany = Array.from({ length: 17 }, (_, i) => `pat_${i}`);
-      const overRes = await client.call("charset_grep", { patterns: tooMany });
+      const overRes = await client.call("enpin_grep", { patterns: tooMany });
       expect(overRes.isError).toBe(true);
       expect(overRes.text).toContain("INVALID_INPUT");
     });
@@ -347,7 +347,7 @@ for (const backend of backends) {
         const cursors: Array<Record<string, unknown> | undefined> = [];
         let page: Record<string, unknown> = {};
         for (let guard = 0; guard < 16; guard++) {
-          const res = await client.call("charset_grep", {
+          const res = await client.call("enpin_grep", {
             pattern: "HIT_TOKEN",
             path: "sub",
             limit: 2,
@@ -367,7 +367,7 @@ for (const backend of backends) {
         return { lines, cursors };
       };
 
-      const warmSeed = await client.call("charset_grep", { pattern: "HIT_TOKEN", path: "sub" });
+      const warmSeed = await client.call("enpin_grep", { pattern: "HIT_TOKEN", path: "sub" });
       expect(warmSeed.isError, warmSeed.text).toBe(false);
       expect(warmSeed.text).not.toContain("outside.c");
 
@@ -392,8 +392,8 @@ describe.skipIf(!HAS_RUST)("cross-backend agreement", () => {
       await node.request("initialize", { protocolVersion: "2025-03-26", capabilities: {} });
       await rust.request("initialize", { protocolVersion: "2025-03-26", capabilities: {} });
       const probes: [string, Record<string, unknown>][] = [
-        ["charset_fix", { action: "normalize_eol", to: "LF", dryRun: "true", path: "x.c" }],
-        ["charset_fix", { action: "normalize_eol", to: "banana", path: "x.c" }],
+        ["enpin_fix", { action: "normalize_eol", to: "LF", dryRun: "true", path: "x.c" }],
+        ["enpin_fix", { action: "normalize_eol", to: "banana", path: "x.c" }],
       ];
       for (const [tool, args] of probes) {
         const a = await node.call(tool, args);

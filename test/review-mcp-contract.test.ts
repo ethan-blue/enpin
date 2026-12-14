@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 import iconv from "iconv-lite";
 
-const MCP_BIN = path.resolve(process.cwd(), "tools", "pi-charset-mcp.mjs");
+const MCP_BIN = path.resolve(process.cwd(), "tools", "enpin-mcp.mjs");
 
 class RawMcpHarness {
   readonly proc;
@@ -80,7 +80,7 @@ describe("MCP cancellation, admission control, duplicate IDs, tool annotations, 
   let diagDir: string;
 
   beforeEach(() => {
-    dir = mkdtempSync(path.join(tmpdir(), "pi-charset-mcp-review-"));
+    dir = mkdtempSync(path.join(tmpdir(), "enpin-mcp-review-"));
     diagDir = path.join(dir, ".diag");
   });
 
@@ -89,7 +89,7 @@ describe("MCP cancellation, admission control, duplicate IDs, tool annotations, 
   });
 
   it("exposes destructiveHint=true on mutating tools and destructiveHint=false on read-only tools", async () => {
-    const h = new RawMcpHarness(dir, { PI_CHARSET_DIAGNOSTICS_DIR: diagDir });
+    const h = new RawMcpHarness(dir, { ENPIN_DIAGNOSTICS_DIR: diagDir });
     try {
       h.sendRaw({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {} } });
       h.sendRaw({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
@@ -97,11 +97,11 @@ describe("MCP cancellation, admission control, duplicate IDs, tool annotations, 
       const tools: any[] = list.result.tools;
       const byName = new Map(tools.map((t) => [t.name, t]));
 
-      for (const ro of ["charset_read", "charset_grep", "charset_check"]) {
+      for (const ro of ["enpin_read", "enpin_grep", "enpin_check"]) {
         expect(byName.get(ro)?.annotations?.readOnlyHint, ro).toBe(true);
         expect(byName.get(ro)?.annotations?.destructiveHint, ro).toBe(false);
       }
-      for (const mut of ["charset_write", "charset_edit", "charset_apply_patch", "charset_fix"]) {
+      for (const mut of ["enpin_write", "enpin_edit", "enpin_apply_patch", "enpin_fix"]) {
         expect(byName.get(mut)?.annotations?.readOnlyHint, mut).toBe(false);
         expect(byName.get(mut)?.annotations?.destructiveHint, mut).toBe(true);
       }
@@ -115,35 +115,35 @@ describe("MCP cancellation, admission control, duplicate IDs, tool annotations, 
     writeFileSync(slowFile, iconv.encode("// 慢写入\r\nint x = 1;\r\n", "GBK"));
 
     const h = new RawMcpHarness(dir, {
-      PI_CHARSET_DIAGNOSTICS_DIR: diagDir,
-      PI_CHARSET_TEST_PAUSE_BEFORE_RENAME_MS: "250",
+      ENPIN_DIAGNOSTICS_DIR: diagDir,
+      ENPIN_TEST_PAUSE_BEFORE_RENAME_MS: "250",
     });
     try {
       // initialize + immediate cancel for initialize -> initialize still succeeds cleanly!
       h.sendRaw({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {} } });
       h.sendRaw({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 1, reason: "ignore init cancel" } });
       const init = await h.waitForId(1);
-      expect(init.result?.serverInfo?.name).toBe("pi-charset-mcp");
+      expect(init.result?.serverInfo?.name).toBe("enpin-mcp");
 
       // Send write #10 (paused 250ms in flight), then queued write #11, duplicate #11, and cancel #11.
       h.sendRaw({
         jsonrpc: "2.0",
         id: 10,
         method: "tools/call",
-        params: { name: "charset_edit", arguments: { path: "slow.c", edits: [{ oldText: "int x = 1;", newText: "int x = 2;" }] } },
+        params: { name: "enpin_edit", arguments: { path: "slow.c", edits: [{ oldText: "int x = 1;", newText: "int x = 2;" }] } },
       });
       h.sendRaw({
         jsonrpc: "2.0",
         id: 11,
         method: "tools/call",
-        params: { name: "charset_write", arguments: { path: "must-not-exist.c", content: "int nope = 1;\n" } },
+        params: { name: "enpin_write", arguments: { path: "must-not-exist.c", content: "int nope = 1;\n" } },
       });
       // Duplicate active request ID 11 must be rejected as -32600 without overwriting cancellation ownership.
       h.sendRaw({
         jsonrpc: "2.0",
         id: 11,
         method: "tools/call",
-        params: { name: "charset_write", arguments: { path: "dup-must-not-exist.c", content: "int dup = 1;\n" } },
+        params: { name: "enpin_write", arguments: { path: "dup-must-not-exist.c", content: "int dup = 1;\n" } },
       });
       // Cancel original queued request #11 while #10 is still executing.
       h.sendRaw({
@@ -171,7 +171,7 @@ describe("MCP cancellation, admission control, duplicate IDs, tool annotations, 
   });
 
   it("rejects >64-member write batches boundedly with 0 created files and sends 0 responses for >64 notifications", async () => {
-    const h = new RawMcpHarness(dir, { PI_CHARSET_DIAGNOSTICS_DIR: diagDir });
+    const h = new RawMcpHarness(dir, { ENPIN_DIAGNOSTICS_DIR: diagDir });
     try {
       h.sendRaw({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {} } });
       await h.waitForId(1);
@@ -181,7 +181,7 @@ describe("MCP cancellation, admission control, duplicate IDs, tool annotations, 
         jsonrpc: "2.0",
         id: 100 + i,
         method: "tools/call",
-        params: { name: "charset_write", arguments: { path: `batch-${i}.txt`, content: `item ${i}\n` } },
+        params: { name: "enpin_write", arguments: { path: `batch-${i}.txt`, content: `item ${i}\n` } },
       }));
       h.sendRaw(bigBatch);
 
@@ -214,36 +214,36 @@ describe("MCP cancellation, admission control, duplicate IDs, tool annotations, 
   });
 
   it("returns structured not_applied envelopes for expected rejections without recording false internal incidents", async () => {
-    writeFileSync(path.join(dir, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK", unmappable: "error" }));
+    writeFileSync(path.join(dir, ".enpin.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK", unmappable: "error" }));
     writeFileSync(path.join(dir, "mixed.c"), Buffer.from("line1\r\nline2\n", "utf8"));
     writeFileSync(path.join(dir, "ok.c"), iconv.encode("// 正常\r\nint a = 1;\r\n", "GBK"));
 
-    const h = new RawMcpHarness(dir, { PI_CHARSET_DIAGNOSTICS_DIR: diagDir });
+    const h = new RawMcpHarness(dir, { ENPIN_DIAGNOSTICS_DIR: diagDir });
     try {
       h.sendRaw({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {} } });
       await h.waitForId(1);
 
-      // 1. Unsupported target encoding in charset_fix(convert)
-      h.sendRaw({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "charset_fix", arguments: { action: "convert", path: "ok.c", to: "NOT_A_REAL_ENCODING" } } });
+      // 1. Unsupported target encoding in enpin_fix(convert)
+      h.sendRaw({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "enpin_fix", arguments: { action: "convert", path: "ok.c", to: "NOT_A_REAL_ENCODING" } } });
       const r2 = await h.waitForId(2);
       expect(r2.result?.isError).toBe(true);
       expect(r2.result?.structuredContent?.outcome).toBe("not_applied");
 
       // 2. Unmappable character in GBK write
-      h.sendRaw({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "charset_write", arguments: { path: "ok.c", content: "// 不可编码 🚀\r\n" } } });
+      h.sendRaw({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "enpin_write", arguments: { path: "ok.c", content: "// 不可编码 🚀\r\n" } } });
       const r3 = await h.waitForId(3);
       expect(r3.result?.isError).toBe(true);
       expect(r3.result?.structuredContent?.error?.code).toBe("UNMAPPABLE");
       expect(r3.result?.structuredContent?.outcome).toBe("not_applied");
 
       // 3. Mixed EOL edit rejection (UNSUPPORTED_FILE) & convert rejection (MIXED_EOL)
-      h.sendRaw({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "charset_edit", arguments: { path: "mixed.c", edits: [{ oldText: "line1", newText: "line1b" }] } } });
+      h.sendRaw({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "enpin_edit", arguments: { path: "mixed.c", edits: [{ oldText: "line1", newText: "line1b" }] } } });
       const r4 = await h.waitForId(4);
       expect(r4.result?.isError).toBe(true);
       expect(r4.result?.structuredContent?.error?.code).toBe("UNSUPPORTED_FILE");
       expect(r4.result?.structuredContent?.outcome).toBe("not_applied");
 
-      h.sendRaw({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "charset_fix", arguments: { action: "convert", path: "mixed.c", to: "GBK" } } });
+      h.sendRaw({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "enpin_fix", arguments: { action: "convert", path: "mixed.c", to: "GBK" } } });
       const r5 = await h.waitForId(5);
       expect(r5.result?.isError).toBe(true);
       expect(r5.result?.structuredContent?.error?.code).toBe("MIXED_EOL");

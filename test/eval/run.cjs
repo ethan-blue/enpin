@@ -1,7 +1,7 @@
 // Run the paired model-task evaluation:
 //   node run.cjs <variant> <baseline|charset> [--tasks T01,T02] [--reps 3] [--workers 3] [--out results.jsonl]
 // One run = fresh copy of the variant corpus + one headless Pi session with one task prompt.
-// The only difference between arms is whether pi-charset's extension is loaded with -e.
+// The only difference between arms is whether enpin's extension is loaded with -e.
 const fs = require("fs");
 const path = require("path");
 const os = require("os");

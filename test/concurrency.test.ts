@@ -37,7 +37,7 @@ describe("并发写入串行化与原子替换", () => {
     expect(finalBytes.includes(0x3f)).toBe(false);
     expect((await rd.readFile(p)).toString("utf-8")).toBe(finalText);
     const { readdirSync } = await import("node:fs");
-    expect(readdirSync(root).filter((f) => f.includes(".pi-charset.tmp"))).toEqual([]);
+    expect(readdirSync(root).filter((f) => f.includes(".enpin.tmp"))).toEqual([]);
   });
 
   it("多文件并发写入互不干扰", async () => {

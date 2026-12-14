@@ -1,56 +1,63 @@
-# 多工具协同与同源 MCP（`pi-charset-mcp`）指南
+# 多工具协同与同源 MCP（`enpin-mcp`）指南
 
 [English](../MCP-AND-MULTI-AGENT.md) | 简体中文
 
 当团队需要在 **Pi**、**Codex**、**Antigravity（反重力）** 或 **Claude Code** 之间并行协作开发永久保留 GBK 的老工程（如嵌入式 C/H 固件或传统 Java 项目）时，给不同客户端拼凑第三方编码插件极易因判定规则与换行符策略差异导致互相踩坏文件。
 
-`pi-charset` 提供**一套共享内核 + 双形态接入 + 一道 Git 提交硬门禁**，全部读取仓库根目录的同一份 `.pi-charset.json`：
+`enpin` 提供**一套共享内核 + 双形态接入 + 一道 Git 提交硬门禁**，全部读取仓库根目录的同一份 `.enpin.json`：
 
-1. **Pi 原生扩展（`src/index.ts`）**：保留 Pi 内置工具名与 `shellGuard` 拦截。可用时通过 Rust 桥接执行支持的搜索和读取视图，常规读取和修改由 TypeScript 后端执行。
-2. **同源 Stdio MCP 服务（`pi-charset-mcp`）**：随包发布编译后的纯标准 ESM 产物（`dist/`），在 `node_modules/pi-charset/` 安装后直接启动运行（**无外部 MCP SDK 依赖、Pi peer 依赖全部标记为可选、独立安装无需拉取 Pi**）。向 **Codex**、**Antigravity**、**Claude Code**、**Cursor** 与 **Windsurf** 暴露同一套确定性字节分类、三道写入安全门、SHA-1 读基线与请求级 `expectedVersion` 并发控制、Windows 原子重试替换、四种编辑模式、多文件 `apply_patch`、多编码 `grep`、严格字节预算视图、受控换行/转码修复与零副作用 `dryRun` 撤销。
-3. **Git Pre-Commit 编码质检钩子（`pi-charset install-hook`）**：复用同一份 `dist/` 核心，直接校验 Git 暂存区 stage-0 快照（`--staged`，以 `-z` 完整支持中文及特殊文件名并感知 `.gitattributes` 与 `core.hooksPath`），在提交入库前拦住损坏字节、混合 CRLF/LF 或编码漂移。
+1. **Pi 原生扩展（`src/index.ts`）**：保留 Pi 内置工具名与 `shellGuard` 拦截。默认通过进程内原生 Rust N-API 插件（`enpin-napi`）在 `node.exe` 内直接执行 `read`、精确 `edit`、`grep` 与对应 `/enpin-undo`，同时保留常驻子进程（`NativeCharsetClient`）与本地 TypeScript 回退链路。
+2. **同源 Stdio MCP 服务（`enpin-mcp`）**：随包发布编译后的纯标准 ESM 产物（`dist/`），在 `node_modules/enpin/` 安装后直接启动运行（**无外部 MCP SDK 依赖、Pi peer 依赖全部标记为可选、独立安装无需拉取 Pi**）。向 **Codex**、**Antigravity**、**Claude Code**、**Cursor** 与 **Windsurf** 暴露同一套确定性字节分类、三道写入安全门、SHA-1 读基线与请求级 `expectedVersion` 并发控制、Windows 原子重试替换、四种编辑模式、多文件 `apply_patch`、多编码 `grep`、严格字节预算视图、受控换行/转码修复与零副作用 `dryRun` 撤销。
+3. **Git Pre-Commit 编码质检钩子（`enpin install-hook`）**：复用同一份 `dist/` 核心，直接校验 Git 暂存区 stage-0 快照（`--staged`，以 `-z` 完整支持中文及特殊文件名并感知 `.gitattributes` 与 `core.hooksPath`），在提交入库前拦住损坏字节、混合 CRLF/LF 或编码漂移。
 
 ---
 
-## 1. 一键接入（无需任何 `.pi-charset.json` 文件）
+## 1. 一键接入（无需任何 `.enpin.json` 文件）
 
-**仓库里完全不需要放 `.pi-charset.json` 文件。** `pi-charset-mcp` 默认零配置自适应开箱即用（字节判定 + 向上 3 层兄弟文件推断 + 自动继承 `.editorconfig`/`.gitattributes`/`pom.xml`/`CMakeLists.txt` + 多家族 CJK 搜索）。
+**仓库里完全不需要放 `.enpin.json` 文件。** `enpin-mcp` 默认零配置自适应开箱即用（字节判定 + 向上 3 层兄弟文件推断 + 自动继承 `.editorconfig`/`.gitattributes`/`pom.xml`/`CMakeLists.txt` + 多家族 CJK 搜索）。
 
-如果你希望为纯 GBK 老工程锁定默认编码/行尾且**不想在仓库里新建 JSON 文件**，直接通过启动参数（`--encoding GBK --eol CRLF --prefer-legacy --hashlines --auto-commit`）或 `PI_CHARSET_*` 环境变量传入即可。
+如果你希望为纯 GBK 老工程锁定默认编码/行尾且**不想在仓库里新建 JSON 文件**，直接通过启动参数（`--encoding GBK --eol CRLF --prefer-legacy --hashlines --auto-commit`）或 `ENPIN_*` 环境变量传入即可。
 
-推荐使用一条命令自动完成无损注册（写入永久绝对路径的 `node` + `pi-charset-mcp.mjs`，不覆盖第三方 MCP 与用户设置，并在隔离临时目录执行合成 GBK/CRLF 读写撤回自检）：
+推荐使用一条命令自动完成无损注册（写入永久绝对路径的 `node` + `enpin-mcp.mjs`，不覆盖第三方 MCP 与用户设置，并在隔离临时目录执行合成 GBK/CRLF 读写撤回自检）：
 
 ```bash
 # 自动探测并注册已安装的 Codex / Antigravity / Claude / Cursor
-npx pi-charset setup --dry-run
-npx pi-charset setup
-npx pi-charset setup --uninstall
-npx pi-charset setup --rollback
+npx enpin setup --dry-run
+npx enpin setup
+npx enpin setup --uninstall
+npx enpin setup --rollback
 
 # 结构化环境体检与仅限工具自有失效条目的安全修复
-npx pi-charset doctor --json
-npx pi-charset doctor --fix
+npx enpin doctor --json
+npx enpin doctor --fix
 
-# 纯本地脱敏故障诊断（默认零联网、零源码/路径收集；设 PI_CHARSET_DIAGNOSTICS=0 可彻底关闭）
-npx pi-charset feedback list
-npx pi-charset feedback preview <fingerprint>
-npx pi-charset feedback issue-url <fingerprint>
+# 纯本地脱敏故障诊断（默认零联网、零源码/路径收集；设 ENPIN_DIAGNOSTICS=0 可彻底关闭）
+npx enpin feedback list
+npx enpin feedback preview <fingerprint>
 
 # 或手动打印配置片段
-npx pi-charset mcp-config --client codex
-npx pi-charset mcp-config --client cursor --local
-npx pi-charset mcp-config --client antigravity
-npx pi-charset mcp-config --client claude
+npx enpin mcp-config --client codex
+npx enpin mcp-config --client cursor --local
+npx enpin mcp-config --client antigravity
+npx enpin mcp-config --client claude
 ```
 
-### Codex（一条命令装好，无需手改配置，也无需 `.pi-charset.json`）
+### 分享本地故障报告
+
+先在本地看过 `feedback preview <fingerprint>`，再打开[不带报告内容的 GitHub 新建问题页](https://github.com/ethan-blue/enpin/issues/new)，仅粘贴你愿意分享的文字。预览不会提交内容。
+
+兼容命令 `feedback issue-url <fingerprint>` 会把脱敏标题和正文放入 URL 查询参数。它不会提交问题，但打开或分享该链接会传递这些字段。仅在你明确需要预填链接时使用。
+
+报告中的客户端标签不能证明宿主已实际运行，包自检也不能验证已配置的宿主。结果为 `unknown` 或 `uncertain` 时，不代表文件未变。
+
+### Codex（一条命令装好，无需手改配置，也无需 `.enpin.json`）
 
 ```bash
 # 零配置自适应模式
-codex mcp add pi-charset -- npx -y -p pi-charset pi-charset-mcp
+codex mcp add enpin -- npx -y -p enpin enpin-mcp
 
 # 或直接用参数锁定 GBK + CRLF + 极短头文件保护（仓库里依然零 JSON 文件）
-codex mcp add pi-charset -- npx -y -p pi-charset pi-charset-mcp --encoding GBK --eol CRLF --prefer-legacy
+codex mcp add enpin -- npx -y -p enpin enpin-mcp --encoding GBK --eol CRLF --prefer-legacy
 ```
 
 ### Antigravity / Cursor / Windsurf
@@ -58,9 +65,9 @@ codex mcp add pi-charset -- npx -y -p pi-charset pi-charset-mcp --encoding GBK -
 ```json
 {
   "mcpServers": {
-    "pi-charset": {
+    "enpin": {
       "command": "npx",
-      "args": ["-y", "-p", "pi-charset", "pi-charset-mcp"]
+      "args": ["-y", "-p", "enpin", "enpin-mcp"]
     }
   }
 }
@@ -69,7 +76,7 @@ codex mcp add pi-charset -- npx -y -p pi-charset pi-charset-mcp --encoding GBK -
 ### Claude Code
 
 ```bash
-claude mcp add pi-charset -- npx -y -p pi-charset pi-charset-mcp
+claude mcp add enpin -- npx -y -p enpin enpin-mcp
 ```
 
 ---
@@ -80,19 +87,29 @@ claude mcp add pi-charset -- npx -y -p pi-charset pi-charset-mcp
 
 | 工具名 | 能力说明 |
 | --- | --- |
-| `charset_read` | 编码安全读取，支持 `outline` 大纲、`ranges` 多区间切片、`offset`/`limit`、`hashlines`、严格字节上限（含超长首行保护），并在 `structuredContent` 返回文件 SHA-1 `version` |
-| `charset_write` | 经三道写安全门（写前 NUL 拦截、Gate 2 先于 `autoCommit`）、可选请求级 `expectedVersion`、Windows 原子重试替换与撤销日志写盘，返回结构化状态（`applied`/`verified`/`committed`/`undoId`/`version`/`encoding`/`eol`/`bytesOnDisk`） |
-| `charset_edit` | 精确编辑，支持 `edits`（搜索替换）、`hashlines`、`patch` 与 `wholeFile`，支持请求级 `expectedVersion` 并回传新锚点与结构化状态 |
-| `charset_apply_patch` | 多文件预检与有序加锁补丁（Codex `*** Begin Patch` / Aider / unified diff），Move 删源前复核防丢外部修改，支持整批撤销 |
-| `charset_grep` | 多编码 ripgrep（`UTF-8`、`GB18030`、`GBK`、`Big5`、`Shift_JIS`、`EUC-KR`、`EUC-JP`、`UTF-16`），支持 `filesOnly` 与 `hashlines`，显式传播正则/执行失败（不再伪装成无命中） |
-| `charset_check` | 只读诊断：传 `path` 输出完整规则决策链；不传 `path` 执行工作区体检 |
-| `charset_fix` | 受控维护：`normalize_eol`、`auto_fix_eol`、`convert` 与 `undo`（`dryRun: true` 严格零副作用预览），彻底避免 AI 动用 PowerShell/Python 绕过 |
+| `enpin_read` | 编码安全读取，支持 `outline` 大纲、`ranges` 多区间切片、`offset`/`limit`、`hashlines`、严格字节上限（含超长首行保护），并在 `structuredContent` 返回文件 SHA-1 `version` |
+| `enpin_write` | 经三道写安全门（写前 NUL 拦截、Gate 2 先于 `autoCommit`）、可选请求级 `expectedVersion`、Windows 原子重试替换与撤销日志写盘，返回结构化状态（`applied`/`verified`/`committed`/`undoId`/`version`/`encoding`/`eol`/`bytesOnDisk`） |
+| `enpin_edit` | 精确编辑，支持 `edits`（搜索替换）、`hashlines`、`patch` 与 `wholeFile`，支持请求级 `expectedVersion` 并回传新锚点与结构化状态，具体字段以服务声明为准：支持时可用 `dryRun` 和 `expectedPlanVersion` |
+| `enpin_apply_patch` | 多文件预检与有序加锁补丁（Codex `*** Begin Patch` / Aider / unified diff），Move 删源前复核防丢外部修改，支持整批撤销 |
+| `enpin_grep` | 多编码 ripgrep（`UTF-8`、`GB18030`、`GBK`、`Big5`、`Shift_JIS`、`EUC-KR`、`EUC-JP`、`UTF-16`），支持 `filesOnly` 与 `hashlines`，显式传播正则/执行失败（不再伪装成无命中） |
+| `enpin_check` | 只读诊断：传 `path` 输出完整规则决策链；不传 `path` 执行工作区体检 |
+| `enpin_fix` | 受控维护：`normalize_eol`、`auto_fix_eol`、`convert` 与 `undo`（`dryRun: true` 严格零副作用预览），彻底避免 AI 动用 PowerShell/Python 绕过 |
 
-`charset_read` 和 `charset_grep` 同时在标准 MCP 文本块和 `structuredContent.text` 返回显示文本。优先使用结构化结果的客户端也能看到源码和命中行。编辑文件时，把读取返回的 `version` 传给 `expectedVersion`。
+`enpin_read` 和 `enpin_grep` 同时在标准 MCP 文本块和 `structuredContent.text` 返回显示文本。优先使用结构化结果的客户端也能看到源码和命中行。编辑文件时，把读取返回的 `version` 传给 `expectedVersion`。
+
+**预览单文件编辑。** 仅在当前 MCP 服务的 `tools/list` 声明 `enpin_edit.dryRun` 时使用。传入 `dryRun: true` 不会准备替换文件的临时副本，不会替换文件，也不会生成撤销记录。查看 `structuredContent.plan`：文件主数据现有和拟写入的 SHA-1（`observedVersion`、`plannedVersion`）、编码、BOM、换行和字节数。文本摘录有长度上限，可能省略，不是完整差异。
+
+**应用前核对已审阅的计划。** 对已有文件，若服务声明支持 `expectedPlanVersion`，用同一编辑请求，把预览里审阅过的 `plan.plannedVersion` 传给它。提供这个可选参数时，还须把 `expectedVersion` 显式设为本文件 `enpin_read` 返回的 `version`；该请求中的两个摘要均须为 40 位小写 SHA-1 十六进制字符。原文件已变时拒绝并返回 `STALE_VERSION`；原文件未变，但重新计算的拟写入字节不同时，会在写入前拒绝并返回 `STALE_PLAN`。请重新读取或预览并审阅后再重试。
+
+预览或摘要匹配既不是写入授权，也不能证明 Windows 备用数据流（ADS）不存在或会被保留，包括预览后新增的流。原生 Rust 的部分修改路径检测到命名数据流会拒绝，但并非所有原生操作都覆盖，也不代表 Node/Pi 有同等保护。
+
+原生仅文件搜索中，`limit` 限制返回文件数。每行的计数是该文件中命中的不同行数，同一行多次命中只计一次。按行分页不能和 `filesOnly` 同用。
 
 要一次搜索多个精确字面量，用 `patterns` 传入最多 16 个字符串，替代 `pattern`。同一行命中多个字面量时只返回一次。分页从 `page: {}` 开始，`limit` 最大为 100。继续查询时，把返回的 `nextCursor` 传给 `page`，并沿用原查询、搜索范围和选项。分页按相对路径和行号排序，要求 `context: 0`，并返回命中行。游标继续执行实时查询，工作区变化可能影响后续页。
 
-多文件补丁先预检，再逐文件原子替换。如果后续操作失败，已经应用的操作可能留在磁盘上。请查看每项操作的结果，并在返回批量撤销记录时使用它。
+多文件补丁先预检，再逐项应用。每次替换只对单个文件原子可见，整个批次不是事务。出错或取消可能在磁盘留下部分改动，重试前请重新读取受影响的路径。如果返回批次撤销目标或编号，它只覆盖本会话中已记录的操作或子步骤，不一定覆盖整次请求。
+
+用 `enpin_fix` 撤销时，`target: "batch:1"` 明确选择第 1 批，`target: "./b1"` 明确选择文件。在日志只匹配批次时，仍可用简写 `"b1"`。如果日志里同时有文件和批次，原生后端会拒绝并提示明确指定；Node 仍沿用文件优先的规则。预览与实际撤销使用相同的选择规则。
 
 ---
 
@@ -102,13 +119,15 @@ claude mcp add pi-charset -- npx -y -p pi-charset pi-charset-mcp
 
 - **保留（Preserve）**：已有文件默认维持原始编码、BOM 与换行符（`protectUtf8: true` 保护已有 UTF-8 文件）。
 - **默认（Default）**：`--encoding` / `sourceEncoding` 与 `--eol` / `newFileLineEnding` 决定新建文件、纯 ASCII 文件以及无明显字节证据时的默认落盘策略。
-- **强制（Force）**：在 `.pi-charset.json` 中为特定目录/文件配置 `"force": true`（单字节代码页如 `windows-1252` 必须显式强制）。
+- **强制（Force）**：为兼容各后端且符合配置架构，请把 `.enpin.json` 中的 `"force": true` 写在命中的 `overrides` 规则里，而不是顶层。单字节代码页（如 `windows-1252`）需要显式强制；它不保证各后端的普通编辑会转码。
 
-> **在混合编码仓库请谨慎限定 `--prefer-legacy` / `preferSourceOverUtf8` 的范围**：只要一段无 BOM 的 UTF-8 文本字节恰好也能按 GBK 无损往返（例如 UTF-8 的 `# 你好` 在 GBK 下也是合法字节 `# 浣犲ソ`），`preferSourceOverUtf8: true` 就会按 GBK 裁决。对于同时存在老 GBK `.c`/`.h` 与 UTF-8 Markdown/JSON 文档的混合仓库，建议通过 `.pi-charset.json` 的 `overrides` 仅对旧源码目录启用 `preferSourceOverUtf8: true`，并将 `docs/**`、`*.md`、`*.json` 显式保留为 UTF-8，而不是全局传入 `--prefer-legacy`。
+让已有源码在 GBK 与 UTF-8 之间迁移时，不要用普通编辑间接转码。Windows 的同一文件、同一规则预览中，交叉强制时 Node 保留已有 GBK 或 UTF-8 BOM，Rust 可计划转为目标编码；纯 ASCII 源文件也可能出现不同结果。明确要迁移时，使用 `enpin_fix` 的 `action: "convert"` 并显式指定 `to`，先以 `dryRun: true` 查看摘要。转码预览不提供 `enpin_edit` 的计划摘要。
+
+> **在混合编码仓库请谨慎限定 `--prefer-legacy` / `preferSourceOverUtf8` 的范围**：只要一段无 BOM 的 UTF-8 文本字节恰好也能按 GBK 无损往返（例如 UTF-8 的 `# 你好` 在 GBK 下也是合法字节 `# 浣犲ソ`），`preferSourceOverUtf8: true` 就会按 GBK 裁决。对于同时存在老 GBK `.c`/`.h` 与 UTF-8 Markdown/JSON 文档的混合仓库，建议通过 `.enpin.json` 的 `overrides` 仅对旧源码目录启用 `preferSourceOverUtf8: true`，并将 `docs/**`、`*.md`、`*.json` 显式保留为 UTF-8，而不是全局传入 `--prefer-legacy`。
 
 ```jsonc
 {
-  "$schema": "./node_modules/pi-charset/schema/pi-charset.schema.json",
+  "$schema": "./node_modules/enpin/schema/enpin.schema.json",
   "sourceEncoding": "GBK",
   "writeEncoding": "GBK",
   "protectUtf8": true,
@@ -128,13 +147,41 @@ claude mcp add pi-charset -- npx -y -p pi-charset pi-charset-mcp
 
 明确每一层机制的精确保证范围：
 
-- **请求级 `expectedVersion`**：将 `charset_read` 返回的 SHA-1 `version`（或新建断言 `"absent"`）传给 `charset_write` / `charset_edit`。即便多个逻辑 Agent 共享同一个 MCP 进程，过期写者也会被 `[STALE_VERSION; not_applied]` 拦下，不会静默覆盖另一方的改动。
-- **原子临时文件替换 + 进程内路径锁**：防止读到半截文件并串行化同进程写操作，但不等同于跨任意外部编辑器进程的全局互斥锁。
+- **请求级 `expectedVersion`**：将 `enpin_read` 返回的 SHA-1 `version`（或新建断言 `"absent"`）传给 `enpin_write` / `enpin_edit`。即便多个逻辑 Agent 共享同一个 MCP 进程，过期写者也会被 `[STALE_VERSION; not_applied]` 拦下，不会静默覆盖另一方的改动。
+- **单文件原子替换与协作路径锁**：替换避免读到只写了一半的文件。路径锁协调同一操作系统用户、共用同一私有锁目录的 enpin 进程；它既不能锁住外部编辑器，也不能让整批操作成为事务。
 - **用 `git worktree` 物理隔离多工具并行开发**：让 Pi（如主目录连 Keil 调试）、Codex 与 Antigravity 各自工作在独立 worktree 中，最后通过 Git 合并。
 - **一键安装共享的 Git Pre-Commit 编码质检钩子**（自动识别 `core.hooksPath`，未设置时通过 `git rev-parse --git-common-dir` 覆盖全部 worktree）：
 
 ```bash
-npx pi-charset install-hook --strict-eol
+enpin install-hook --strict-eol
 ```
 
+请使用持久的本地 enpin 安装。生成的钩子只调用记录的本地 CLI；路径丢失或不可读时会直接拦截提交，不访问软件包仓库。修复或重新链接本地安装后，请带上原有的全部策略参数再运行命令，更新可识别的托管钩子。参数不同或漏掉原有参数时，安装器保留旧钩子，并给出原样更新所需的参数。无法识别或手工修改过的钩子不会自动更新。只有确认要替换时才使用 `--force`。
+
 - **在项目级 `AGENTS.md` / `GEMINI.md` 写明红线**：MCP `instructions` 仅用于引导模型工具选择，不能自动禁用宿主原生文件工具；请配合项目规则与 Git `pre-commit` 钩子形成闭环防线。
+
+---
+
+## 5. 本地共享 Rust 守护进程与高并发加速（`--shared` / `--daemon`）
+
+当同一仓库同时运行多个并发 MCP 会话（例如 4–32 个并行子 Agent，横跨 Codex、Antigravity、Claude Code 与 Cursor）时，独立启动多个 `enpin-mcp` 会导致每个进程重复构建热 trigram 索引与文件缓存。
+
+共享守护进程复用搜索索引、监视器和解码缓存，每个会话保留独立的读基线、撤销日志和取消控制。连接时会核对版本、持久化、锁、恢复目录和附加流保护的环境设置。如果不一致，客户端会在读取请求前切换到独立模式。
+
+```bash
+# 让任意 MCP 客户端接入共享本地守护进程（按需自动拉起单例，IPC 不可用时自动无感退回独立模式）
+enpin-mcp --shared --cwd /path/to/repo
+
+# 或通过环境变量全局启用
+ENPIN_SHARED_DAEMON=1 enpin-mcp
+
+# 显式强制独立模式（覆盖 ENPIN_SHARED_DAEMON=1）
+enpin-mcp --standalone
+
+# 查看或停止当前用户的本地守护进程（支持 --daemon-endpoint / ENPIN_DAEMON_ENDPOINT）
+enpin-mcp --daemon-status
+enpin-mcp --daemon-stop
+```
+
+- **本地传输与隔离**：Windows 使用全双工 `FILE_FLAG_OVERLAPPED` 命名管道（`\\.\pipe\enpin-daemon-v1-<user>-<ver>`，启用 `PIPE_REJECT_REMOTE_CLIENTS`；自拉起采用 `CreateProcessW` + `bInheritHandles = FALSE`，绝不继承客户端标准输出管道导致宿主退出挂起）；Linux/macOS 使用 `0o600` 私有 Unix 域套接字。无活跃客户端超过 `ENPIN_DAEMON_IDLE_SECS`（默认 600 秒）后自动优雅退出。
+- **32 进程高并发实测（400 文件混合 GBK+UTF-8 仓库）**：P95 延迟降低 **5.69×**（`641.78 ms → 112.83 ms`），总吞吐提升 **+56.3%**（`231.6 → 362.0 ops/s`），多进程总常驻内存降低 **56.8%**（`421.0 MiB → 182.0 MiB`）。

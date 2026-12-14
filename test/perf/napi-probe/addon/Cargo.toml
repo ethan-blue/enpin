@@ -1,0 +1,12 @@
+[package]
+name = "enpin-napi-probe-addon"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "enpin_napi_probe_addon"
+crate-type = ["cdylib"]
+
+[dependencies]
+enpin-napi-probe-shared = { path = "../shared" }

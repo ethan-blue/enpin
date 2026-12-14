@@ -18,7 +18,7 @@ afterEach(() => rmSync(root, { recursive: true, force: true }));
 
 describe("2000 文件混合编码搜索与取消", () => {
   it("中文关键词全量搜索与 AbortSignal 取消", async () => {
-    writeFileSync(join(root, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "UTF-8" }));
+    writeFileSync(join(root, ".enpin.json"), JSON.stringify({ sourceEncoding: "UTF-8" }));
     const N_DIRS = 40, PER_DIR = 50;
     const marker = "报警阈值";
     for (let d = 0; d < N_DIRS; d++) {

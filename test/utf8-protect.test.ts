@@ -87,7 +87,7 @@ describe("混合编码工程树读写校验", () => {
   });
 
   const textFiles = () =>
-    [...paths.keys()].filter((f) => !f.endsWith(".pi-charset.json") && !f.endsWith(".dsv"));
+    [...paths.keys()].filter((f) => !f.endsWith(".enpin.json") && !f.endsWith(".dsv"));
 
   it("所有文本文件 read -> write（内容未改）逐字节无损", async () => {
     const r = makeReadOperations();

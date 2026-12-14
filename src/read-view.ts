@@ -72,7 +72,7 @@ function countTotalLines(clean: string): number {
 }
 
 /**
- * Bounded 1-based line window reader shared by MCP `charset_read`.
+ * Bounded 1-based line window reader shared by MCP `enpin_read`.
  * Enforces a hard byte ceiling on EVERY line including line 1 (matching Pi's `firstLineExceedsLimit` contract)
  * so a minified 1 MiB single-line file never blows up context budgets.
  */
@@ -1248,7 +1248,7 @@ export function extractSymbolView(
 
   if (candidates.length === 0) {
     return {
-      text: `[symbol: "${symbolName}" not found${encTag}. Use outline=true or charset_grep to locate it.]`,
+      text: `[symbol: "${symbolName}" not found${encTag}. Use outline=true or enpin_grep to locate it.]`,
       found: false,
       candidates: [],
       truncated: false,

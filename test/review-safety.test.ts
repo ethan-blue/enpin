@@ -16,7 +16,7 @@ describe("Write/delete/move/undo safety invariants", () => {
   let dir: string;
 
   beforeEach(() => {
-    dir = mkdtempSync(path.join(tmpdir(), "pi-charset-safety-"));
+    dir = mkdtempSync(path.join(tmpdir(), "enpin-safety-"));
     clearJournal();
   });
 
@@ -78,7 +78,7 @@ describe("Write/delete/move/undo safety invariants", () => {
     const scope = createReadScope();
     const created = path.join(dir, "created.c");
     const bytes = iconv.encode("// 新建模块\r\nint v = 1;\r\n", "GBK");
-    writeFileSync(path.join(dir, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK" }));
+    writeFileSync(path.join(dir, ".enpin.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK" }));
 
     await writeFileDetailed(created, "// 新建模块\r\nint v = 1;\r\n", scope);
     expect(readFileSync(created).equals(bytes)).toBe(true);

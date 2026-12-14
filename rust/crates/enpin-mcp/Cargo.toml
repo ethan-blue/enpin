@@ -1,0 +1,18 @@
+[package]
+name = "enpin-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "enpin-mcp"
+path = "src/main.rs"
+
+[dependencies]
+enpin-core = { path = "../enpin-core" }
+ignore = "0.4"
+parking_lot = "0.12"
+rayon = "1.10"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

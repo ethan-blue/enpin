@@ -10,18 +10,18 @@ import { fileURLToPath } from "node:url";
 import iconv from "iconv-lite";
 import { expect, it } from "vitest";
 
-const nativeBin = process.env.PI_CHARSET_RUST_MCP_BIN ?? resolve("rust", "target", "release",
-  process.platform === "win32" ? "pi-charset-mcp.exe" : "pi-charset-mcp");
-if (process.env.PI_CHARSET_REQUIRE_RUST === "1" && !existsSync(nativeBin)) {
+const nativeBin = process.env.ENPIN_RUST_MCP_BIN ?? resolve("rust", "target", "release",
+  process.platform === "win32" ? "enpin-mcp.exe" : "enpin-mcp");
+if (process.env.ENPIN_REQUIRE_RUST === "1" && !existsSync(nativeBin)) {
   throw new Error("The real Pi CLI probe requires the native MCP binary.");
 }
-const extension = process.env.PI_CHARSET_NODE_MCP_BIN
-  ? resolve(dirname(process.env.PI_CHARSET_NODE_MCP_BIN), "..", "src", "index.ts")
+const extension = process.env.ENPIN_NODE_MCP_BIN
+  ? resolve(dirname(process.env.ENPIN_NODE_MCP_BIN), "..", "src", "index.ts")
   : resolve("src", "index.ts");
 const piCli = fileURLToPath(new URL("./cli.js", import.meta.resolve("@earendil-works/pi-coding-agent")));
 
 it.skipIf(!existsSync(nativeBin))("runs real headless Pi through native grep and a byte-verified GBK edit", { timeout: 30_000 }, async () => {
-  const dir = await mkdtemp(join(tmpdir(), "pi-charset-cli-"));
+  const dir = await mkdtemp(join(tmpdir(), "enpin-cli-"));
   const work = join(dir, "work");
   const agent = join(dir, "agent");
   const source = "// 电机控制\r\nint motor_speed = 17;\r\n";
@@ -31,6 +31,11 @@ it.skipIf(!existsSync(nativeBin))("runs real headless Pi through native grep and
     ["edit", { path: "motor.c", edits: [{ oldText: "motor_speed = 17", newText: "motor_speed = 29" }] }],
     ["read", { path: "motor.c" }],
   ];
+  if (process.platform === "win32") {
+    steps.push(["read", { path: "protected.c" }], ["edit", {
+      path: "protected.c", edits: [{ oldText: "motor_speed = 17", newText: "motor_speed = 29" }],
+    }]);
+  }
   const seen: string[] = [];
   const failures: unknown[] = [];
   const server = createServer(async (req, res) => {
@@ -73,12 +78,18 @@ it.skipIf(!existsSync(nativeBin))("runs real headless Pi through native grep and
     const port = (server.address() as AddressInfo).port;
     await Promise.all([
       writeFile(join(work, "motor.c"), iconv.encode(source, "GBK")),
-      writeFile(join(work, ".pi-charset.json"), '{"sourceEncoding":"GBK"}\n'),
+      writeFile(join(work, ".enpin.json"), '{"sourceEncoding":"GBK"}\n'),
       writeFile(join(agent, "models.json"), JSON.stringify({ providers: { "charset-fixture": {
         baseUrl: `http://127.0.0.1:${port}/v1`, api: "openai-completions", apiKey: "local-fixture",
         models: [{ id: "fixture", contextWindow: 16000, maxTokens: 1024 }],
       } } })),
     ]);
+    const protectedFile = join(work, "protected.c");
+    if (process.platform === "win32") {
+      await writeFile(protectedFile, iconv.encode(source, "GBK"));
+      await writeFile(protectedFile + ":note", "keep");
+      await writeFile(protectedFile + ":blank", "");
+    }
     const child = spawn(process.execPath, [
       piCli, "--no-session", "--no-extensions", "--no-skills", "--no-prompt-templates",
       "-e", extension, "--tools", "read,grep,edit", "--model", "charset-fixture/fixture",
@@ -86,7 +97,7 @@ it.skipIf(!existsSync(nativeBin))("runs real headless Pi through native grep and
     ], {
       cwd: work, stdio: ["ignore", "pipe", "pipe"], windowsHide: true,
       env: { ...process.env, PI_OFFLINE: "1", PI_CODING_AGENT_DIR: agent,
-        PI_CHARSET_ENGINE: "rust", PI_CHARSET_RUST_MCP_BIN: nativeBin },
+        ENPIN_ENGINE: "rust", ENPIN_RUST_MCP_BIN: nativeBin },
     });
     let stdout = "";
     let stderr = "";
@@ -106,11 +117,17 @@ it.skipIf(!existsSync(nativeBin))("runs real headless Pi through native grep and
       } catch { return []; }
     });
     expect(failures).toEqual([]);
-    expect(events.map((e) => [e.toolName, e.isError === true])).toEqual(steps.map(([name]) => [name, false]));
+    expect(events.map((e) => [e.toolName, e.isError === true])).toEqual(steps.map(([name, args]) => [name, name === "edit" && args.path === "protected.c"]));
     expect(events[0].result.details.searchedWith).toEqual(["rust-native"]);
     expect(seen[0]).toContain("motor.c:1: // 电机控制");
     expect(seen[1]).toContain("motor_speed = 17");
     expect(seen[3]).toContain("motor_speed = 29");
+    if (process.platform === "win32") {
+      expect(seen[5]).toContain("NAMED_STREAMS_REFUSED");
+      expect(await readFile(protectedFile)).toEqual(iconv.encode(source, "GBK"));
+      expect(await readFile(protectedFile + ":note", "utf8")).toBe("keep");
+      expect(await readFile(protectedFile + ":blank", "utf8")).toBe("");
+    }
     expect(await readFile(join(work, "motor.c"))).toEqual(iconv.encode(source.replace("17", "29"), "GBK"));
   } finally {
     server.closeAllConnections();

@@ -1,6 +1,6 @@
 # Editing engine design and reading guide
 
-The [original design, transcribed from the Chinese Word document](zh-CN/EDITING-PLAN.md), was written against pi-charset 0.1.4 at `bed85e5367a7f6d502ac993d46571548e9ce4d63`. It preserves the original estimates, proposals, architecture diagram, test scenarios and pinned sources. Read the [implementation and benchmark record](PROGRESS.md) for measured results.
+The [original design, transcribed from the Chinese Word document](zh-CN/EDITING-PLAN.md), was written against enpin 0.1.4 at `bed85e5367a7f6d502ac993d46571548e9ce4d63`. It preserves the original estimates, proposals, architecture diagram, test scenarios and pinned sources. Read the [implementation and benchmark record](PROGRESS.md) for measured results.
 
 | Task | Contract to preserve |
 | --- | --- |

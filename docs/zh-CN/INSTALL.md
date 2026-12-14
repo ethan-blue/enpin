@@ -4,12 +4,28 @@
 
 ---
 
+Enpin 提供独立的 MCP 服务和命令行工具，支持 UTF-8 与传统编码。Pi 扩展按需安装。
+
+```sh
+# 新包发布后才能使用以下命令。当前请按仓库首页的源码说明安装。
+npm install -g enpin
+enpin-mcp --help
+```
+
+## 从 pi-charset 迁移
+
+- 安装 Enpin 后，使用 `enpin` 和 `enpin-mcp`。旧命令仍可用。两个包共用旧命令名，避免在同一全局目录同时安装。
+- 运行 `enpin setup --dry-run` 检查客户端，再运行 `enpin setup`。新注册使用 `enpin`，已有的 `pi-charset` 注册原位更新。手动配置的绝对路径需指向新入口，避免同时注册两个服务。重新连接后使用 `enpin_*`，服务器也接受旧的 `charset_*` 调用。
+- 从目标目录逐级向上查找配置，同目录优先使用 `.enpin.json`，其次是 `.pi-charset.json`。`ENPIN_*` 环境变量优先于对应的 `PI_CHARSET_*`。
+- 恢复记录优先使用 `.enpin-recovery`，也可继续使用原有的 `.pi-charset-recovery`。请勿同时创建两个目录。新旧版本沿用同一文件锁。
+- 旧版 Git 钩子可能仍指向旧的绝对路径。检查现有钩子内容后，再用 `enpin install-hook --force` 替换。
+
 ## 1. 环境要求
 
 | 组件 | 要求 |
 |---|---|
 | Node.js | `>= 22.19.0` |
-| Pi | `@earendil-works/pi-coding-agent >= 0.84.0`（已实测 `0.84.3`、`1.2.0` 与 `1.4.0`） |
+| Pi（仅扩展） | `@earendil-works/pi-coding-agent >= 0.84.0`（已实测 `0.84.3`、`1.2.0` 与 `1.4.0`） |
 | 运行时依赖 | `iconv-lite`、`micromatch`（无 Python 依赖） |
 | ripgrep | 自动查找 `~/.pi/agent/bin/rg(.exe)`、系统 `PATH` 中的 `rg` 或 `@vscode/ripgrep` |
 
@@ -19,10 +35,10 @@
 
 ```powershell
 # 用户级全局安装（写入 ~/.pi/agent/settings.json，所有工程自动生效）
-pi install npm:pi-charset
+pi install npm:enpin
 
 # 项目级安装（写入当前工程 .pi/settings.json）
-pi install npm:pi-charset -l
+pi install npm:enpin -l
 
 # 日常一键升级已安装扩展至最新版本
 pi update --extensions
@@ -32,13 +48,13 @@ pi update --extensions
 
 ```powershell
 # 不锁版本安装（后续可通过 pi update --extensions 跟踪最新提交）
-pi install git:github.com/ethan-blue/pi-charset
+pi install git:github.com/ethan-blue/enpin
 
 # 指定版本标签安装
-pi install git:github.com/ethan-blue/pi-charset@v0.1.4 -l
+pi install git:github.com/ethan-blue/enpin@v0.2.6 -l
 ```
 
-使用 `git:` 源安装时，Pi 会将仓库克隆至 `.pi/git/github.com/ethan-blue/pi-charset`（或 `~/.pi/agent/git/...`）并自动执行 `npm install`。
+使用 `git:` 源安装时，Pi 会将仓库克隆至 `.pi/git/github.com/ethan-blue/enpin`（或 `~/.pi/agent/git/...`）并自动执行 `npm install`。
 
 ### 方式 C：从本地目录安装（离线或内网环境）
 
@@ -46,36 +62,36 @@ pi install git:github.com/ethan-blue/pi-charset@v0.1.4 -l
 
 ```powershell
 # 1. 在扩展目录安装生产依赖
-cd D:\tools\pi-charset
+cd D:\tools\enpin
 npm install --omit=dev
 
 # 2. 在目标工程注册本地扩展路径
 cd D:\path\to\your-project
-pi install D:\tools\pi-charset -l
+pi install D:\tools\enpin -l
 ```
 
-## 3. 可选：脚手架生成 `.pi-charset.json`
+## 3. 可选：脚手架生成 `.enpin.json`
 
-扩展安装后默认启用零配置自适应模式（已有文件自动按原编码与行尾读写，新建文件自动根据同目录邻居文件推断编码与行尾），并自动随包加载 `charset-rules` 编码安全规则 Skill 与 `/charset-setup` 引导模板。
+扩展安装后默认启用零配置自适应模式（已有文件自动按原编码与行尾读写，新建文件自动根据同目录邻居文件推断编码与行尾），并自动随包加载 `enpin-rules` 编码安全规则 Skill 与 `/enpin-setup` 引导模板。
 
-若需在版本库中固化显式 `.pi-charset.json` 配置，可直接在 Pi 会话中执行内置脚手架命令：
+若需在版本库中固化显式 `.enpin.json` 配置，可直接在 Pi 会话中执行内置脚手架命令：
 
 ```text
-/charset-init --dry-run
-/charset-init
+/enpin-init --dry-run
+/enpin-init
 # 或直接套用预设工程模板：
-/charset-init embedded-c
+/enpin-init embedded-c
 ```
 
 也可在终端中按不同安装方式找到扩展包目录 `<PKG_DIR>` 手动调用脚本：
 
 | 安装方式 | 扩展包目录 `<PKG_DIR>` |
 |---|---|
-| Git 项目级（`-l`） | `.pi/git/github.com/ethan-blue/pi-charset` |
-| Git 用户级 | `~/.pi/agent/git/github.com/ethan-blue/pi-charset` |
-| npm 项目级（`-l`） | `.pi/npm/node_modules/pi-charset` |
-| npm 用户级 | `~/.pi/agent/npm/node_modules/pi-charset` |
-| 本地目录安装 | 实际本地目录（如 `D:\tools\pi-charset`） |
+| Git 项目级（`-l`） | `.pi/git/github.com/ethan-blue/enpin` |
+| Git 用户级 | `~/.pi/agent/git/github.com/ethan-blue/enpin` |
+| npm 项目级（`-l`） | `.pi/npm/node_modules/enpin` |
+| npm 用户级 | `~/.pi/agent/npm/node_modules/enpin` |
+| 本地目录安装 | 实际本地目录（如 `D:\tools\enpin`） |
 
 在目标工程根目录执行：
 
@@ -85,7 +101,7 @@ cd D:\path\to\your-project
 # 预览生成的配置内容（不写盘）
 node <PKG_DIR>/tools/scan-encoding.mjs . --init --dry-run
 
-# 生成 .pi-charset.json
+# 生成 .enpin.json
 node <PKG_DIR>/tools/scan-encoding.mjs . --init
 ```
 
@@ -93,9 +109,9 @@ node <PKG_DIR>/tools/scan-encoding.mjs . --init
 
 ## 4. 安装后验证
 
-1. **状态检查**：在 Pi 会话中输入 `/charset-status`，确认显示 `pi-charset v0.1.4` 及生效的模式或 `.pi-charset.json` 路径。
-2. **读写验证**：修改工程内一个 GBK 文件的中文注释，执行 `/charset-scan`（或 `node <PKG_DIR>/tools/scan-encoding.mjs <文件路径>`），确认编码仍为 `cjk/GBK`。
+1. **状态检查**：在 Pi 会话中输入 `/enpin-status`，确认显示 当前安装的 Enpin 版本 及生效的模式或 `.enpin.json` 路径。
+2. **读写验证**：修改工程内一个 GBK 文件的中文注释，执行 `/enpin-scan`（或 `node <PKG_DIR>/tools/scan-encoding.mjs <文件路径>`），确认编码仍为 `cjk/GBK`。
 3. **历史受损文件排查（可选）**：
    ```text
-   /charset-scan --damaged
+   /enpin-scan --damaged
    ```

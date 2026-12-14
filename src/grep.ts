@@ -15,6 +15,7 @@ import {
   type SearchResult,
 } from "./grep-core";
 import type { NativeCharsetClient } from "./native-client";
+import type { NapiCoreSession } from "./native-napi";
 
 export { buildEncodingPasses, findRg, findRgAsync, resetRgCache, searchFiles, type GrepDetails, type SearchResult };
 
@@ -28,6 +29,7 @@ export const grepSchema = Type.Object({
   limit: Type.Optional(Type.Number()),
   hashlines: Type.Optional(Type.Boolean({ description: "Add <line>:<2-hex>| anchors" })),
   filesOnly: Type.Optional(Type.Boolean({ description: "Files + hit counts only" })),
+  bypassIndex: Type.Optional(Type.Boolean({ description: "Rust live scan; fallback unchanged." })),
 });
 
 export type GrepInput = Static<typeof grepSchema>;
@@ -35,6 +37,7 @@ export type GrepInput = Static<typeof grepSchema>;
 export function createEncodingGrepDefinition(
   cwd: string,
   nativeClient?: NativeCharsetClient,
+  napiCore?: NapiCoreSession,
 ): ToolDefinition<typeof grepSchema, GrepDetails> {
   const builtin = createGrepToolDefinition(cwd) as unknown as ToolDefinition<typeof grepSchema, GrepDetails>;
 
@@ -53,6 +56,36 @@ export function createEncodingGrepDefinition(
       ctx: Parameters<typeof builtin.execute>[4],
     ): Promise<AgentToolResult<GrepDetails>> {
       const baseCwd = ctx?.cwd || cwd;
+      if (napiCore?.isAvailable()) {
+        const napiRes = await napiCore.grep(
+          {
+            cwd: baseCwd,
+            pattern: params.pattern,
+            ...(params.path !== undefined ? { path: params.path.replace(/^@/, "") } : {}),
+            ...(params.glob !== undefined ? { glob: params.glob } : {}),
+            ...(params.ignoreCase !== undefined ? { ignoreCase: params.ignoreCase } : {}),
+            ...(params.literal !== undefined ? { literal: params.literal } : {}),
+            ...(params.context !== undefined ? { context: params.context } : {}),
+            ...(params.limit !== undefined ? { limit: params.limit } : {}),
+            ...(params.hashlines !== undefined ? { hashlines: params.hashlines } : {}),
+            ...(params.filesOnly !== undefined ? { filesOnly: params.filesOnly } : {}),
+            ...(params.bypassIndex === true ? { bypassIndex: true } : {}),
+          },
+          signal,
+        );
+        if (napiRes) {
+          return {
+            content: [{ type: "text", text: napiRes.text }],
+            details: {
+              searchedWith: ["rust-native"],
+              skippedPasses: [],
+              ...(napiRes.matchLimitReached && params.limit ? { matchLimitReached: params.limit } : {}),
+              matchCount: napiRes.matchCount,
+              ...(napiRes.truncated ? { truncated: true } : {}),
+            } as GrepDetails,
+          };
+        }
+      }
       if (nativeClient) {
         const nativeArgs: Record<string, unknown> = {
           cwd: baseCwd,
@@ -66,11 +99,12 @@ export function createEncodingGrepDefinition(
         if (params.limit !== undefined) nativeArgs.limit = params.limit;
         if (params.hashlines !== undefined) nativeArgs.hashlines = params.hashlines;
         if (params.filesOnly !== undefined) nativeArgs.filesOnly = params.filesOnly;
+        if (params.bypassIndex === true) nativeArgs.bypassIndex = true;
 
-        const nativeRes = await nativeClient.callTool("charset_grep", nativeArgs, signal);
+        const nativeRes = await nativeClient.callTool("enpin_grep", nativeArgs, signal);
         if (nativeRes) {
           if (nativeRes.isError) {
-            throw new Error(nativeRes.text || "Native charset_grep failed");
+            throw new Error(nativeRes.text || "Native enpin_grep failed");
           }
           const truncated = nativeRes.structuredContent?.truncated === true;
           const matchLimitReached = nativeRes.structuredContent?.matchLimitReached === true;
@@ -90,9 +124,15 @@ export function createEncodingGrepDefinition(
         }
       }
 
-      const res = await searchFiles(baseCwd, params, signal);
+      // The option belongs to the Rust backend, not either fallback's input.
+      let fallbackInput = params;
+      if (params.bypassIndex !== undefined) {
+        fallbackInput = { ...params };
+        delete fallbackInput.bypassIndex;
+      }
+      const res = await searchFiles(baseCwd, fallbackInput, signal);
       if (!res) {
-        return builtin.execute(toolCallId, params, signal, onUpdate, ctx);
+        return builtin.execute(toolCallId, fallbackInput, signal, onUpdate, ctx);
       }
       if (res.status === "failed") {
         throw new Error(res.error || res.text);

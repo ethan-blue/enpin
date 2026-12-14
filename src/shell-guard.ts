@@ -1,6 +1,6 @@
 // Shell bypass guard (`tool_call` hook for bash/powershell):
 // Prevents LLM agents from accidentally corrupting GBK/CJK/UTF-16/CRLF files by sneaking around
-// pi-charset's read/edit/apply_patch/write gates via python -c, iconv, sed -i, Set-Content, or shell redirects.
+// enpin's read/edit/apply_patch/write gates via python -c, iconv, sed -i, Set-Content, or shell redirects.
 import { existsSync, statSync } from "node:fs";
 import * as path from "node:path";
 import { findNearestConfig, inferAdaptiveRuleAsync, resolveFileRule, type ShellGuardMode } from "./config";
@@ -469,7 +469,7 @@ function inspectSegment(seg: ShellSegment, rawCmd: string, depth: number): Hazar
     if (hasInline && RE_PYTHON_WRITE_OR_TRANSCODE.test(inlineCode)) {
       return {
         rule: "python-inline-write",
-        detail: "Inline Python file write or encoding conversion (-c open/write/codecs/chardet) bypasses pi-charset gates",
+        detail: "Inline Python file write or encoding conversion (-c open/write/codecs/chardet) bypasses enpin gates",
         targets: extractQuotedOrBarePaths(inlineCode),
       };
     }
@@ -496,7 +496,7 @@ function inspectSegment(seg: ShellSegment, rawCmd: string, depth: number): Hazar
     if (hasInline && RE_NODE_WRITE.test(inlineCode)) {
       return {
         rule: "node-inline-write",
-        detail: "Inline Node/Bun/Deno file write (-e writeFile*) bypasses pi-charset gates",
+        detail: "Inline Node/Bun/Deno file write (-e writeFile*) bypasses enpin gates",
         targets: extractQuotedOrBarePaths(inlineCode),
       };
     }
@@ -578,7 +578,7 @@ function detectHazardInternal(command: string, depth: number): HazardMatch | nul
   return null;
 }
 
-/** Detect shell commands that mutate or transcode text files outside pi-charset's safety gates. */
+/** Detect shell commands that mutate or transcode text files outside enpin's safety gates. */
 export function detectShellEncodingHazard(command: string): HazardMatch | null {
   return detectHazardInternal(command, 0);
 }
@@ -597,8 +597,8 @@ function isLegacyEncodedFile(absPath: string): boolean {
 
 /**
  * Evaluate whether a bash/powershell tool call should be blocked, warned, or allowed:
- * - Explicit `.pi-charset.json` present: honors `shellGuard` (default `"block"`).
- * - Zero-config mode (no `.pi-charset.json`): blocks automatically whenever any target file or
+ * - Explicit `.enpin.json` present: honors `shellGuard` (default `"block"`).
+ * - Zero-config mode (no `.enpin.json`): blocks automatically whenever any target file or
  *   the working directory's sibling inference detects non-UTF-8 files (GBK/Big5/Shift_JIS/EUC-KR/UTF-16),
  *   while staying transparent in pure UTF-8 workspaces.
  */
@@ -646,9 +646,9 @@ export async function evaluateShellGuard(command: string, cwd: string): Promise<
   if (mode === "off") return { action: "allow" };
 
   const reason =
-    `[pi-charset shellGuard: ${hazard.rule}] ${hazard.detail}. ` +
-    `Use Pi's read / edit (edits, hashlines, patch, wholeFile) / apply_patch / write tools instead so on-disk encoding (GBK/GB18030/UTF-16/UTF-8), BOM, CRLF/LF, Gate 1/2/3, and /charset-undo stay intact. ` +
-    `If an intentional shell conversion is required, ask the user or set "shellGuard": "off" in .pi-charset.json.`;
+    `[enpin shellGuard: ${hazard.rule}] ${hazard.detail}. ` +
+    `Use Pi's read / edit (edits, hashlines, patch, wholeFile) / apply_patch / write tools instead so on-disk encoding (GBK/GB18030/UTF-16/UTF-8), BOM, CRLF/LF, Gate 1/2/3, and /enpin-undo stay intact. ` +
+    `If an intentional shell conversion is required, ask the user or set "shellGuard": "off" in .enpin.json.`;
 
   return { action: mode === "warn" ? "warn" : "block", rule: hazard.rule, reason };
 }

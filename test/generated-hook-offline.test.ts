@@ -1,0 +1,237 @@
+import { spawnSync } from "node:child_process";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import * as path from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import iconv from "iconv-lite";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const CLI = path.join(ROOT, "tools", "enpin-cli.mjs");
+
+describe("owned offline pre-commit hook", () => {
+  let fixture: string;
+  let gitRoot: string;
+  let hook: string;
+  let env: NodeJS.ProcessEnv;
+  function run(binary: string, ...args: string[]) {
+    return spawnSync(binary, args, { cwd: gitRoot, env, encoding: "utf8", windowsHide: true });
+  }
+  function git(...args: string[]) {
+    const result = run("git", ...args);
+    expect(result.status, result.stderr).toBe(0);
+    return result.stdout;
+  }
+  function install(cli = CLI, ...flags: string[]) { return run(process.execPath, cli, "install-hook", ...flags); }
+
+  beforeEach(() => {
+    fixture = mkdtempSync(path.join(tmpdir(), "pc-offline-hook-"));
+    gitRoot = path.join(fixture, "work tree");
+    mkdirSync(gitRoot);
+    const blank = path.join(fixture, "empty/settings");
+    mkdirSync(path.dirname(blank));
+    writeFileSync(blank, "");
+    env = { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_ATTR_NOSYSTEM: "1",
+      GIT_CONFIG_GLOBAL: blank, npm_config_offline: "true",
+      npm_config_cache: path.join(fixture, "empty-cache"),
+      ENPIN_DIAGNOSTICS: "0" };
+    for (const key of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_CONFIG_COUNT"]) delete env[key];
+    git("init", "-q");
+    git("config", "core.autocrlf", "false");
+    git("config", "core.attributesFile", blank);
+    git("config", "core.hooksPath", "hook directory");
+    hook = path.join(gitRoot, "hook directory", "pre-commit");
+  });
+
+  afterEach(() => { rmSync(fixture, { recursive: true, force: true }); });
+
+  it("executes only the recorded path (including literal shell characters), then fails locally if it is missing", () => {
+    const pkg = path.join(fixture, "包 'quoted' $UNSET");
+    const tools = path.join(pkg, "tools");
+    mkdirSync(tools, { recursive: true });
+    const localCli = path.join(tools, "enpin-cli.mjs");
+    copyFileSync(CLI, localCli);
+    copyFileSync(path.join(ROOT, "tools", "runtime.mjs"), path.join(tools, "runtime.mjs"));
+    writeFileSync(path.join(pkg, "package.json"), '{"version":"9.8.7"}');
+    const row = install(localCli, "--encoding", "GBK", "--eol", "CRLF", "--strict-eol", "--prefer-legacy");
+    expect(row.status, row.stderr).toBe(0);
+    const template = readFileSync(hook, "utf8");
+    expect(template).not.toMatch(/\bnpx\b|\bnpm exec\b/);
+    // A harmless stand-in exposes the exact flags selected by the generated script.
+    writeFileSync(localCli, "console.log(JSON.stringify(process.argv.slice(2)))\n");
+    const good = run("git", "hook", "run", "pre-commit");
+    expect(good.status, good.stderr).toBe(0);
+    expect(JSON.parse((good.stdout + good.stderr).trim())).toEqual([
+      "check", "--staged", "--encoding", "GBK", "--eol", "CRLF", "--prefer-legacy", "--strict-eol",
+    ]);
+    renameSync(localCli, localCli + ".unlinked");
+    const missing = run("git", "hook", "run", "pre-commit");
+    expect(missing.status).toBe(1);
+    expect(missing.stderr).toContain("Local enpin v9.8.7 CLI is missing");
+    expect(missing.stderr).toContain("enpin install-hook");
+    expect(missing.stderr).toContain("--encoding GBK --eol CRLF --prefer-legacy --strict-eol");
+    expect(existsSync(env.npm_config_cache!)).toBe(false);
+  });
+
+  it("does not overwrite incomplete or custom hooks that contain the managed marker", () => {
+    mkdirSync(path.dirname(hook));
+    const prior = "#!/bin/sh\r\n# enpin-managed-hook\r\nset -e\r\nexit 0\r\n";
+    writeFileSync(hook, prior, { mode: 0o755 });
+    const blockedHeaderOnly = install(CLI, "--strict-eol");
+    expect(blockedHeaderOnly.status, blockedHeaderOnly.stderr).toBe(1);
+    expect(blockedHeaderOnly.stderr).toContain("custom or unrecognized hook");
+    expect(readFileSync(hook, "utf8")).toBe(prior);
+
+    const custom = "#!/bin/sh\n# user owns this hook\n# documentation: # enpin-managed-hook\nexit 27\n";
+    writeFileSync(hook, custom);
+    const blocked = install(CLI, "--strict-eol");
+    expect(blocked.status).toBe(1);
+    expect(blocked.stderr).toContain("Add the local check manually: node ");
+    expect(blocked.stderr).not.toMatch(/\bnpx\b/);
+    expect(readFileSync(hook, "utf8")).toBe(custom);
+    const forced = install(CLI, "--force");
+    expect(forced.status, forced.stderr).toBe(0);
+    expect(readFileSync(hook, "utf8")).toContain('exec node "$enpin_cli" check --staged');
+  });
+
+  const strictFlags = ["--encoding", "GBK", "--eol", "CRLF", "--prefer-legacy", "--strict-eol"];
+
+  it("keeps the exact staged LF refusal across omitted and changed refresh flags", { timeout: 30_000 }, () => {
+    const staged = "motor.c";
+    const original = "// ASCII staged on purpose so only the configured EOL gate decides\nint speed = 40;\n";
+    writeFileSync(path.join(gitRoot, ".gitattributes"), "*.c -text\n");
+    writeFileSync(path.join(gitRoot, staged), original);
+    git("add", "--", ".gitattributes", staged);
+    const index = path.join(gitRoot, ".git", "index");
+    const beforeIndex = readFileSync(index);
+    const oid = git("rev-parse", ":" + staged);
+    const initial = install(CLI, ...strictFlags);
+    expect(initial.status, initial.stderr).toBe(0);
+    const beforeHook = readFileSync(hook);
+    for (const args of [[], ["--encoding", "UTF-8"], strictFlags.slice(0, -1)]) {
+      const refused = install(CLI, ...args);
+      expect(refused.status, refused.stderr).toBe(1);
+      expect(refused.stderr).toContain("enpin install-hook " + strictFlags.join(" "));
+      expect(refused.stderr).toContain("--force");
+      expect(readFileSync(hook)).toEqual(beforeHook);
+      const checked = run("git", "hook", "run", "pre-commit");
+      expect(checked.status, checked.stderr).toBe(1);
+      expect(checked.stderr).toContain("EOL_MISMATCH");
+      expect(readFileSync(index)).toEqual(beforeIndex);
+      expect(git("rev-parse", ":" + staged)).toBe(oid);
+      expect(readFileSync(path.join(gitRoot, staged), "utf8")).toBe(original);
+    }
+    expect(install(CLI, ...[...strictFlags.slice(0, 4), "--strict-eol", "--prefer-legacy"]).status).toBe(0);
+    expect(readFileSync(hook)).toEqual(beforeHook);
+    const weakened = install(CLI, "--force");
+    expect(weakened.status, weakened.stderr).toBe(0);
+    const reviewedChange = run("git", "hook", "run", "pre-commit");
+    expect(reviewedChange.status, reviewedChange.stderr).toBe(0);
+    expect(readFileSync(index)).toEqual(beforeIndex);
+  });
+
+  it("recognizes the entire legacy template, not just its command, and preserves flags on upgrade", () => {
+    mkdirSync(path.dirname(hook));
+    const oldCli = "C:/Program Files/原来的安装/tooling/enpin-cli.mjs";
+    const opts = " " + strictFlags.join(" ");
+    const old = [
+      "#!/bin/sh", "# enpin-managed-hook", "set -e",
+      'if [ -f "' + oldCli + '" ]; then', '  node "' + oldCli + '" check --staged' + opts,
+      "else", "  npx --no-install enpin check --staged" + opts, "fi", "",
+    ].join("\r\n");
+    writeFileSync(hook, old, { mode: 0o755 });
+    const omitted = install(CLI);
+    expect(omitted.status).toBe(1);
+    expect(omitted.stderr).toContain("enpin install-hook" + opts);
+    expect(readFileSync(hook, "utf8")).toBe(old);
+    const altered = old.replace("check --staged" + opts, "check --staged --strict-eol");
+    writeFileSync(hook, altered);
+    const mismatchedBranches = install(CLI, ...strictFlags);
+    expect(mismatchedBranches.status).toBe(1);
+    expect(mismatchedBranches.stderr).toContain("custom or unrecognized hook");
+    expect(readFileSync(hook, "utf8")).toBe(altered);
+    writeFileSync(hook, old);
+    const upgraded = install(CLI, ...strictFlags);
+    expect(upgraded.status, upgraded.stderr).toBe(0);
+    expect(readFileSync(hook, "utf8")).toContain('exec node "$enpin_cli" check --staged' + opts);
+    expect(readFileSync(hook, "utf8")).not.toContain("npx");
+  });
+
+  it("recognizes a complete prior local path with shell-escaped apostrophes and dollar signs", () => {
+    const pkg = path.join(fixture, "other repo's $package");
+    const tools = path.join(pkg, "tools");
+    mkdirSync(tools, { recursive: true });
+    const earlierCli = path.join(tools, "enpin-cli.mjs");
+    copyFileSync(CLI, earlierCli);
+    copyFileSync(path.join(ROOT, "tools", "runtime.mjs"), path.join(tools, "runtime.mjs"));
+    writeFileSync(path.join(pkg, "package.json"), '{"version":"9.8.7-rc.2+local"}');
+    expect(install(earlierCli, ...strictFlags).status).toBe(0);
+    const authentic = readFileSync(hook, "utf8");
+    const standIn = path.join(gitRoot, "unexpected-execution");
+    writeFileSync(hook, authentic.replace("set -e\n", "set -e\ntouch unexpected-execution\n"));
+    const edited = readFileSync(hook);
+    const refused = install(CLI, ...strictFlags);
+    expect(refused.status, refused.stderr).toBe(1);
+    expect(refused.stderr).toContain("custom or unrecognized hook");
+    expect(existsSync(standIn)).toBe(false);
+    expect(readFileSync(hook)).toEqual(edited);
+    writeFileSync(hook, authentic);
+    const moved = install(CLI, ...strictFlags);
+    expect(moved.status, moved.stderr).toBe(0);
+    expect(readFileSync(hook, "utf8")).not.toContain("9.8.7-rc.2+local");
+    expect(run("git", "hook", "run", "pre-commit").status).toBe(0);
+  });
+
+  it.skipIf(process.platform === "win32")("does not follow an unmanaged hook symlink that points to an owned-looking file", () => {
+    mkdirSync(path.dirname(hook));
+    const target = path.join(fixture, "unmanaged");
+    const content = "#!/bin/sh\n# enpin-managed-hook\nexit 27\n";
+    writeFileSync(target, content);
+    symlinkSync(target, hook);
+    const blocked = install();
+    expect(blocked.status).toBe(1);
+    expect(readFileSync(target, "utf8")).toBe(content);
+  });
+
+  it("keeps the staged GBK and UTF-8 pass/fail checks independent of unstaged config and source", () => {
+    const config = path.join(gitRoot, ".enpin.json");
+    const legacy = path.join(gitRoot, "电机 [1].c");
+    const modern = path.join(gitRoot, "modern.txt");
+    writeFileSync(path.join(gitRoot, ".gitattributes"), "*.c -text\n");
+    const policy = (eol: string) => JSON.stringify({
+      sourceEncoding: "UTF-8",
+      overrides: [{ pattern: "*.c", encoding: "GBK", newFileLineEnding: eol }],
+    });
+    writeFileSync(config, policy("CRLF"));
+    writeFileSync(legacy, iconv.encode("// 电机\r\nint rpm = 4;\r\n", "gbk"));
+    writeFileSync(modern, "// UTF-8 中文\n");
+    git("add", "--", ".gitattributes", ".enpin.json", path.basename(legacy), path.basename(modern));
+    expect(install(CLI, "--strict-eol").status).toBe(0);
+    writeFileSync(config, policy("LF"));
+    const indexPath = path.join(gitRoot, ".git", "index");
+    const before = readFileSync(indexPath);
+    const accept = run("git", "hook", "run", "pre-commit");
+    expect(accept.status, accept.stderr).toBe(0);
+    expect(accept.stdout + accept.stderr).toContain("0 violations");
+    expect(readFileSync(indexPath)).toEqual(before);
+
+    writeFileSync(legacy, iconv.encode("// 电机\r\nint rpm = 4;\n", "gbk"));
+    git("add", "--", path.basename(legacy));
+    writeFileSync(legacy, iconv.encode("// 电机\r\nint rpm = 4;\r\n", "gbk"));
+    const changedIndex = readFileSync(indexPath);
+    const block = run("git", "hook", "run", "pre-commit");
+    expect(block.status).toBe(1);
+    expect(block.stderr).toMatch(/MIXED_EOL|EOL/i);
+    expect(readFileSync(indexPath)).toEqual(changedIndex);
+
+    git("add", "--", path.basename(legacy));
+    writeFileSync(modern, Buffer.from([0xef, 0xbb, 0xbf, 0xff, 0x0a]));
+    git("add", "--", path.basename(modern));
+    writeFileSync(modern, "// UTF-8 中文\n");
+    const damagedIndex = readFileSync(indexPath);
+    const badEncoding = run("git", "hook", "run", "pre-commit");
+    expect(badEncoding.status).toBe(1);
+    expect(badEncoding.stderr).toContain("UNKNOWN_ENCODING");
+    expect(readFileSync(indexPath)).toEqual(damagedIndex);
+  });
+});

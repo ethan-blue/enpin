@@ -64,7 +64,7 @@ describe("Unified FileStamp evidence & cross-cache invalidation", () => {
     expect(fileStampKey(base)).toBe("1:100:50:1000:1000");
   });
 
-  it("invalidates directory sibling inference immediately on write and config cache on .pi-charset.json undo", async () => {
+  it("invalidates directory sibling inference immediately on write and config cache on .enpin.json undo", async () => {
     const scope = createReadScope();
     const w = makeWriteOperations(undefined, scope);
     const sibA = join(dir, "a.c");
@@ -81,8 +81,8 @@ describe("Unified FileStamp evidence & cross-cache invalidation", () => {
     expect(inferred.sourceEncoding).toBe("GBK");
     expect(inferred.newFileLineEnding).toBe("CRLF");
 
-    // Mutate .pi-charset.json via write tool and then undo it: config cache & generation must refresh on BOTH.
-    const cfgPath = join(dir, ".pi-charset.json");
+    // Mutate .enpin.json via write tool and then undo it: config cache & generation must refresh on BOTH.
+    const cfgPath = join(dir, ".enpin.json");
     writeFileSync(cfgPath, JSON.stringify({ sourceEncoding: "GBK" }));
     expect((await findNearestConfig(dir))?.config.sourceEncoding).toBe("GBK");
     const genBefore = configGeneration();
@@ -100,7 +100,7 @@ describe("Unified FileStamp evidence & cross-cache invalidation", () => {
   });
 
   it("reuses cold-miss raw bytes in grep across MULTIPLE cold GBK files so each file is read at most once", async () => {
-    writeFileSync(join(dir, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GBK" }));
+    writeFileSync(join(dir, ".enpin.json"), JSON.stringify({ sourceEncoding: "GBK" }));
     const files = [join(dir, "alpha.c"), join(dir, "beta.c"), join(dir, "gamma.c")];
     for (let i = 0; i < files.length; i++) {
       const body = `// 前置行 ${i}\r\nint speed_${i} = 100; // 核心报警\r\n// 后置行 ${i}\r\n`;
@@ -142,8 +142,8 @@ describe("Unified FileStamp evidence & cross-cache invalidation", () => {
     }
   });
 
-  it("bumps configGeneration and reloads when .pi-charset.json is modified or deleted externally", async () => {
-    const cfgPath = join(dir, ".pi-charset.json");
+  it("bumps configGeneration and reloads when .enpin.json is modified or deleted externally", async () => {
+    const cfgPath = join(dir, ".enpin.json");
     writeFileSync(cfgPath, JSON.stringify({ sourceEncoding: "GBK" }));
     expect((await findNearestConfig(dir))?.config.sourceEncoding).toBe("GBK");
     const gen1 = configGeneration();

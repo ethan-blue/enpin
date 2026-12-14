@@ -61,7 +61,7 @@ describe("byte-level edit safety", () => {
     ["UTF-16LE", "fffe", "\ufeff中文"], ["UTF-16BE", "feff", "中文"],
     ["GBK", "", "中文"], ["GB18030", "", "中文𠀀"],
   ])("preserves untouched bytes, BOM and no EOF newline: %s %s", async (encoding, bom, header) => {
-    writeFileSync(join(dir, ".pi-charset.json"), JSON.stringify({ sourceEncoding: encoding }));
+    writeFileSync(join(dir, ".enpin.json"), JSON.stringify({ sourceEncoding: encoding }));
     const f = join(dir, "test.c");
     const prefix = Buffer.concat([Buffer.from(bom, "hex"), iconv.encode(header + "\r\n", encoding)]);
     const suffix = iconv.encode("\r\n/* trailing 中文 */", encoding);
@@ -74,7 +74,7 @@ describe("byte-level edit safety", () => {
     ["UTF-8", ""], ["UTF-8", "efbbbf"], ["GBK", ""], ["GB18030", ""],
     ["UTF-16LE", "fffe"], ["UTF-16BE", "feff"],
   ])("matches independent byte fixtures for shuffled edit batches: %s %s", async (encoding, bom) => {
-    writeFileSync(join(dir, ".pi-charset.json"), JSON.stringify({ sourceEncoding: encoding }));
+    writeFileSync(join(dir, ".enpin.json"), JSON.stringify({ sourceEncoding: encoding }));
     const file = join(dir, "随机.c");
     const marker = encoding === "GBK" ? "中文" : "中文𠀀";
     const flag = Buffer.from(bom, "hex");
@@ -99,7 +99,7 @@ describe("byte-level edit safety", () => {
   });
 
   it("keeps declared GBK for ASCII C files and never uses write-tool escape/promotion as an edit fallback", async () => {
-    const cfg = join(dir, ".pi-charset.json");
+    const cfg = join(dir, ".enpin.json");
     writeFileSync(cfg, JSON.stringify({ sourceEncoding: "GBK", unmappable: "escape" }));
     const f = fixture("value=1");
     await execute(f, [{ oldText: "value", newText: "变量" }]);
@@ -158,7 +158,7 @@ describe("snapshot and commit boundaries", () => {
 
   it("detects config change with same size and mtime, and same-byte inode replacement", async () => {
     const file = fixture("value=1");
-    const cfg = join(dir, ".pi-charset.json");
+    const cfg = join(dir, ".enpin.json");
     writeFileSync(cfg, '{"sourceEncoding":"UTF-8"}');
     const stamp = statSync(cfg).mtime;
     const scope = createReadScope();

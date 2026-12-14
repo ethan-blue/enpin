@@ -1,12 +1,12 @@
 // Tests for P0/P1/P2 product craft & performance upgrades:
 // - Nanosecond-stamped decoded-read cache & invalidation
 // - Unified structured error codes, locale="en"|"zh-CN", Gate 1 @L<line>:<col> + typographic fix hints
-// - /charset-explain, /charset-normalize-eol, /charset-convert (with /charset-undo & --dry-run)
+// - /enpin-explain, /enpin-normalize-eol, /enpin-convert (with /enpin-undo & --dry-run)
 // - Non-UTF-8 read metadata badge, outline exact [..endLine] ranges + pagination
 // - apply_patch aggregated multi-file pre-flight diagnostics
 // - Zero-config parent-directory fallback for empty subdirectories
 // - Force-declared single-byte encoding grep (windows-1252)
-// - schema/pi-charset.schema.json + tools/pi-charset-cli.mjs CI/pre-commit gate & project hints
+// - schema/enpin.schema.json + tools/enpin-cli.mjs CI/pre-commit gate & project hints
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -38,8 +38,8 @@ import {
 } from "../src/maintenance";
 
 const REPO_ROOT = process.cwd();
-const CLI_PATH = resolve(REPO_ROOT, "tools", "pi-charset-cli.mjs");
-const SCHEMA_PATH = resolve(REPO_ROOT, "schema", "pi-charset.schema.json");
+const CLI_PATH = resolve(REPO_ROOT, "tools", "enpin-cli.mjs");
+const SCHEMA_PATH = resolve(REPO_ROOT, "schema", "enpin.schema.json");
 
 let dir: string;
 const prevCwd = process.cwd();
@@ -61,7 +61,7 @@ afterEach(() => {
 
 describe("Performance engine: nanosecond-stamped decoded-read cache", () => {
   it("bounds metadata even when cached files contain zero payload bytes", async () => {
-    writeFileSync(join(dir, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "UTF-8" }));
+    writeFileSync(join(dir, ".enpin.json"), JSON.stringify({ sourceEncoding: "UTF-8" }));
     const ops = makeReadOperations();
     for (let n = 0; n < 1040; n += 16) {
       await Promise.all(Array.from({ length: 16 }, async (_, k) => {
@@ -73,7 +73,7 @@ describe("Performance engine: nanosecond-stamped decoded-read cache", () => {
     expect(decodedReadCacheStats()).toEqual({ entries: 1024, bytes: 0 });
   });
   it("reuses decoded buffer on unchanged >=64KB GBK reads and invalidates cleanly on write", async () => {
-    writeFileSync(join(dir, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK" }));
+    writeFileSync(join(dir, ".enpin.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK" }));
     const scope = createReadScope();
     const p = join(dir, "large.c");
     const body = "// 中文注释与控制循环\r\nint x = 1;\r\n".repeat(3000); // >90 KB
@@ -93,7 +93,7 @@ describe("Performance engine: nanosecond-stamped decoded-read cache", () => {
     expect(observed[0]).toBe(observed[1]);
     expect(metas).toEqual(["GBK:CRLF", "GBK:CRLF"]);
 
-    // Writing through pi-charset invalidates the decoded-read cache immediately.
+    // Writing through enpin invalidates the decoded-read cache immediately.
     const w = makeWriteOperations(undefined, scope);
     await w.writeFile(p, "// 已修改\r\nint x = 2;\r\n");
     expect(decodedReadCacheStats().entries).toBe(0);
@@ -104,7 +104,7 @@ describe("Performance engine: nanosecond-stamped decoded-read cache", () => {
 
 describe("P0: Structured error codes, locale, Gate 1 line:col + typographic suggestions, and recovery commands", () => {
   it("reports [GATE1_UNMAPPABLE; not_applied] with @L<line>:<col> and safe ASCII replacement hints in zh-CN and en", async () => {
-    const cfgPath = join(dir, ".pi-charset.json");
+    const cfgPath = join(dir, ".enpin.json");
     writeFileSync(cfgPath, JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK" }));
     const scope = createReadScope();
     const w = makeWriteOperations(undefined, scope);
@@ -124,8 +124,8 @@ describe("P0: Structured error codes, locale, Gate 1 line:col + typographic sugg
     );
   });
 
-  it("explains file rules with project hints, normalizes mixed EOLs, and converts encoding with Gate 1 & /charset-undo", async () => {
-    writeFileSync(join(dir, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK" }));
+  it("explains file rules with project hints, normalizes mixed EOLs, and converts encoding with Gate 1 & /enpin-undo", async () => {
+    writeFileSync(join(dir, ".enpin.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK" }));
     writeFileSync(join(dir, ".editorconfig"), "root = true\n[*]\ncharset = gbk\nend_of_line = crlf\n");
     writeFileSync(join(dir, ".gitattributes"), "*.c working-tree-encoding=GBK eol=crlf\n");
     writeFileSync(join(dir, "pom.xml"), "<project><properties><project.build.sourceEncoding>GBK</project.build.sourceEncoding></properties></project>");
@@ -139,15 +139,15 @@ describe("P0: Structured error codes, locale, Gate 1 line:col + typographic sugg
     const origMixed = iconv.encode("// 中文第一行\r\nint x = 1;\n// 中文第三行\r\n", "GBK");
     writeFileSync(mixedPath, origMixed);
 
-    // 1. /charset-explain surfaces MIXED EOL + config + project hints
+    // 1. /enpin-explain surfaces MIXED EOL + config + project hints
     const exp = await explainFileEncoding(mixedPath, dir);
     expect(exp.ok).toBe(true);
     expect(exp.text).toContain("MIXED");
     expect(exp.text).toContain(".editorconfig");
 
-    // 2. Write fails with [MIXED_EOL; not_applied] pointing to /charset-normalize-eol
+    // 2. Write fails with [MIXED_EOL; not_applied] pointing to /enpin-normalize-eol
     const w = makeWriteOperations(undefined, scope);
-    await expect(w.writeFile(mixedPath, "x\n")).rejects.toThrow(/\[MIXED_EOL; not_applied\].*charset-normalize-eol/);
+    await expect(w.writeFile(mixedPath, "x\n")).rejects.toThrow(/\[MIXED_EOL; not_applied\].*enpin-normalize-eol/);
 
     // 3. Dry-run does not mutate disk; real normalize fixes EOL while preserving exact GBK bytes
     const dryNorm = await normalizeFileLineEndings(mixedPath, "CRLF", scope, true);
@@ -159,7 +159,7 @@ describe("P0: Structured error codes, locale, Gate 1 line:col + typographic sugg
     const expectedCrlf = iconv.encode("// 中文第一行\r\nint x = 1;\r\n// 中文第三行\r\n", "GBK");
     expect(readFileSync(mixedPath).equals(expectedCrlf)).toBe(true);
 
-    // 4. Controlled /charset-convert GBK -> UTF-8 with BOM (and undo restores exact GBK CRLF!)
+    // 4. Controlled /enpin-convert GBK -> UTF-8 with BOM (and undo restores exact GBK CRLF!)
     const conv = await convertFileEncoding(mixedPath, "UTF-8", scope, { bom: true });
     expect(conv.ok && conv.changed).toBe(true);
     expect(readFileSync(mixedPath).equals(Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("// 中文第一行\r\nint x = 1;\r\n// 中文第三行\r\n", "utf8")]))).toBe(true);
@@ -169,7 +169,7 @@ describe("P0: Structured error codes, locale, Gate 1 line:col + typographic sugg
     writeFileSync(emojiPath, "ok\nstatus: ✓\n", "utf8");
     await expect(convertFileEncoding(emojiPath, "GBK", scope)).rejects.toThrow(/\[GATE1_UNMAPPABLE; not_applied\].*@L2:9/);
 
-    // /charset-undo unwinds convert -> GBK CRLF, then unwinds normalize -> original mixed bytes
+    // /enpin-undo unwinds convert -> GBK CRLF, then unwinds normalize -> original mixed bytes
     expect((await undoWrite(undefined, dir, scope)).ok).toBe(true);
     expect(readFileSync(mixedPath).equals(expectedCrlf)).toBe(true);
     expect((await undoWrite(undefined, dir, scope)).ok).toBe(true);
@@ -280,7 +280,7 @@ describe("P1: Outline ranges/pagination, aggregated apply_patch diagnostics, par
 
   it("searches force-declared windows-1252 files for European non-ASCII literals via grep", async () => {
     writeFileSync(
-      join(dir, ".pi-charset.json"),
+      join(dir, ".enpin.json"),
       JSON.stringify({
         sourceEncoding: "UTF-8",
         overrides: [{ pattern: "*.properties", encoding: "windows-1252", force: true }],
@@ -291,13 +291,13 @@ describe("P1: Outline ranges/pagination, aggregated apply_patch diagnostics, par
     expect(res?.text).toContain("messages_de.properties:1: greeting=Grüße aus München");
   });
 
-  it("validates schema/pi-charset.schema.json and runs pi-charset CLI check gate on compliant & violating repos", () => {
+  it("validates schema/enpin.schema.json and runs enpin CLI check gate on compliant & violating repos", () => {
     const schema = JSON.parse(readFileSync(SCHEMA_PATH, "utf8"));
     expect(schema.properties.sourceEncoding).toBeDefined();
     expect(schema.properties.shellGuard.enum).toEqual(["block", "warn", "off"]);
     expect(schema.properties.locale.enum).toEqual(["auto", "en", "zh-CN"]);
 
-    writeFileSync(join(dir, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK", newFileLineEnding: "CRLF" }));
+    writeFileSync(join(dir, ".enpin.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK", newFileLineEnding: "CRLF" }));
     writeFileSync(join(dir, "ok.c"), iconv.encode("// 合法 GBK\r\nint x = 1;\r\n", "GBK"));
 
     const okOut = execFileSync(process.execPath, [CLI_PATH, "check", dir, "--strict-eol", "--json"], { encoding: "utf8" });
@@ -321,9 +321,9 @@ describe("P1: Outline ranges/pagination, aggregated apply_patch diagnostics, par
 });
 
 describe("Architecture & product polish: CLI/core classifier parity, full en locale, unified cache, fence unwrap, smart shellGuard", () => {
-  it("keeps tools/charset-core.mjs 100% parity with src/encoding/classify.ts across BOM, UTF-16 surrogates, UTF-32, and CJK families", async () => {
+  it("keeps tools/enpin-core.mjs 100% parity with src/encoding/classify.ts across BOM, UTF-16 surrogates, UTF-32, and CJK families", async () => {
     const { classifyBuffer } = await import("../src/encoding/classify");
-    const core = (await import("../tools/charset-core.mjs" as string)) as {
+    const core = (await import("../tools/enpin-core.mjs" as string)) as {
       classifyBufferCore: (b: Buffer) => { kind: string; enc: string };
     };
     const samples: [string, Buffer][] = [
@@ -348,9 +348,9 @@ describe("Architecture & product polish: CLI/core classifier parity, full en loc
     }
   });
 
-  it("emits 100% English (zero Han characters) across Gate 3, /charset-status, and /charset-undo when locale='en'", async () => {
+  it("emits 100% English (zero Han characters) across Gate 3, /enpin-status, and /enpin-undo when locale='en'", async () => {
     process.chdir(dir);
-    writeFileSync(join(dir, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK", locale: "en" }));
+    writeFileSync(join(dir, ".enpin.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK", locale: "en" }));
     const commands = new Map<string, { handler: (args: string, ctx: any) => Promise<void> }>();
     register({ registerTool: () => {}, registerCommand: (n: string, c: any) => commands.set(n, c), on: () => {} } as never);
 
@@ -358,8 +358,8 @@ describe("Architecture & product polish: CLI/core classifier parity, full en loc
     const notices: string[] = [];
     const ctx = { cwd: dir, ui: { notify: (t: string) => notices.push(t) } };
 
-    await commands.get("charset-status")!.handler("", ctx);
-    await commands.get("charset-undo")!.handler("list", ctx);
+    await commands.get("enpin-status")!.handler("", ctx);
+    await commands.get("enpin-undo")!.handler("list", ctx);
     expect(notices.length).toBe(2);
     for (const n of notices) expect(hasHan(n), n).toBe(false);
 
@@ -383,16 +383,27 @@ describe("Architecture & product polish: CLI/core classifier parity, full en loc
     const res = await tools.get("read").execute("rm1", { path: mixed });
     const allText = res.content.map((c: any) => c.text).join("\n");
     expect(allText).toContain("[EOL: MIXED");
-    expect(allText).toContain("/charset-normalize-eol");
+    expect(allText).toContain("/enpin-normalize-eol");
 
-    // Unified read -> edit cache reuse on >=64KB GBK file
-    writeFileSync(join(dir, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK" }));
+    // Unified read -> edit cache reuse on >=64KB GBK file (verify TS decodedReadCache explicitly when N-API is disabled,
+    // and verify end-to-end read -> hashlines edit in default mode as well).
+    writeFileSync(join(dir, ".enpin.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK" }));
     clearConfigCache();
     const big = join(dir, "big_edit.c");
     const bigContent = "int target_val = 1; // 首个标记\r\n" + "// 填充中文行\r\nint pad = 0;\r\n".repeat(3500);
     writeFileSync(big, iconv.encode(bigContent, "GBK"));
+    const prevEngine = process.env.ENPIN_ENGINE;
+    try {
+      process.env.ENPIN_ENGINE = "node";
+      const tsTools = new Map<string, any>();
+      register({ registerTool: (t: any) => tsTools.set(t.name, t), registerCommand: () => {}, on: () => {} } as never);
+      await tsTools.get("read").execute("rb1_ts", { path: big, ranges: [[1, 3]], hashlines: true });
+      expect(decodedReadCacheStats().entries).toBeGreaterThanOrEqual(1);
+    } finally {
+      if (prevEngine === undefined) delete process.env.ENPIN_ENGINE;
+      else process.env.ENPIN_ENGINE = prevEngine;
+    }
     await tools.get("read").execute("rb1", { path: big, ranges: [[1, 3]], hashlines: true });
-    expect(decodedReadCacheStats().entries).toBeGreaterThanOrEqual(1);
     const editRes = await tools.get("edit").execute("eb1", {
       path: big,
       hashlines: [{ op: "replace", start: `1:${lineHash("int target_val = 1; // 首个标记")}`, content: "int target_val = 99; // 已更新" }],
@@ -424,7 +435,7 @@ describe("Architecture & product polish: CLI/core classifier parity, full en loc
 
     // 3. Smart mixed-repo shellGuard: plain UTF-8 subdir redirect allowed, legacy GBK subdir blocked!
     writeFileSync(
-      join(dir, ".pi-charset.json"),
+      join(dir, ".enpin.json"),
       JSON.stringify({
         sourceEncoding: "UTF-8",
         overrides: [{ pattern: "legacy/**", encoding: "GBK", writeEncoding: "GBK", newFileLineEnding: "CRLF" }],
@@ -436,8 +447,8 @@ describe("Architecture & product polish: CLI/core classifier parity, full en loc
   });
 });
 
-describe("Foolproof zero-config magic: full-CJK grep, .editorconfig/pom inheritance, write-through hot cache, /charset & /charset fix", () => {
-  it("auto-searches Shift_JIS, EUC-KR, and Big5 in zero-config mode without any .pi-charset.json", async () => {
+describe("Foolproof zero-config magic: full-CJK grep, .editorconfig/pom inheritance, write-through hot cache, /enpin & /enpin fix", () => {
+  it("auto-searches Shift_JIS, EUC-KR, and Big5 in zero-config mode without any .enpin.json", async () => {
     writeFileSync(join(dir, "jp.txt"), iconv.encode("システム起動処理\r\n", "Shift_JIS"));
     writeFileSync(join(dir, "kr.txt"), iconv.encode("시스템 설정 파일\r\n", "EUC-KR"));
     writeFileSync(join(dir, "tw.txt"), iconv.encode("繁體標記內容\r\n", "Big5"));
@@ -457,7 +468,7 @@ describe("Foolproof zero-config magic: full-CJK grep, .editorconfig/pom inherita
 
   it("pre-warms unified cache on write-through after editing >=64KB GBK files so chained edit #2 hits warm", async () => {
     process.chdir(dir);
-    writeFileSync(join(dir, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK" }));
+    writeFileSync(join(dir, ".enpin.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK" }));
     const tools = new Map<string, any>();
     register({ registerTool: (t: any) => tools.set(t.name, t), registerCommand: () => {}, on: () => {} } as never);
 
@@ -480,7 +491,7 @@ describe("Foolproof zero-config magic: full-CJK grep, .editorconfig/pom inherita
     expect(iconv.decode(readFileSync(p), "GBK").startsWith("int v1 = 3; // 首行三改\r\n")).toBe(true);
   });
 
-  it("provides one-command /charset health check, /charset fix atomic batch EOL repair + undo, and once-per-session bash mojibake hint", async () => {
+  it("provides one-command /enpin health check, /enpin fix atomic batch EOL repair + undo, and once-per-session bash mojibake hint", async () => {
     process.chdir(dir);
     const commands = new Map<string, { handler: (args: string, ctx: any) => Promise<void> }>();
     const handlers = new Map<string, (ev: any, ctx: any) => Promise<any>>();
@@ -501,18 +512,18 @@ describe("Foolproof zero-config magic: full-CJK grep, .editorconfig/pom inherita
     const notices: string[] = [];
     const ctx = { cwd: dir, ui: { notify: (t: string) => notices.push(t) } };
 
-    // 1. `/charset` health check surfaces the 2 mixed files and tells user to run `/charset fix`
+    // 1. `/enpin` health check surfaces the 2 mixed files and tells user to run `/enpin fix`
     await commands.get("charset")!.handler("", ctx);
     expect(notices[0]).toContain("混合换行：2");
-    expect(notices[0]).toContain("/charset fix");
+    expect(notices[0]).toContain("/enpin fix");
 
-    // 2. `/charset fix` normalizes f1 -> CRLF (preserving GBK!) and f2 -> LF in ONE undo batch!
+    // 2. `/enpin fix` normalizes f1 -> CRLF (preserving GBK!) and f2 -> LF in ONE undo batch!
     await commands.get("charset")!.handler("fix", ctx);
     expect(readFileSync(f1).equals(iconv.encode("// 中文1\r\n// 中文2\r\n// 中文3\r\nint a = 1;\r\n", "GBK"))).toBe(true);
     expect(readFileSync(f2).equals(Buffer.from("const a = 1;\nconst b = 2;\nconst c = 3;\nconst d = 4;\n", "utf8"))).toBe(true);
 
-    // 3. Single `/charset-undo` reverts BOTH fixed files atomically!
-    await commands.get("charset-undo")!.handler("", ctx);
+    // 3. Single `/enpin-undo` reverts BOTH fixed files atomically!
+    await commands.get("enpin-undo")!.handler("", ctx);
     expect(readFileSync(f1).equals(raw1)).toBe(true);
     expect(readFileSync(f2).equals(raw2)).toBe(true);
 

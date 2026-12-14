@@ -49,11 +49,15 @@ jobs:
       matrix:
         include:
           - os: windows-latest
-            artifact: pi-charset-mcp-win32-x64.exe
-            src: rust/target/release/pi-charset-mcp.exe
+            artifact: enpin-mcp-win32-x64.exe
+            src: rust/target/release/enpin-mcp.exe
+            napiArtifact: enpin-napi-win32-x64.node
+            napiSrc: rust/target/release/enpin_napi.dll
           - os: ubuntu-latest
-            artifact: pi-charset-mcp-linux-x64
-            src: rust/target/release/pi-charset-mcp
+            artifact: enpin-mcp-linux-x64
+            src: rust/target/release/enpin-mcp
+            napiArtifact: enpin-napi-linux-x64.node
+            napiSrc: rust/target/release/libenpin_napi.so
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
@@ -62,54 +66,103 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - name: Test and build native pi-charset-mcp
+      - name: Test and build native workspace (enpin-mcp + enpin-napi)
         working-directory: rust
         run: |
-          cargo test --release
-          cargo build --release --bin pi-charset-mcp
+          cargo test --release --workspace
+          cargo build --release --workspace
 
-      - name: Stage native binary
+      - name: Stage native binaries
         shell: bash
         run: |
           mkdir -p bin
           cp "${{ matrix.src }}" "bin/${{ matrix.artifact }}"
-          ls -lh "bin/${{ matrix.artifact }}"
+          cp "${{ matrix.napiSrc }}" "bin/${{ matrix.napiArtifact }}"
+          ls -lh "bin/${{ matrix.artifact }}" "bin/${{ matrix.napiArtifact }}"
 
-      # Sign the Windows binary when the release certificate is configured.
-      - name: Sign Windows binary (optional)
-        if: runner.os == 'Windows' && env.WINDOWS_CERT_BASE64 != ''
+      # Sign the Windows native binaries (.exe and .node) when the release certificate is configured.
+      - name: Sign Windows binaries (optional)
+        if: runner.os == 'Windows'
         env:
           WINDOWS_CERT_BASE64: ${{ secrets.WINDOWS_CERT_BASE64 }}
           WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
         shell: pwsh
         run: |
           if (-not $env:WINDOWS_CERT_BASE64) { Write-Output "No signing certificate configured; publishing unsigned."; exit 0 }
-          [IO.File]::WriteAllBytes("$PWD\cert.pfx", [Convert]::FromBase64String($env:WINDOWS_CERT_BASE64))
-          $sig = Get-Command signtool -ErrorAction SilentlyContinue
-          if (-not $sig) { $sig = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*" -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue | Select-Object -First 1 }
-          & $sig.Source sign /fd SHA256 /td SHA256 /tr http://timestamp.digicert.com /f "$PWD\cert.pfx" /p $env:WINDOWS_CERT_PASSWORD "bin\pi-charset-mcp-win32-x64.exe"
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          Remove-Item "$PWD\cert.pfx" -Force
+          $certFile = Join-Path $env:RUNNER_TEMP "enpin-$([guid]::NewGuid()).pfx"
+          try {
+            $sig = (Get-Command signtool.exe -ErrorAction SilentlyContinue).Source
+            if (-not $sig) {
+              $sig = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" |
+                Sort-Object { [version]$_.Directory.Parent.Name } -Descending |
+                Select-Object -First 1 -ExpandProperty FullName
+            }
+            if (-not $sig) { throw "SignTool unavailable" }
+            [IO.File]::WriteAllBytes($certFile, [Convert]::FromBase64String($env:WINDOWS_CERT_BASE64))
+            foreach ($target in @("bin\enpin-mcp-win32-x64.exe", "bin\enpin-napi-win32-x64.node")) {
+              & $sig sign /fd SHA256 /td SHA256 /tr http://timestamp.digicert.com /f $certFile /p $env:WINDOWS_CERT_PASSWORD $target
+              if ($LASTEXITCODE -ne 0) { throw "Signing failed for $target" }
+              & $sig verify /pa /all $target
+              if ($LASTEXITCODE -ne 0) { throw "Signature verification failed for $target" }
+            }
+          } finally {
+            Remove-Item -LiteralPath $certFile -Force -ErrorAction SilentlyContinue
+          }
 
       - uses: actions/upload-artifact@v4
         with:
-          name: native-${{ matrix.artifact }}
-          path: bin/${{ matrix.artifact }}
+          name: native-${{ matrix.os }}
+          path: |
+            bin/${{ matrix.artifact }}
+            bin/${{ matrix.napiArtifact }}
           if-no-files-found: error
 
-  # Review §7: nothing is published until BOTH backends are started from inside the real candidate
-  # package (tarball + prebuilt native binary + runtime deps) and pass the Node/Rust contract and
-  # counterexample differentials with PI_CHARSET_REQUIRE_RUST=1, plus size budgets.
-  candidate-gate:
+  pack-candidate:
     needs: [verify, build-native]
+    runs-on: ubuntu-latest
+    outputs:
+      sha256: ${{ steps.freeze.outputs.sha256 }}
+      filename: ${{ steps.freeze.outputs.filename }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: native-*
+          path: bin
+          merge-multiple: true
+      - run: chmod +x bin/enpin-mcp-linux-x64 bin/enpin-napi-linux-x64.node
+      - run: npm ci
+      - run: npm run build
+      - id: freeze
+        run: |
+          npm pack
+          name="enpin-${GITHUB_REF_NAME#v}.tgz"
+          echo "filename=$name" >> "$GITHUB_OUTPUT"
+          echo "sha256=$(sha256sum "$name" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frozen-package
+          path: ${{ steps.freeze.outputs.filename }}
+          if-no-files-found: error
+
+  candidate-gate:
+    needs: [pack-candidate, build-native]
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: windows-latest
-            artifact: bin/pi-charset-mcp-win32-x64.exe
+            artifact: bin/enpin-mcp-win32-x64.exe
+            napiArtifact: bin/enpin-napi-win32-x64.node
           - os: ubuntu-latest
-            artifact: bin/pi-charset-mcp-linux-x64
+            artifact: bin/enpin-mcp-linux-x64
+            napiArtifact: bin/enpin-napi-linux-x64.node
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
@@ -129,24 +182,28 @@ jobs:
           node-version: 24
           cache: npm
 
-      - name: Download prebuilt native MCP binaries
+      - name: Download prebuilt native binaries (MCP + N-API)
         uses: actions/download-artifact@v4
         with:
           pattern: native-*
           path: bin
           merge-multiple: true
 
-      - name: Set executable permissions on Linux native binary
+      - name: Set executable permissions on Linux native binaries
         if: runner.os == 'Linux'
-        run: chmod +x bin/pi-charset-mcp-linux-x64
+        run: chmod +x bin/enpin-mcp-linux-x64 bin/enpin-napi-linux-x64.node
 
       - run: npm ci
       - run: npm run build
-      - name: Candidate package gate (both backends from the staged tarball)
-        run: node tools/candidate-gate.mjs --artifact "${{ matrix.artifact }}"
+      - uses: actions/download-artifact@v4
+        with:
+          name: frozen-package
+          path: frozen
+      - name: Candidate package gate (MCP + N-API from the unmodified tarball)
+        run: node tools/candidate-gate.mjs --as-is --tarball "frozen/${{ needs.pack-candidate.outputs.filename }}" --sha256 "${{ needs.pack-candidate.outputs.sha256 }}" --artifact "${{ matrix.artifact }}" --napi-artifact "${{ matrix.napiArtifact }}"
 
   npm-publish:
-    needs: [verify, build-native, candidate-gate]
+    needs: [pack-candidate, candidate-gate]
     if: vars.ENABLE_NPM_PUBLISH == 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -165,29 +222,23 @@ jobs:
           node-version: 24
           cache: npm
 
-      - name: Download prebuilt native MCP binaries
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
-          pattern: native-*
-          path: bin
-          merge-multiple: true
-
-      - name: Set executable permissions on Linux native binary
-        run: |
-          chmod +x bin/pi-charset-mcp-linux-x64
-          ls -lh bin/
+          name: frozen-package
+          path: frozen
+      - name: Verify frozen package
+        working-directory: frozen
+        run: echo "${{ needs.pack-candidate.outputs.sha256 }}  enpin-${GITHUB_REF_NAME#v}.tgz" | sha256sum -c -
 
       - name: Ensure npm supports OIDC Trusted Publishing
         run: |
           npm --version
           node -e 'const [maj,min]=process.argv[1].split(".").map(Number); process.exit(maj>11||(maj===11&&min>=6)?0:1)' "$(npm --version)" || npm install -g npm@^11.6.0
 
-      - run: npm ci
-      - run: npm run build
-      - run: npm publish --provenance --access public --tag "$RELEASE_CHANNEL"
+      - run: npm publish "./frozen/${{ needs.pack-candidate.outputs.filename }}" --provenance --access public --tag "$RELEASE_CHANNEL"
 
   github-release:
-    needs: [verify, build-native, candidate-gate]
+    needs: [pack-candidate, candidate-gate]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -201,23 +252,21 @@ jobs:
           node-version: 24
           cache: npm
 
-      - name: Download prebuilt native MCP binaries
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
-          pattern: native-*
-          path: bin
-          merge-multiple: true
+          name: frozen-package
+          path: frozen
+      - name: Verify frozen package
+        working-directory: frozen
+        run: echo "${{ needs.pack-candidate.outputs.sha256 }}  enpin-${GITHUB_REF_NAME#v}.tgz" | sha256sum -c -
 
-      - name: Set executable permissions on Linux native binary
-        run: chmod +x bin/pi-charset-mcp-linux-x64
+      - name: Generate package checksums
+        working-directory: frozen
+        run: sha256sum "${{ needs.pack-candidate.outputs.filename }}" > SHA256SUMS
 
-      - run: npm ci
-      - run: npm run build
-
-      - name: Build tarball and release notes
+      - name: Build release notes
         run: |
           node tools/extract-changelog.mjs "${{ github.ref_name }}" > release-notes.md
-          npm pack
 
       - name: Publish GitHub Release
         env:
@@ -230,7 +279,7 @@ jobs:
           fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release edit "$TAG" --title "$TAG" --notes-file release-notes.md "${flags[@]}"
-            gh release upload "$TAG" pi-charset-*.tgz --clobber
+            gh release upload "$TAG" "frozen/${{ needs.pack-candidate.outputs.filename }}" frozen/SHA256SUMS --clobber
           else
-            gh release create "$TAG" pi-charset-*.tgz --title "$TAG" --notes-file release-notes.md --verify-tag "${flags[@]}"
+            gh release create "$TAG" "frozen/${{ needs.pack-candidate.outputs.filename }}" frozen/SHA256SUMS --title "$TAG" --notes-file release-notes.md --verify-tag "${flags[@]}"
           fi

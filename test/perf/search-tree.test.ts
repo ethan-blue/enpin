@@ -170,7 +170,7 @@ it.skipIf(!process.env.CHARSET_TREE_TIMINGS)("profiles a mixed tree with ignored
       await measure("fdVersion", () => execFileSync(fd, ["--version"]));
       await measure("readDecode", () => iconv.decode(readFileSync(join(root, expected)), "gbk").split("\r\n"));
     }
-    writeFileSync(join(root, ".pi-charset.json"), JSON.stringify({
+    writeFileSync(join(root, ".enpin.json"), JSON.stringify({
       sourceEncoding: "UTF-8", autoCandidates: ["GB18030", "BIG5"],
       overrides: [{ pattern: "**/needle-file.c", encoding: "GBK" }],
     }));

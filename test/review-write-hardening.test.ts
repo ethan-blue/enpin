@@ -1,12 +1,12 @@
 // Regression suite for v0.1.11 write-review findings:
 // 1. 64-bit BigInt cache identity (704 generated 53-63-bit adjacent dev/ino pairs + imprecise Number rejection + classify cache path).
 // 2. Stale-session queued write & pre-rename invalidation (STALE_PLAN / not_applied preserving external content).
-// 3. Single-file `wx` cooperative lock interop with legacy v0.1.11 directory claims, closed FD before callback,
+// 3. Single-file `wx` cooperative lock interop with legacy v0.1.11 directory claims, pinned single-file identity,
 //    and release verification against both owner bytes and BigInt (dev, ino).
 // 4. Validated no-op writes (applied=false, changed=false, unchanged mtime/ino, 0 undo payload across 36 calls,
 //    empty missing file still created, expectedVersion/read-only/unmappable/cancel/session still enforced).
 // 5. Pi host per-invocation write outcomes, AbortSignal cancellation, and 6-file concurrent isolation.
-// 6. Real stdio MCP no-op charset_write and no-op vs add/move/update/delete charset_apply_patch.
+// 6. Real stdio MCP no-op enpin_write and no-op vs add/move/update/delete enpin_apply_patch.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -25,7 +25,7 @@ import {
 } from "../src/operations";
 import extensionFactory from "../src/index";
 
-const MCP_BIN = path.resolve(process.cwd(), "tools", "pi-charset-mcp.mjs");
+const MCP_BIN = path.resolve(process.cwd(), "tools", "enpin-mcp.mjs");
 
 function runMcpSession(cwd: string, messages: unknown[]): Promise<any[]> {
   return new Promise((resolve, reject) => {
@@ -52,7 +52,7 @@ describe("v0.1.11 write-review hardening & regressions", () => {
   let lockRoot: string;
 
   beforeEach(() => {
-    dir = mkdtempSync(path.join(tmpdir(), "pi-charset-whard-"));
+    dir = mkdtempSync(path.join(tmpdir(), "enpin-whard-"));
     lockRoot = path.join(dir, ".locks");
     clearJournal();
   });
@@ -108,8 +108,8 @@ describe("v0.1.11 write-review hardening & regressions", () => {
   });
 
   it("blocks stale-session queued writes and pre-rename commits after baseline reset, preserving external content", async () => {
-    const prevLockDir = process.env.PI_CHARSET_LOCK_DIR;
-    process.env.PI_CHARSET_LOCK_DIR = lockRoot;
+    const prevLockDir = process.env.ENPIN_LOCK_DIR;
+    process.env.ENPIN_LOCK_DIR = lockRoot;
     try {
       const target = path.join(dir, "stale.c");
       const v0 = iconv.encode("// 初始版本\r\nint x = 1;\r\n", "GBK");
@@ -142,8 +142,8 @@ describe("v0.1.11 write-review hardening & regressions", () => {
       expect(readFileSync(target).equals(externalV1)).toBe(true);
 
       // Pre-rename invalidation: session reset during pause right before rename aborts with STALE_PLAN.
-      const prevPause = process.env.PI_CHARSET_TEST_PAUSE_BEFORE_RENAME_MS;
-      process.env.PI_CHARSET_TEST_PAUSE_BEFORE_RENAME_MS = "150";
+      const prevPause = process.env.ENPIN_TEST_PAUSE_BEFORE_RENAME_MS;
+      process.env.ENPIN_TEST_PAUSE_BEFORE_RENAME_MS = "150";
       try {
         const write2 = writeFileDetailed(target, "// 第二次写入\r\nint x = 3;\r\n", scope);
         await new Promise((r) => setTimeout(r, 40));
@@ -151,18 +151,18 @@ describe("v0.1.11 write-review hardening & regressions", () => {
         await expect(write2).rejects.toMatchObject({ code: "STALE_PLAN", commitState: "not_applied" });
         expect(readFileSync(target).equals(externalV1)).toBe(true);
       } finally {
-        if (prevPause === undefined) delete process.env.PI_CHARSET_TEST_PAUSE_BEFORE_RENAME_MS;
-        else process.env.PI_CHARSET_TEST_PAUSE_BEFORE_RENAME_MS = prevPause;
+        if (prevPause === undefined) delete process.env.ENPIN_TEST_PAUSE_BEFORE_RENAME_MS;
+        else process.env.ENPIN_TEST_PAUSE_BEFORE_RENAME_MS = prevPause;
       }
     } finally {
-      if (prevLockDir === undefined) delete process.env.PI_CHARSET_LOCK_DIR;
-      else process.env.PI_CHARSET_LOCK_DIR = prevLockDir;
+      if (prevLockDir === undefined) delete process.env.ENPIN_LOCK_DIR;
+      else process.env.ENPIN_LOCK_DIR = prevLockDir;
     }
   });
 
   it("mutually excludes legacy v0.1.11 directory claims across child processes, closes claim FD before callback, and verifies BigInt identity on release", async () => {
-    const prevLockDir = process.env.PI_CHARSET_LOCK_DIR;
-    process.env.PI_CHARSET_LOCK_DIR = lockRoot;
+    const prevLockDir = process.env.ENPIN_LOCK_DIR;
+    process.env.ENPIN_LOCK_DIR = lockRoot;
     try {
       const target = path.join(dir, "interop.c");
       writeFileSync(target, "int v = 1;\n", "utf8");
@@ -177,7 +177,18 @@ describe("v0.1.11 write-review hardening & regressions", () => {
       rmSync(claimPath, { recursive: true, force: true });
 
       // 2) Candidate single-file wx claim blocks a real child process trying legacy mkdir at the exact same path,
-      //    AND claim FD is already closed before entering callback.
+      // Modified owner records must survive release even when the file identity is unchanged.
+      for (const change of ["append", "overwrite", "truncate"]) {
+        let changed!: Buffer;
+        await withCooperativeFileLocks([target], async () => {
+          const bytes = readFileSync(claimPath);
+          changed = change === "append" ? Buffer.concat([bytes, Buffer.from("!")])
+            : change === "truncate" ? bytes.subarray(0, bytes.length - 1) : Buffer.alloc(bytes.length, 65);
+          writeFileSync(claimPath, changed);
+        });
+        expect(readFileSync(claimPath)).toEqual(changed);
+        unlinkSync(claimPath);
+      }
       await withCooperativeFileLocks([target], async () => {
         const st = lstatSync(claimPath, { bigint: true });
         expect(st.isFile()).toBe(true);
@@ -195,8 +206,7 @@ describe("v0.1.11 write-review hardening & regressions", () => {
         });
         expect(childExit).toBe("EEXIST");
 
-        // 3) Because claim FD is closed before callback, an external unlink+recreate with IDENTICAL bytes
-        //    allocates a distinct inode; release MUST detect BigInt dev/ino change and leave the replaced file intact!
+        // A byte-identical replacement with a new identity must survive release.
         const origBytes = readFileSync(claimPath);
         const decoy = path.join(dir, "decoy.tmp");
         writeFileSync(decoy, origBytes);
@@ -213,8 +223,8 @@ describe("v0.1.11 write-review hardening & regressions", () => {
         expect(existsSync(claimPath)).toBe(true);
       }
     } finally {
-      if (prevLockDir === undefined) delete process.env.PI_CHARSET_LOCK_DIR;
-      else process.env.PI_CHARSET_LOCK_DIR = prevLockDir;
+      if (prevLockDir === undefined) delete process.env.ENPIN_LOCK_DIR;
+      else process.env.ENPIN_LOCK_DIR = prevLockDir;
     }
   });
 
@@ -224,7 +234,7 @@ describe("v0.1.11 write-review hardening & regressions", () => {
     const text = "// 电机无变更测试\r\nint rpm = 100;\r\n";
     const gbk = iconv.encode(text, "GBK");
     writeFileSync(target, gbk);
-    writeFileSync(path.join(dir, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK", unmappable: "error" }));
+    writeFileSync(path.join(dir, ".enpin.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK", unmappable: "error" }));
 
     const beforeStat = lstatSync(target, { bigint: true });
     const ver = createHash("sha1").update(gbk).digest("hex");
@@ -316,7 +326,7 @@ describe("v0.1.11 write-review hardening & regressions", () => {
     expect(existsSync(abortTarget)).toBe(false);
   });
 
-  it("distinguishes no-op charset_write and no-op charset_apply_patch from move/update/add/delete over real stdio MCP", async () => {
+  it("distinguishes no-op enpin_write and no-op enpin_apply_patch from move/update/add/delete over real stdio MCP", async () => {
     const f1 = path.join(dir, "m1.c");
     const text1 = "// 原始代码\r\nint a = 1;\r\n";
     writeFileSync(f1, iconv.encode(text1, "GBK"));
@@ -342,9 +352,9 @@ describe("v0.1.11 write-review hardening & regressions", () => {
 
     const replies = await runMcpSession(dir, [
       { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {} } },
-      { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "charset_write", arguments: { path: "m1.c", content: text1 } } },
-      { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "charset_apply_patch", arguments: { patch: noopPatch } } },
-      { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "charset_apply_patch", arguments: { patch: moveSameContentPatch } } },
+      { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "enpin_write", arguments: { path: "m1.c", content: text1 } } },
+      { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "enpin_apply_patch", arguments: { patch: noopPatch } } },
+      { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "enpin_apply_patch", arguments: { patch: moveSameContentPatch } } },
     ]);
 
     const rWriteNoop = replies.find((m) => m.id === 2);

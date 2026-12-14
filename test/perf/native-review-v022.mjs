@@ -15,7 +15,7 @@ const [reference, candidate, oldNode, newNode] = process.argv.slice(2).map((p) =
 if (Boolean(oldNode) !== Boolean(newNode)) throw new Error("Supply both Node MCP entrypoints for the four-way lock benchmark.");
 const fourWay = Boolean(oldNode);
 if (!reference || !candidate) throw new Error("Pass the released baseline binary and the rebuilt candidate binary.");
-const root = await mkdtemp(join(tmpdir(), "pi-charset-native-bench-"));
+const root = await mkdtemp(join(tmpdir(), "enpin-native-bench-"));
 const code = "// 电机控制模块：校验 GBK 读写与尾延迟\r\n";
 const body = code.repeat(660);
 const padding = fourWay ? " ".repeat(32768 - iconv.encode("int motor_speed = 100;\r\n" + body, "GBK").length) : "";
@@ -56,7 +56,7 @@ async function run(bin, nodeBackend) {
     const server = (await request("initialize", ready)).serverInfo;
     const one = "motor-0.c";
     const g = async () => {
-      const r = await tool("charset_grep", { pattern: "GREP_BENCH_MARKER", literal: true });
+      const r = await tool("enpin_grep", { pattern: "GREP_BENCH_MARKER", literal: true });
       assert.equal(r.structuredContent.matchCount, 1);
       assert.equal(r.content[0].text, "lookup.c:1: // GREP_BENCH_MARKER");
     };
@@ -72,18 +72,18 @@ async function run(bin, nodeBackend) {
     };
     const assertFile = async (file, value) => assert.deepEqual(await readFile(join(root, file)), bytes(value));
     for (let i = 0; i < 18; i++) {
-      const read = await rec("read", i, () => tool("charset_read", { path: one, limit: 2 }));
+      const read = await rec("read", i, () => tool("enpin_read", { path: one, limit: 2 }));
       assert.ok(read.content[0].text.includes(`motor_speed = ${current}`));
       const write = await rec("checkedWrite", i, () =>
-        tool("charset_write", { path: one, content: text(current + 1), expectedVersion: read.structuredContent.version }));
+        tool("enpin_write", { path: one, content: text(current + 1), expectedVersion: read.structuredContent.version }));
       await assertFile(one, ++current);
       const version = createHash("sha1").update(bytes(current)).digest("hex");
       assert.equal(write.structuredContent.version, version);
       const noop = await rec("unchangedWrite", i, () =>
-        tool("charset_write", { path: one, content: text(current), expectedVersion: write.structuredContent.version }));
+        tool("enpin_write", { path: one, content: text(current), expectedVersion: write.structuredContent.version }));
       assert.equal(noop.structuredContent.version, write.structuredContent.version);
       await assertFile(one, current);
-      const edit = await rec("checkedEdit", i, () => tool("charset_edit", {
+      const edit = await rec("checkedEdit", i, () => tool("enpin_edit", {
         path: one, expectedVersion: write.structuredContent.version,
         edits: [{ oldText: `motor_speed = ${current}`, newText: `motor_speed = ${current + 1}` }],
       }));
@@ -96,7 +96,7 @@ async function run(bin, nodeBackend) {
         patch.push(`*** Update File: motor-${f}.c`, "@@", `-int motor_speed = ${100 + i};`, `+int motor_speed = ${101 + i};`);
       }
       patch.push("*** End Patch");
-      await rec("patch4", i, () => tool("charset_apply_patch", { patch: patch.join("\n") }));
+      await rec("patch4", i, () => tool("enpin_apply_patch", { patch: patch.join("\n") }));
       for (let f = 1; f <= 4; f++) await assertFile(`motor-${f}.c`, 101 + i);
       await g();
       await rec("hotGrep", i, g);
@@ -115,7 +115,7 @@ async function run(bin, nodeBackend) {
 }
 
 try {
-  await writeFile(join(root, ".pi-charset.json"), '{"sourceEncoding":"GBK"}\n');
+  await writeFile(join(root, ".enpin.json"), '{"sourceEncoding":"GBK"}\n');
   await writeFile(join(root, "lookup.c"), "// GREP_BENCH_MARKER\n");
   for (let f = 0; f < (fourWay ? 0 : 300); f++) await writeFile(join(root, `fixture-${f}.c`), iconv.encode(code.repeat(8), "GBK"));
   const runs = [];

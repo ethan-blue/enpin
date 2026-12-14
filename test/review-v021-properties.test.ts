@@ -1,5 +1,5 @@
 // Property-based invariant suite implementing all 6 verification properties from
-// `pi-charset-v0.2.1-review.zh-CN.md` §10 Phase 1 across both Node and Rust backends.
+// `enpin-v0.2.1-review.zh-CN.md` §10 Phase 1 across both Node and Rust backends.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
@@ -9,15 +9,15 @@ import { fileURLToPath } from "node:url";
 import iconv from "iconv-lite";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const NODE_MCP_BIN = process.env.PI_CHARSET_NODE_MCP_BIN || path.join(REPO_ROOT, "tools", "pi-charset-mcp.mjs");
+const NODE_MCP_BIN = process.env.ENPIN_NODE_MCP_BIN || path.join(REPO_ROOT, "tools", "enpin-mcp.mjs");
 const RUST_MCP_BIN =
-  process.env.PI_CHARSET_RUST_MCP_BIN ||
-  path.join(REPO_ROOT, "rust", "target", "release", process.platform === "win32" ? "pi-charset-mcp.exe" : "pi-charset-mcp");
+  process.env.ENPIN_RUST_MCP_BIN ||
+  path.join(REPO_ROOT, "rust", "target", "release", process.platform === "win32" ? "enpin-mcp.exe" : "enpin-mcp");
 
-const REQUIRE_RUST = process.env.PI_CHARSET_REQUIRE_RUST === "1";
+const REQUIRE_RUST = process.env.ENPIN_REQUIRE_RUST === "1";
 const HAS_RUST = existsSync(RUST_MCP_BIN);
 if (REQUIRE_RUST && !HAS_RUST) {
-  throw new Error(`PI_CHARSET_REQUIRE_RUST=1 set, but Rust binary is missing at ${RUST_MCP_BIN}`);
+  throw new Error(`ENPIN_REQUIRE_RUST=1 set, but Rust binary is missing at ${RUST_MCP_BIN}`);
 }
 
 interface BackendSpec {
@@ -108,7 +108,7 @@ describe("Review §10 Phase 1: Six Core Property Invariants (Node + Rust)", () =
   let dir: string;
 
   beforeEach(() => {
-    dir = mkdtempSync(path.join(tmpdir(), "pi-charset-props-"));
+    dir = mkdtempSync(path.join(tmpdir(), "enpin-props-"));
   });
 
   afterEach(() => {
@@ -128,24 +128,24 @@ describe("Review §10 Phase 1: Six Core Property Invariants (Node + Rust)", () =
           await client.request("initialize", { protocolVersion: "2025-03-26", capabilities: {} });
 
           const invalidCalls: Array<{ name: string; arguments: Record<string, unknown> }> = [
-            { name: "charset_fix", arguments: { action: "normalize_eol", path: "guard.c", to: "LF", dryRun: "true" } },
-            { name: "charset_fix", arguments: { action: "normalize_eol", path: "guard.c", to: "banana" } },
-            { name: "charset_fix", arguments: { action: "convert", path: "guard.c", to: 123 } },
-            { name: "charset_fix", arguments: { action: "bogus_action", path: "guard.c" } },
-            { name: "charset_write", arguments: { path: "guard.c", content: 42 } },
-            { name: "charset_write", arguments: { path: "guard.c", content: "ok", unknownField: true } },
-            { name: "charset_edit", arguments: { path: "guard.c", edits: "not-json-array" } },
-            { name: "charset_edit", arguments: { path: "guard.c", edits: [{ oldText: 1, newText: 2 }] } },
-            { name: "charset_edit", arguments: { path: "guard.c", edits: [{ oldText: "val = 10;", newText: "val = 20;", bogus: 1 }] } },
-            { name: "charset_apply_patch", arguments: { patch: 999 } },
+            { name: "enpin_fix", arguments: { action: "normalize_eol", path: "guard.c", to: "LF", dryRun: "true" } },
+            { name: "enpin_fix", arguments: { action: "normalize_eol", path: "guard.c", to: "banana" } },
+            { name: "enpin_fix", arguments: { action: "convert", path: "guard.c", to: 123 } },
+            { name: "enpin_fix", arguments: { action: "bogus_action", path: "guard.c" } },
+            { name: "enpin_write", arguments: { path: "guard.c", content: 42 } },
+            { name: "enpin_write", arguments: { path: "guard.c", content: "ok", unknownField: true } },
+            { name: "enpin_edit", arguments: { path: "guard.c", edits: "not-json-array" } },
+            { name: "enpin_edit", arguments: { path: "guard.c", edits: [{ oldText: 1, newText: 2 }] } },
+            { name: "enpin_edit", arguments: { path: "guard.c", edits: [{ oldText: "val = 10;", newText: "val = 20;", bogus: 1 }] } },
+            { name: "enpin_apply_patch", arguments: { patch: 999 } },
             {
-              name: "charset_apply_patch",
+              name: "enpin_apply_patch",
               arguments: {
                 patch: "*** Begin Patch\n*** Update File: guard.c\n@@\n-int val = 10;\n+int val = 20;\n*** End Patch",
                 expectedVersions: { "guard.c": 123 },
               },
             },
-            { name: "charset_read", arguments: { path: "guard.c", hashlines: "yes" } },
+            { name: "enpin_read", arguments: { path: "guard.c", hashlines: "yes" } },
           ];
 
           for (const call of invalidCalls) {
@@ -159,7 +159,7 @@ describe("Review §10 Phase 1: Six Core Property Invariants (Node + Rust)", () =
 
           // Undo journal must still be empty because no mutation was ever applied.
           const undoRes = await client.request("tools/call", {
-            name: "charset_fix",
+            name: "enpin_fix",
             arguments: { action: "undo" },
           });
           expect(undoRes.result?.isError).toBe(true);
@@ -261,14 +261,14 @@ describe("Review §10 Phase 1: Six Core Property Invariants (Node + Rust)", () =
             const c = cases[i];
             const sub = path.join(dir, `pol_${i}`);
             mkdirSync(sub, { recursive: true });
-            writeFileSync(path.join(sub, ".pi-charset.json"), JSON.stringify(c.config));
+            writeFileSync(path.join(sub, ".enpin.json"), JSON.stringify(c.config));
             const fname = c.fileName ?? "mod.c";
             const file = path.join(sub, fname);
             const initBytes = iconv.encode(c.initText, c.initEnc);
             writeFileSync(file, initBytes);
 
             const res = await client.request("tools/call", {
-              name: "charset_write",
+              name: "enpin_write",
               arguments: { cwd: sub, path: fname, content: c.nextText },
             });
             if (c.expectReject) {
@@ -364,9 +364,9 @@ describe("Review §10 Phase 1: Six Core Property Invariants (Node + Rust)", () =
             }
             expected.sort();
 
-            const hot = await client.request("tools/call", { name: "charset_grep", arguments: q });
+            const hot = await client.request("tools/call", { name: "enpin_grep", arguments: q });
             const cold = await client.request("tools/call", {
-              name: "charset_grep",
+              name: "enpin_grep",
               arguments: { ...q, bypassIndex: true },
             });
             expect(hot.result?.isError).toBeUndefined();
@@ -400,14 +400,14 @@ describe("Review §10 Phase 1: Six Core Property Invariants (Node + Rust)", () =
         // Bytes 0xD6 0xD0 decode as "中" in GBK and "ﾖﾐ" in Shift_JIS.
         writeFileSync(path.join(sub, "nested_sub", "dual.txt"), Buffer.from([0xd6, 0xd0, 0x0a]));
 
-        const outside = mkdtempSync(path.join(tmpdir(), "pi-charset-ext-move-"));
+        const outside = mkdtempSync(path.join(tmpdir(), "enpin-ext-move-"));
         const client = new RpcClient(backend.cmd, backend.args, sub);
         try {
           await client.request("initialize", { protocolVersion: "2025-03-26", capabilities: {} });
 
           // Warm index
           const g0 = await client.request("tools/call", {
-            name: "charset_grep",
+            name: "enpin_grep",
             arguments: { pattern: "ALPHA_TOK", literal: true },
           });
           expect(parseHits(g0.result.content[0].text)).toEqual([
@@ -416,13 +416,13 @@ describe("Review §10 Phase 1: Six Core Property Invariants (Node + Rust)", () =
           ]);
 
           // External mutations: modify f1, modify ignored file & ignored_dir/secret.c, modify dotfile,
-          // create f2, add a NEW nested .pi-charset.json (Shift_JIS) after index build, move external dir into tree
+          // create f2, add a NEW nested .enpin.json (Shift_JIS) after index build, move external dir into tree
           writeFileSync(path.join(sub, "f1.c"), iconv.encode("// 改后电机标识 BETA_TOK\r\n", "GBK"));
           writeFileSync(path.join(sub, "ignored.c"), "// BETA_TOK still excluded\n");
           writeFileSync(path.join(sub, "ignored_dir", "secret.c"), "// BETA_TOK still excluded in ignored_dir\n");
           writeFileSync(path.join(sub, ".github", "ci.yml"), "# BETA_TOK dotfile updated\n");
           writeFileSync(path.join(sub, "f2.c"), "// 新建文件 BETA_TOK\n");
-          writeFileSync(path.join(sub, "nested_sub", ".pi-charset.json"), JSON.stringify({ sourceEncoding: "Shift_JIS" }));
+          writeFileSync(path.join(sub, "nested_sub", ".enpin.json"), JSON.stringify({ sourceEncoding: "Shift_JIS" }));
           const movedSrc = path.join(outside, "moved_pkg");
           mkdirSync(movedSrc, { recursive: true });
           writeFileSync(path.join(movedSrc, "m.c"), iconv.encode("// 移入目录模块 BETA_TOK\r\n", "GBK"));
@@ -433,11 +433,11 @@ describe("Review §10 Phase 1: Six Core Property Invariants (Node + Rust)", () =
 
           for (const tok of ["ALPHA_TOK", "BETA_TOK", "ﾖﾐ"]) {
             const hot = await client.request("tools/call", {
-              name: "charset_grep",
+              name: "enpin_grep",
               arguments: { pattern: tok, literal: true },
             });
             const cold = await client.request("tools/call", {
-              name: "charset_grep",
+              name: "enpin_grep",
               arguments: { pattern: tok, literal: true, bypassIndex: true },
             });
             expect(parseHits(hot.result.content[0].text), `tok=${tok}`).toEqual(parseHits(cold.result.content[0].text));
@@ -447,11 +447,11 @@ describe("Review §10 Phase 1: Six Core Property Invariants (Node + Rust)", () =
           renameSync(path.join(sub, "moved_pkg"), path.join(outside, "moved_out"));
           await new Promise((r) => setTimeout(r, 350));
           const regexHot = await client.request("tools/call", {
-            name: "charset_grep",
+            name: "enpin_grep",
             arguments: { pattern: "BETA_.*TOK", literal: false },
           });
           const regexCold = await client.request("tools/call", {
-            name: "charset_grep",
+            name: "enpin_grep",
             arguments: { pattern: "BETA_.*TOK", literal: false, bypassIndex: true },
           });
           expect(parseHits(regexHot.result.content[0].text)).toEqual(parseHits(regexCold.result.content[0].text));
@@ -471,7 +471,7 @@ describe("Review §10 Phase 1: Six Core Property Invariants (Node + Rust)", () =
           await client.request("initialize", { protocolVersion: "2025-03-26", capabilities: {} });
 
           const r1 = await client.request("tools/call", {
-            name: "charset_read",
+            name: "enpin_read",
             arguments: { path: "ext.c", callerId: "agent-a" },
           });
           const oldVer = r1.result.structuredContent.version;
@@ -484,7 +484,7 @@ describe("Review §10 Phase 1: Six Core Property Invariants (Node + Rust)", () =
 
           // 1. Plain read must see live disk text & new version
           const r2 = await client.request("tools/call", {
-            name: "charset_read",
+            name: "enpin_read",
             arguments: { path: "ext.c", callerId: "agent-b" },
           });
           expect(r2.result.content[0].text).toContain("int pos = 200;");
@@ -492,7 +492,7 @@ describe("Review §10 Phase 1: Six Core Property Invariants (Node + Rust)", () =
 
           // 2. Stale write using oldVer must be refused and leave externalBytes intact
           const wStale = await client.request("tools/call", {
-            name: "charset_write",
+            name: "enpin_write",
             arguments: {
               path: "ext.c",
               expectedVersion: oldVer,
@@ -505,7 +505,7 @@ describe("Review §10 Phase 1: Six Core Property Invariants (Node + Rust)", () =
 
           // 3. Valid edit followed by external edit -> undo MUST refuse with conflict and keep external bytes
           const okEdit = await client.request("tools/call", {
-            name: "charset_edit",
+            name: "enpin_edit",
             arguments: {
               path: "ext.c",
               expectedVersion: r2.result.structuredContent.version,
@@ -519,7 +519,7 @@ describe("Review §10 Phase 1: Six Core Property Invariants (Node + Rust)", () =
           writeFileSync(file, externalAfterEdit);
 
           const undoRes = await client.request("tools/call", {
-            name: "charset_fix",
+            name: "enpin_fix",
             arguments: { action: "undo" },
           });
           expect(undoRes.result?.isError).toBe(true);
@@ -555,7 +555,7 @@ describe("Review §10 Phase 1: Six Core Property Invariants (Node + Rust)", () =
             "*** End Patch",
           ].join("\n");
           const patchRes = await client.request("tools/call", {
-            name: "charset_apply_patch",
+            name: "enpin_apply_patch",
             arguments: { patch: badPatch },
           });
           expect(patchRes.result?.isError).toBe(true);
@@ -567,12 +567,12 @@ describe("Review §10 Phase 1: Six Core Property Invariants (Node + Rust)", () =
           // 2. Queued write cancelled before start reports explicit CANCELLED + not_applied (or if raced, disk reflects it)
           const w1 = client.request(
             "tools/call",
-            { name: "charset_write", arguments: { path: "cancel_prop.c", content: "// 写入一\nint x = 1;\n" } },
+            { name: "enpin_write", arguments: { path: "cancel_prop.c", content: "// 写入一\nint x = 1;\n" } },
             501,
           );
           const w2 = client.request(
             "tools/call",
-            { name: "charset_write", arguments: { path: "cancel_prop.c", content: "// 写入二\nint x = 2;\n" } },
+            { name: "enpin_write", arguments: { path: "cancel_prop.c", content: "// 写入二\nint x = 2;\n" } },
             502,
           );
           client.notify("notifications/cancelled", { requestId: 502 });

@@ -1,0 +1,9 @@
+[package]
+name = "enpin-napi-probe-shared"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+# Real production core, path-linked: the probe reuses classify_bytes as-is, never a re-implementation.
+enpin-core = { path = "../../../../rust/crates/enpin-core" }

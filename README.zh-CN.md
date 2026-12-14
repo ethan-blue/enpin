@@ -1,11 +1,22 @@
-# pi-charset
+# Enpin
 
-[![CI](https://github.com/ethan-blue/pi-charset/actions/workflows/ci.yml/badge.svg)](https://github.com/ethan-blue/pi-charset/actions/workflows/ci.yml)
-[![npm](https://img.shields.io/npm/v/pi-charset.svg)](https://www.npmjs.com/package/pi-charset)
+[![CI](https://github.com/ethan-blue/enpin/actions/workflows/ci.yml/badge.svg)](https://github.com/ethan-blue/enpin/actions/workflows/ci.yml)
+[迁移指南](docs/zh-CN/INSTALL.md)
 [![Node](https://img.shields.io/badge/node-%3E%3D22.19.0-brightgreen.svg)](./package.json)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](./LICENSE)
 
-适用于 [Pi](https://github.com/earendil-works)（`@earendil-works/pi-coding-agent`）的文件编码与行尾处理扩展，在工具 I/O 层接管 `read`、`write`、`edit` 与 `grep`。
+Enpin 提供独立的 MCP 服务和命令行工具，支持 UTF-8 与传统编码。Pi 扩展按需安装。
+
+**Enpin 尚未发布到 npm。** 请在仓库根目录运行以下命令。旧版用户可以继续使用 `pi-charset`。
+
+```sh
+npm ci
+npm run build
+node tools/enpin-cli.mjs setup --dry-run
+node tools/enpin-mcp.mjs --help
+```
+
+[安装与旧版迁移](docs/zh-CN/INSTALL.md)
 
 [English](./README.md) | 简体中文
 
@@ -13,15 +24,17 @@
 
 ## 简介
 
-`pi-charset` 在 Pi 的工具 I/O 层接管 `read`、`write`、`edit` 与 `grep`，用于支持同一工程内混合存在 `GBK`、`GB18030`、`Big5`、`Shift_JIS`、`EUC-KR`、`ISO-8859-1`、`UTF-16` 与 `UTF-8` 文件的按文件读写与多编码搜索。全链路在进程内基于字节特征判定，不调用 Python 或外部探测子进程。
+Enpin 通过 MCP 与 Pi 扩展提供 `read`、`write`、`edit` 与 `grep`，用于支持同一工程内混合存在 `GBK`、`GB18030`、`Big5`、`Shift_JIS`、`EUC-KR`、`ISO-8859-1`、`UTF-16` 与 `UTF-8` 文件的按文件读写与多编码搜索。全链路在进程内基于字节特征判定，不调用 Python 或外部探测子进程。
 
 ## GBK 工程使用建议
 
-已有 GBK 工程，建议先在 Pi 中运行 `/charset-init --dry-run`（或嵌入式 C 工程运行 `/charset-init embedded-c --dry-run`），确认建议的目录规则后再生成 `.pi-charset.json`。保留 `unmappable: "error"` 和 `verifyWrite: true`：GBK 放不下的字符应该报错，而不是静默变成问号。
+已有 GBK 工程，建议先在 Pi 中运行 `/enpin-init --dry-run`（或嵌入式 C 工程运行 `/enpin-init embedded-c --dry-run`），确认建议的目录规则后再生成 `.enpin.json`。保留 `unmappable: "error"` 和 `verifyWrite: true`：GBK 放不下的字符应该报错，而不是静默变成问号。
 
-修改源码时使用 Pi 的 `read`、`edit`、`apply_patch` 与 `write` 工具。默认开启的 **`shellGuard` 防绕过护栏**（存在 `.pi-charset.json` 或零配置命中非 UTF-8 文件/目录时自动生效）会在 Pi 的 `tool_call` 阶段直接拦截模型自发调用的 `python -c` 写盘/`chardet`、`iconv`、`dos2unix`、`sed -i`、`perl -pi`、`node -e writeFile*`、PowerShell `Set-Content`/`Out-File`/`[IO.File]::WriteAll*` 及源码重定向，把修改强制导回编码安全工具（可在 `.pi-charset.json` 设 `"shellGuard": "warn"` 或 `"off"` 放宽）。安装后先用 `/charset-status` 查看状态，试改一个已纳入版本管理的小文件，再用常用编辑器核对差异。
+修改源码时使用 Pi 的 `read`、`edit`、`apply_patch` 与 `write` 工具。默认开启的 **`shellGuard` 防绕过护栏**（存在 `.enpin.json` 或零配置命中非 UTF-8 文件/目录时自动生效）会在 Pi 的 `tool_call` 阶段直接拦截模型自发调用的 `python -c` 写盘/`chardet`、`iconv`、`dos2unix`、`sed -i`、`perl -pi`、`node -e writeFile*`、PowerShell `Set-Content`/`Out-File`/`[IO.File]::WriteAll*` 及源码重定向，把修改强制导回编码安全工具（可在 `.enpin.json` 设 `"shellGuard": "warn"` 或 `"off"` 放宽）。安装后先用 `/enpin-status` 查看状态，试改一个已纳入版本管理的小文件，再用常用编辑器核对差异。随包自带的进程内 Rust N-API 原生插件（`enpin-napi`）可用时，Pi 直接在 `node.exe` 内通过统一 Rust 核心执行 `read`、精确 `edit`、`grep` 及对应的 `/enpin-undo`（设 `ENPIN_ENGINE=node` 或 `ENPIN_DISABLE_NAPI=1` 时自动无感回退至常驻子进程或本地 TypeScript）。查看 `/enpin-status` 不会拉起子进程。
 
 字节判定不能证明文件的原始编码。GBK 与 GB18030 存在重叠，同一串字节也可能符合其他编码；工程明确要求 GBK 时，应显式配置 GBK，尤其是新建文件和纯 ASCII 文件。本扩展用于防止新增乱码，不能恢复已经保存为问号或错误文本的原始内容。
+
+Pi 的一次性搜索可在 `grep` 中显式使用 `bypassIndex: true`，例如 `{ "pattern": "MOTOR_EDGE", "path": "src", "bypassIndex": true }`。Rust 后端可用时，这会直接扫描指定范围，不读取或预热索引。省略或使用 `false` 会保持原有路由，尤其适合重复搜索。Rust 不可用时，仍然使用原有回退路径，并忽略这个参数。
 
 ## 工作机制
 
@@ -55,18 +68,18 @@
 
 ### 跨编码家族消歧
 
-字节级无损往返并不能区分 CJK 家族：大多数 Big5、Shift_JIS 和 EUC-KR 文本同样能按 GBK 无损解码再编码，只是变成另外的字。当多个家族对同一批字节都能往返时，扩展会对每种家族解码一段样本，选择文本最合理的家族（中文看常用与高频汉字，日文看假名与常用汉字，韩文看高频谚文）。差距过小时标记为 `crossFamilyAmbiguous`：`read` 按最佳猜测显示并给出警告，`write` 与 `edit` 拒绝含非 ASCII 的内容并返回 `AMBIGUOUS_ENCODING`，直到该路径声明了 `encoding`。纯 ASCII 替换在任何家族下都相同，始终允许。在 `.pi-charset.json` 中声明 `encoding` 可覆盖判定。
+字节级无损往返并不能区分 CJK 家族：大多数 Big5、Shift_JIS 和 EUC-KR 文本同样能按 GBK 无损解码再编码，只是变成另外的字。当多个家族对同一批字节都能往返时，扩展会对每种家族解码一段样本，选择文本最合理的家族（中文看常用与高频汉字，日文看假名与常用汉字，韩文看高频谚文）。差距过小时标记为 `crossFamilyAmbiguous`：`read` 按最佳猜测显示并给出警告，`write` 与 `edit` 拒绝含非 ASCII 的内容并返回 `AMBIGUOUS_ENCODING`，直到该路径声明了 `encoding`。纯 ASCII 替换在任何家族下都相同，始终允许。在 `.enpin.json` 中声明 `encoding` 可覆盖判定。
 
 ### 撤销与 git
 
-每次通过验证的 `write`、`edit` 与 `apply_patch` 都会记入有界（32 MiB）会话日志。多文件 `apply_patch` 的全部文件操作共享同一批次号：不带参数的 `/charset-undo` 会先对整批文件做全有或全无预检，再原子撤销整批改动（涵盖 `Update`、`Add`、`Delete` 与 `Move`，先恢复重命名源文件再移除目标文件），单文件写入则撤销最近一条。支持 `/charset-undo list` 查看记录、`/charset-undo b<批次号>` 撤销指定批次、`/charset-undo #<序号>` 精确撤销单条、`/charset-undo <路径>` 撤销单个文件；若目标文件其后被外部修改、删除或存在更新的会话写入，直接拒绝且不改动磁盘，与 Aider 的 `/undo` 护栏一致。在 `.pi-charset.json` 中设置 `"autoCommit": true` 可在写入后把本次改动文件（或多文件 `apply_patch` 整体）以路径限定提交到 git，用户已暂存的其他改动不受影响。
+会话日志记录通过验证的 `write`、`edit` 与 `apply_patch` 操作。不带参数的 `/enpin-undo` 会选择最近一条单文件记录，或该记录所属补丁批次中仍在日志里的记录。用 `/enpin-undo list` 查看记录、`/enpin-undo b<批次号>` 选择指定批次、`/enpin-undo #<序号>` 选择单条记录，或用 `/enpin-undo <路径>` 选择单个文件。撤销先预检全部选中项；若发现文件是否存在、主数据字节或已记录的文件身份不符，或发现更新的会话写入，会在修改选中文件前拒绝。预检通过后逐文件恢复或删除，移动的两条记录都被选中时，先恢复源文件，再删除目标文件。执行中出错或取消时，部分记录可能已经撤销；重试前请核对受影响的文件及仍在日志中的记录。撤销不保证恢复全部元数据或 Windows 备用数据流。启用 `"autoCommit": true` 可另行生成限定路径的 Git 提交，不包含无关的暂存改动。
 
 ### 4. 零配置自适应与同目录邻居推断
 
-`pi-charset` 安装后无需编写 `.pi-charset.json` 即可直接工作：
+`enpin` 安装后无需编写 `.enpin.json` 即可直接工作：
 - **已存在文件**：读取时按文件自身字节判定出的编码（`GBK`、`GB18030`、`Big5`、`UTF-16`、`UTF-8`）解码；写入时自动保持原文件编码、原有行尾（`CRLF` 或 `LF`）与 BOM。
-- **新建文件与纯 ASCII 文件加中文**：未放置 `.pi-charset.json` 时，自动扫描同目录下的相邻源码文件（优先匹配同语言后缀族，如 `.c`/`.h`），继承该目录的主流编码与行尾格式（同目录为 UTF-8 或空目录时默认 `UTF-8`）。
-- **多编码搜索（`grep`）**：ripgrep 首趟搜索 UTF-8，并通过 BOM 自动识别 UTF-16。正则或非 ASCII 字面量搜索在零配置下追加 GB18030 搜索趟，有 `.pi-charset.json` 时按配置候选编码分趟。命中经文件字节判定复核后按 `file:line` 去重。纯 ASCII 行上的命中在任何编码下都相同，因此无需读取文件即可显示——编码无法判定的文本也不例外。
+- **新建文件与纯 ASCII 文件加中文**：未放置 `.enpin.json` 时，自动扫描同目录下的相邻源码文件（优先匹配同语言后缀族，如 `.c`/`.h`），继承该目录的主流编码与行尾格式（同目录为 UTF-8 或空目录时默认 `UTF-8`）。
+- **多编码搜索（`grep`）**：ripgrep 首趟搜索 UTF-8，并通过 BOM 自动识别 UTF-16。正则或非 ASCII 字面量搜索在零配置下追加 GB18030 搜索趟，有 `.enpin.json` 时按配置候选编码分趟。命中经文件字节判定复核后按 `file:line` 去重。纯 ASCII 行上的命中在任何编码下都相同，因此无需读取文件即可显示——编码无法判定的文本也不例外。
 
 ## 快速开始
 
@@ -74,26 +87,26 @@
 
 ```bash
 # 从 npm 全局安装（推荐；加 -l 则仅写入当前工程 .pi/settings.json）
-pi install npm:pi-charset
+pi install npm:enpin
 
 # 日常一键升级至最新发布版
 pi update --extensions
 
 # 或从 Git 仓库安装
-pi install git:github.com/ethan-blue/pi-charset -l
+pi install git:github.com/ethan-blue/enpin -l
 ```
 
-### 2. 脚手架生成或手动编写 `.pi-charset.json`
+### 2. 脚手架生成或手动编写 `.enpin.json`
 
-在 Pi 会话中可直接通过内置脚手架命令扫描或生成 `.pi-charset.json`（无需查找扩展安装路径，落盘后立即刷新当前会话缓存）：
+在 Pi 会话中可直接通过内置脚手架命令扫描或生成 `.enpin.json`（无需查找扩展安装路径，落盘后立即刷新当前会话缓存）：
 
 ```text
-/charset-scan                        # 只读扫描当前工程的编码与行尾分布
-/charset-scan --damaged              # 排查历史遗留的 U+FFFD / 锟斤拷 受损文件
-/charset-init --dry-run              # 预览自动推断的配置（不写盘）
-/charset-init                        # 根据工程声明与字节特征生成 .pi-charset.json
-/charset-init embedded-c             # 或直接套用预设模板：embedded-c | legacy-java-web | mixed-repo | all-utf8
-/charset-setup                       # 引导式提示模板：扫描审计 + 预览配置
+/enpin-scan                        # 只读扫描当前工程的编码与行尾分布
+/enpin-scan --damaged              # 排查历史遗留的 U+FFFD / 锟斤拷 受损文件
+/enpin-init --dry-run              # 预览自动推断的配置（不写盘）
+/enpin-init                        # 根据工程声明与字节特征生成 .enpin.json
+/enpin-init embedded-c             # 或直接套用预设模板：embedded-c | legacy-java-web | mixed-repo | all-utf8
+/enpin-setup                       # 引导式提示模板：扫描审计 + 预览配置
 ```
 
 也可在命令行中直接调用独立扫描脚本：
@@ -103,7 +116,7 @@ node tools/scan-encoding.mjs /path/to/project --init --dry-run
 node tools/scan-encoding.mjs /path/to/project --init
 ```
 
-或在项目根目录手动创建 `.pi-charset.json`（支持 `//` 与 `/* */` 注释）：
+或在项目根目录手动创建 `.enpin.json`（支持 `//` 与 `/* */` 注释）：
 
 ```jsonc
 {
@@ -133,31 +146,33 @@ node tools/scan-encoding.mjs /path/to/project --init
 
 ### 3. 一键体检、自动修复与 CI 门禁
 
-**安装即忘、零配置直接生效**——自动识别并保真读写 GBK/GB18030/Big5/Shift_JIS/EUC-KR/EUC-JP/UTF-16/UTF-8，零配置全东亚多编码搜索，并自动继承 `.editorconfig` / `.gitattributes` / `pom.xml` / `CMakeLists.txt`。只需记住一个命令 `/charset`：
+**安装即忘、零配置直接生效**——自动识别并保真读写 GBK/GB18030/Big5/Shift_JIS/EUC-KR/EUC-JP/UTF-16/UTF-8，零配置全东亚多编码搜索，并自动继承 `.editorconfig` / `.gitattributes` / `pom.xml` / `CMakeLists.txt`。只需记住一个命令 `/enpin`：
 
 ```text
-/charset                                          # 一键体检（一切正常无需配置，或直接给出一步修复指令）
-/charset fix [路径]                               # 按各文件多数行尾一键修混合换行（原编码与 BOM 不变，可一键撤回）
-/charset setup                                    # 自动融合字节与项目声明生成 .pi-charset.json
-/charset-undo [list|b<批次号>|#<序号>|<路径>]      # 撤销最近一次写入或整批 apply_patch / fix
-/charset-explain <路径>                           # 解释字节判定、命中 override、BOM/EOL 与项目线索
-/charset-convert <路径> --to UTF-8 [--bom]        # 带闸门 1/2 预检的受控转码（可撤销，无需关 shellGuard）
+/enpin                                          # 一键体检（一切正常无需配置，或直接给出一步修复指令）
+/enpin fix [路径]                               # 按各文件多数行尾一键修混合换行（原编码与 BOM 不变，可一键撤回）
+/enpin setup                                    # 自动融合字节与项目声明生成 .enpin.json
+/enpin-undo [list|b<批次号>|#<序号>|<路径>]      # 撤销最近一次写入或整批 apply_patch / fix
+/enpin-explain <路径>                           # 解释字节判定、命中 override、BOM/EOL 与项目线索
+/enpin-convert <路径> --to UTF-8 [--bom]        # 带闸门 1/2 预检的受控转码（可撤销，无需关 shellGuard）
 ```
 
-在 CI 或 Git pre-commit 中复用同一份 `.pi-charset.json` 规则做团队门禁（同时提供 [schema/pi-charset.schema.json](./schema/pi-charset.schema.json) 供 IDE 自动补全与校验）：
+在 CI 或 Git pre-commit 中复用同一份 `.enpin.json` 规则做团队门禁（同时提供 [schema/enpin.schema.json](./schema/enpin.schema.json) 供 IDE 自动补全与校验）：
 
 ```bash
-npx pi-charset check --staged --strict-eol        # 拦截损坏字节、混合换行或编码漂移
-npx pi-charset install-hook --strict-eol          # 一键安装 Git pre-commit 编码质检钩子（自动兼容 git worktree）
-npx pi-charset mcp-config                         # 输出 Codex / Antigravity / Claude Code 的 pi-charset-mcp 配置
-npx pi-charset hints                              # 读取 .editorconfig / .gitattributes / pom.xml / CMakeLists.txt 线索
+npx enpin check --staged --strict-eol        # 拦截损坏字节、混合换行或编码漂移
+npx enpin install-hook --strict-eol          # 一键安装 Git pre-commit 编码质检钩子（自动兼容 git worktree）
+npx enpin mcp-config                         # 输出 Codex / Antigravity / Claude Code 的 enpin-mcp 配置
+npx enpin hints                              # 读取 .editorconfig / .gitattributes / pom.xml / CMakeLists.txt 线索
 ```
+
+`check --staged` 从 Git 暂存区读取项目的 `.gitattributes` 和最近的 `.enpin.json`，不使用工作区里的未暂存版本。要让规则变更生效，请先暂存。暂存区没有适用的 enpin 规则时，可用 `--encoding` 和 `--eol` 指定本地规则；Git 本地设置和属性（如 `.git/info/attributes`）仍然有效。
 
 ## 作用边界
 
 | 入口 | 是否处理 | 说明 |
 |---|---|---|
-| `read`、`write`、`edit`、`grep` 工具 | 是 | 默认启用零配置自适应模式；可通过可选的 `.pi-charset.json` 自定义规则 |
+| `read`、`write`、`edit`、`grep` 工具 | 是 | 默认启用零配置自适应模式；可通过可选的 `.enpin.json` 自定义规则 |
 | `bash`、`powershell` 标准输出与错误流 | 可选 | 默认关闭；设置 `transcodeBash: "auto"` 后将非 UTF-8 输出转为 UTF-8 |
 | Shell 重定向写文件（如 `echo >`、`Set-Content`） | 否 | 不经过文件工具层，请使用 `write` 或 `edit` 工具写文件 |
 | 启动命令行 `@file` 参数 | 否 | 在扩展加载前由宿主直接读取 |

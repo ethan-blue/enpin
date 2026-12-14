@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Directory encoding scanner and .pi-charset.json generator.
+// Directory encoding scanner and .enpin.json generator.
 //
 // Classification order (matching src/encoding/classify.ts):
 //   empty -> UTF-8 BOM -> UTF-16LE/BE BOM -> NUL in first 8192B (binary) -> pure ASCII
@@ -12,7 +12,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import iconv from "iconv-lite";
-import { CANDIDATES, FAMILY_ORDER, classifyBufferCore } from "./charset-core.mjs";
+import { CANDIDATES, FAMILY_ORDER, classifyBufferCore } from "./enpin-core.mjs";
 
 const argv = process.argv.slice(2);
 const root = argv[0] && !argv[0].startsWith("--") ? path.resolve(argv[0]) : process.cwd();
@@ -141,7 +141,7 @@ function bump(ext, key) {
     }
     const rel = path.relative(root, p).replace(/\\/g, "/");
     // Exclude the configuration file itself (its header comments mention U+FFFD and mojibake examples).
-    if (fffd && !/(^|\/)\.pi-charset\.json(\.|$)/.test(rel)) damaged.push([rel, c.kind, fffd]);
+    if (fffd && !/(^|\/)\.(?:enpin|pi-charset)\.json(\.|$)/.test(rel)) damaged.push([rel, c.kind, fffd]);
     rows.push({ rel, ext, kind: c.kind, enc: c.enc, familyWinner: c.familyWinner, pass: c.pass.join("|"), size: st.size, eol, fffd });
     if (c.kind === "unknown") anomalies.unknown.push([rel, st.size]);
     if (c.kind === "cjk" && c.pass.length > 1) {
@@ -363,7 +363,9 @@ function collectDeclarations() {
 }
 
 function initFromProfile() {
-  const target = path.join(root, ".pi-charset.json");
+  const primary = path.join(root, ".enpin.json");
+  const legacyConfig = path.join(root, ".pi-charset.json");
+  const target = !fs.existsSync(primary) && fs.existsSync(legacyConfig) ? legacyConfig : primary;
   if (!dryRun && fs.existsSync(target) && !forceInit) {
     console.log(`\n[WARN] 已存在 ${target}，未改动（覆盖请加 --force；预览请加 --dry-run）。`);
     process.exitCode = 1;

@@ -13,7 +13,7 @@ describe("Maintenance fault contracts & partial-batch semantics", () => {
   let dir: string;
 
   beforeEach(() => {
-    dir = mkdtempSync(path.join(tmpdir(), "pi-charset-maint-"));
+    dir = mkdtempSync(path.join(tmpdir(), "enpin-maint-"));
   });
 
   afterEach(() => {

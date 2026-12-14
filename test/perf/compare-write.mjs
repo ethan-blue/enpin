@@ -127,7 +127,7 @@ async function runWorker(opts) {
   const subDir = path.join(opts.workRoot, `${opts.workerMode}-${opts.variant}-${process.pid}-${Date.now()}`);
   const lockDir = path.join(subDir, ".locks");
   mkdirSync(subDir, { recursive: true });
-  process.env.PI_CHARSET_LOCK_DIR = lockDir;
+  process.env.ENPIN_LOCK_DIR = process.env.PI_CHARSET_LOCK_DIR = lockDir;
 
   try {
     writeFileSync(
@@ -224,8 +224,10 @@ async function main() {
 
   const thisScript = fileURLToPath(import.meta.url);
   const env = { ...process.env };
-  if (opts.experimentalSkipTempSync) env.PI_CHARSET_EXPERIMENTAL_SKIP_TEMP_SYNC = "1";
-  else delete env.PI_CHARSET_EXPERIMENTAL_SKIP_TEMP_SYNC;
+  for (const name of ["ENPIN_EXPERIMENTAL_SKIP_TEMP_SYNC", "PI_CHARSET_EXPERIMENTAL_SKIP_TEMP_SYNC"]) {
+    if (opts.experimentalSkipTempSync) env[name] = "1";
+    else delete env[name];
+  }
 
   const order = [
     ["A1", "baseline", baseDist],

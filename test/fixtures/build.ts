@@ -80,7 +80,7 @@ export function mixedEncodingProjectTree(baseDir: string): TreeSpec {
   return {
     dir: baseDir,
     files: [
-      { rel: ".pi-charset.json", buf: Buffer.from(JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK", autoCandidates: ["GB18030", "GBK", "Big5"] }, null, 2), "utf-8") },
+      { rel: ".enpin.json", buf: Buffer.from(JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK", autoCandidates: ["GB18030", "GBK", "Big5"] }, null, 2), "utf-8") },
       { rel: "src/app/java/com/example/legacy/device/ThermostatService.java", buf: gbkJava },
       { rel: "src/app/java/com/example/legacy/device/IPositionDao.java", buf: utf8Java },
       { rel: "src/app/java/com/example/legacy/device/MaterielDtl.java", buf: gbkJavaLf },

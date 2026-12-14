@@ -88,50 +88,51 @@ describe("宿主与插件版本核对", () => {
 });
 
 describe("扩展注册与工具调用", () => {
-  it("注册 read/write/edit/apply_patch/grep 五工具与全部八个 /charset* 命令", () => {
+  it("注册 read/write/edit/apply_patch/grep 五工具与全部八个 /enpin* 命令", () => {
     const { piStub, tools, commands } = makeFakePi();
     register(piStub as never);
     expect([...tools.keys()].sort()).toEqual(["apply_patch", "edit", "grep", "read", "write"]);
-    expect([...commands.keys()].sort()).toEqual([
-      "charset",
-      "charset-convert",
-      "charset-explain",
-      "charset-init",
-      "charset-normalize-eol",
-      "charset-scan",
-      "charset-status",
-      "charset-undo",
-    ]);
+    const names = [
+      "enpin",
+      "enpin-convert",
+      "enpin-explain",
+      "enpin-init",
+      "enpin-normalize-eol",
+      "enpin-scan",
+      "enpin-status",
+      "enpin-undo",
+    ];
+    expect([...commands.keys()].sort()).toEqual([...names, ...names.map(name => name.replace(/^enpin/, "charset"))].sort());
   });
 
-  it("/charset-init 支持预设模板与自动扫描脚手架，并拒绝无 --force 覆盖", async () => {
+  it("/enpin-init 支持预设模板与自动扫描脚手架，并拒绝无 --force 覆盖", async () => {
     const { piStub, commands } = makeFakePi();
     register(piStub as never);
 
     const previewNotes: string[] = [];
-    await commands.get("charset-init")!.handler("embedded-c --dry-run", {
+    await commands.get("enpin-init")!.handler("embedded-c --dry-run", {
       ui: { notify: (m: string) => previewNotes.push(m) },
     });
     expect(previewNotes.join("\n")).toContain("embedded-c");
-    expect(existsSync(join(root, ".pi-charset.json"))).toBe(false);
+    expect(existsSync(join(root, ".enpin.json"))).toBe(false);
 
     const writeNotes: string[] = [];
-    await commands.get("charset-init")!.handler("embedded-c", {
+    await commands.get("enpin-init")!.handler("embedded-c", {
       ui: { notify: (m: string) => writeNotes.push(m) },
     });
-    expect(existsSync(join(root, ".pi-charset.json"))).toBe(true);
-    expect(readFileSync(join(root, ".pi-charset.json"), "utf-8")).toContain("src/**/*.c");
+    expect(existsSync(join(root, ".enpin.json"))).toBe(true);
+    expect(readFileSync(join(root, ".enpin.json"), "utf-8")).toContain("src/**/*.c");
 
     const dupNotes: { msg: string; level: string }[] = [];
-    await commands.get("charset-init")!.handler("all-utf8", {
+    await commands.get("enpin-init")!.handler("all-utf8", {
       ui: { notify: (msg: string, level: string) => dupNotes.push({ msg, level }) },
     });
     expect(dupNotes[0]?.level).toBe("warning");
-    expect(readFileSync(join(root, ".pi-charset.json"), "utf-8")).toContain("src/**/*.c");
+    expect(readFileSync(join(root, ".enpin.json"), "utf-8")).toContain("src/**/*.c");
 
     writeFileSync(join(root, "legacy.c"), iconv.encode("/* 中文注释 */\r\nint x = 1;\r\n", "gbk"));
     const scanNotes: string[] = [];
-    await commands.get("charset-scan")!.handler("--ext c", {
+    await commands.get("enpin-scan")!.handler("--ext c", {
       ui: { notify: (m: string) => scanNotes.push(m) },
     });
     expect(scanNotes.join("\n")).toContain("扫描根目录");
@@ -140,7 +141,7 @@ describe("扩展注册与工具调用", () => {
   it("read -> edit -> read：GBK 文件中文替换并保持 GBK/CRLF", async () => {
     const { piStub, tools } = makeFakePi();
     register(piStub as never);
-    writeFileSync(join(root, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK" }));
+    writeFileSync(join(root, ".enpin.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK" }));
     const p = join(root, "sample.c");
     const original = iconv.encode("/* 中文旧值 */\r\nint value = 1;\r\n", "gbk");
     writeFileSync(p, original);
@@ -162,7 +163,7 @@ describe("扩展注册与工具调用", () => {
     const { piStub, tools } = makeFakePi();
     register(piStub as never);
     writeFileSync(
-      join(root, ".pi-charset.json"),
+      join(root, ".enpin.json"),
       JSON.stringify({
         sourceEncoding: "UTF-8",
         overrides: [{ pattern: "*.c", encoding: "GBK", writeEncoding: "GBK" }],
@@ -189,7 +190,7 @@ describe("扩展注册与工具调用", () => {
   it("混合换行文件：read 正常返回，edit 拒绝修改且字节不变", async () => {
     const { piStub, tools } = makeFakePi();
     register(piStub as never);
-    writeFileSync(join(root, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK" }));
+    writeFileSync(join(root, ".enpin.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK" }));
     const p = join(root, "mixed.c");
     const original = iconv.encode("/* 中文 */\r\nint a;\n", "gbk");
     writeFileSync(p, original);
@@ -205,7 +206,7 @@ describe("扩展注册与工具调用", () => {
   it("读取后文件被外部修改：write 拒绝并保留外部内容", async () => {
     const { piStub, tools } = makeFakePi();
     register(piStub as never);
-    writeFileSync(join(root, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK" }));
+    writeFileSync(join(root, ".enpin.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK" }));
     const p = join(root, "stale.c");
     writeFileSync(p, iconv.encode("/* v1 */\r\n", "gbk"));
 
@@ -219,18 +220,18 @@ describe("扩展注册与工具调用", () => {
     expect(readFileSync(p).equals(external)).toBe(true);
   });
 
-  it("/charset-status 输出插件版本、Pi 版本、cwd 与配置位置", async () => {
+  it("/enpin-status 输出插件版本、Pi 版本、cwd 与配置位置", async () => {
     const { piStub, commands } = makeFakePi();
     register(piStub as never);
-    writeFileSync(join(root, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GBK" }));
+    writeFileSync(join(root, ".enpin.json"), JSON.stringify({ sourceEncoding: "GBK" }));
     const notes: string[] = [];
-    await commands.get("charset-status")!.handler("", {
+    await commands.get("enpin-status")!.handler("", {
       ui: { notify: (m: string) => notes.push(m) },
     });
     const text = notes.join("\n");
     expect(text).toContain(PLUGIN_VERSION);
     expect(text).toContain(VERSION);
-    expect(text).toContain(".pi-charset.json");
+    expect(text).toContain(".enpin.json");
   });
 });
 
@@ -246,7 +247,7 @@ describe("discoverAndLoadExtensions 加载器集成", () => {
 it("counts only verified distinct lines toward the registered grep limit", async () => {
   const { piStub, tools } = makeFakePi();
   register(piStub as never);
-  writeFileSync(join(root, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GBK" }));
+  writeFileSync(join(root, ".enpin.json"), JSON.stringify({ sourceEncoding: "GBK" }));
   const bytes = iconv.encode("丂\r\n丂\r\n@一\r\n@二\r\n", "gbk");
   expect(bytes.subarray(0, 2)).toEqual(Buffer.from([0x81, 0x40]));
   writeFileSync(join(root, "a.c"), bytes);
@@ -292,8 +293,8 @@ it.skipIf(!process.env.CHARSET_LOOKUP_TIMINGS)("measures literal grep and host f
 
 it("keeps Chinese grep paths intact across UTF-8 byte boundaries", async () => {
   // Explicitly exercises the Node `rg --json` stream decoder with 1-byte stdout chunking.
-  const prevEngine = process.env.PI_CHARSET_ENGINE;
-  process.env.PI_CHARSET_ENGINE = "node";
+  const prevEngine = process.env.ENPIN_ENGINE;
+  process.env.ENPIN_ENGINE = "node";
   const { piStub, tools } = makeFakePi();
   register(piStub as never);
   writeFileSync(join(root, "控制.c"), "第一行\r\n控制 NEEDLE\r\n");
@@ -322,15 +323,15 @@ it("keeps Chinese grep paths intact across UTF-8 byte boundaries", async () => {
     expect(result.content).toEqual([{type: "text", text: "控制.c:2: 控制 NEEDLE"}]);
   } finally {
     probe.mockRestore();
-    if (prevEngine === undefined) delete process.env.PI_CHARSET_ENGINE;
-    else process.env.PI_CHARSET_ENGINE = prevEngine;
+    if (prevEngine === undefined) delete process.env.ENPIN_ENGINE;
+    else process.env.ENPIN_ENGINE = prevEngine;
   }
 });
 
 it("checks dense grep context against independently rendered blocks", async () => {
   // White-box checks Node `rg --json` + `pi.truncateHead` details parity.
-  const prevEngine = process.env.PI_CHARSET_ENGINE;
-  process.env.PI_CHARSET_ENGINE = "node";
+  const prevEngine = process.env.ENPIN_ENGINE;
+  process.env.ENPIN_ENGINE = "node";
   try {
   const {piStub, tools} = makeFakePi();
   register(piStub as never);
@@ -338,7 +339,7 @@ it("checks dense grep context against independently rendered blocks", async () =
   const encodings = ["utf8", "gbk", "gb18030"];
   const chars = ["中文", "模块", "𠀀"];
   const rows = files.map((_, f) => Array.from({length: 96}, (_, i) => `int HIT_${i}; // ${chars[f]}`));
-  writeFileSync(join(root, ".pi-charset.json"), JSON.stringify({sourceEncoding: "UTF-8", overrides:
+  writeFileSync(join(root, ".enpin.json"), JSON.stringify({sourceEncoding: "UTF-8", overrides:
     files.map((pattern, i) => ({pattern, encoding: encodings[i]}))}));
   files.forEach((file, i) => writeFileSync(join(root, file), iconv.encode(rows[i].join("\r\n"), encodings[i])));
   const samples = [];
@@ -405,8 +406,8 @@ it("checks dense grep context against independently rendered blocks", async () =
   }
   if (profile) writeFileSync(profile, JSON.stringify(samples));
   } finally {
-    if (prevEngine === undefined) delete process.env.PI_CHARSET_ENGINE;
-    else process.env.PI_CHARSET_ENGINE = prevEngine;
+    if (prevEngine === undefined) delete process.env.ENPIN_ENGINE;
+    else process.env.ENPIN_ENGINE = prevEngine;
   }
 }, 120_000);
 

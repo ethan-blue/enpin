@@ -1,4 +1,4 @@
-# pi-charset 编辑引擎任务计划书
+# enpin 编辑引擎任务计划书
 
 > 历史方案，保留原文的提案时态。实施结果与后续任务见[进度与验收记录](PROGRESS.md)。
 
@@ -32,12 +32,12 @@
 
 | 对象 | 本次基线 | 用途 |
 | --- | --- | --- |
-| pi-charset | v0.1.4，bed85e5367a7 | 本项目改造起点；已有测试运行对象。 |
+| enpin | v0.1.4，bed85e5367a7 | 本项目改造起点；已有测试运行对象。 |
 | Pi 依赖基线 | 项目 lockfile 安装的 v1.4.0 | 本次宿主集成实测版本。 |
 | Pi 当前源码 | v1.7.0，cf8c2dc0fd0e | 上游结构与兼容性静态审计。 |
 | Aider | main，5dc9490bb35f | 编辑方式与匹配行为参考。 |
 
-包声明的最低 peer 版本不是已经验证的兼容范围。实施前应冻结实际支持的 Pi 版本矩阵；不能把 v1.7.0 源码结论与 v1.4.0 测试结果混为一谈。完整提交号见附录。  依据：[pi-charset 包与版本](https://github.com/ethan-blue/pi-charset/blob/bed85e5367a7f6d502ac993d46571548e9ce4d63/package.json)、[Pi 编辑工具](https://github.com/earendil-works/pi/blob/cf8c2dc0fd0e23303cdd435ab603a97f6edf2daf/packages/coding-agent/src/core/tools/edit.ts)。
+包声明的最低 peer 版本不是已经验证的兼容范围。实施前应冻结实际支持的 Pi 版本矩阵；不能把 v1.7.0 源码结论与 v1.4.0 测试结果混为一谈。完整提交号见附录。  依据：[enpin 包与版本](https://github.com/ethan-blue/enpin/blob/bed85e5367a7f6d502ac993d46571548e9ce4d63/package.json)、[Pi 编辑工具](https://github.com/earendil-works/pi/blob/cf8c2dc0fd0e23303cdd435ab603a97f6edf2daf/packages/coding-agent/src/core/tools/edit.ts)。
 
 ### 2.2 已有能力与真实改造点
 
@@ -50,7 +50,7 @@
 | 编码与写入 | 已有往返校验、BOM/行尾处理、临时文件替换和 Windows 重试。 | 复用现有机制，精确收紧调用边界。 |
 | 宿主队列 | 当前 Pi 对 edit/write 的完整流程串行化。 | 保留有效保障；不能声称当前宿主完全没有并发保护。 |
 
-以上为源码事实。预览和执行的差异见 edit-preview.ts 与宿主 edit-diff.ts；现有提交实现已明确注明 rename 复核并非跨进程 CAS。  依据：[pi-charset 工具接入](https://github.com/ethan-blue/pi-charset/blob/bed85e5367a7f6d502ac993d46571548e9ce4d63/src/index.ts)、[pi-charset 文件操作](https://github.com/ethan-blue/pi-charset/blob/bed85e5367a7f6d502ac993d46571548e9ce4d63/src/operations.ts)、[pi-charset 编辑预览](https://github.com/ethan-blue/pi-charset/blob/bed85e5367a7f6d502ac993d46571548e9ce4d63/src/edit-preview.ts)、[Pi 匹配与差异计算](https://github.com/earendil-works/pi/blob/cf8c2dc0fd0e23303cdd435ab603a97f6edf2daf/packages/coding-agent/src/core/tools/edit-diff.ts)、[Pi 文件修改队列](https://github.com/earendil-works/pi/blob/cf8c2dc0fd0e23303cdd435ab603a97f6edf2daf/packages/coding-agent/src/core/tools/file-mutation-queue.ts)。
+以上为源码事实。预览和执行的差异见 edit-preview.ts 与宿主 edit-diff.ts；现有提交实现已明确注明 rename 复核并非跨进程 CAS。  依据：[enpin 工具接入](https://github.com/ethan-blue/enpin/blob/bed85e5367a7f6d502ac993d46571548e9ce4d63/src/index.ts)、[enpin 文件操作](https://github.com/ethan-blue/enpin/blob/bed85e5367a7f6d502ac993d46571548e9ce4d63/src/operations.ts)、[enpin 编辑预览](https://github.com/ethan-blue/enpin/blob/bed85e5367a7f6d502ac993d46571548e9ce4d63/src/edit-preview.ts)、[Pi 匹配与差异计算](https://github.com/earendil-works/pi/blob/cf8c2dc0fd0e23303cdd435ab603a97f6edf2daf/packages/coding-agent/src/core/tools/edit-diff.ts)、[Pi 文件修改队列](https://github.com/earendil-works/pi/blob/cf8c2dc0fd0e23303cdd435ab603a97f6edf2daf/packages/coding-agent/src/core/tools/file-mutation-queue.ts)。
 
 ### 2.3 本次有限验证
 
@@ -102,7 +102,7 @@ Unified Diff 暂缓。它需要另一套解析、上下文定位和失败解释�
 | src/encoding、config、resolve（复用） | 继续决定逐文件编码和往返校验；按需补契约，不重新拆包。 |
 | src/index.ts（小改） | 注册新适配器；read/write/grep 仍使用同一编码与提交基础。 |
 
-优先复用 Pi 的公开 API，禁止深导入 node_modules 内部文件。若某版本未公开必须的 schema 或 renderer，只在适配层保留最小兼容胶水，并用契约测试锁定。核心匹配不导入 Pi SDK。项目既有模块边界、英文代码注释与双语文档约束继续执行。  依据：[pi-charset 项目约束](https://github.com/ethan-blue/pi-charset/blob/bed85e5367a7f6d502ac993d46571548e9ce4d63/AGENTS.md)。
+优先复用 Pi 的公开 API，禁止深导入 node_modules 内部文件。若某版本未公开必须的 schema 或 renderer，只在适配层保留最小兼容胶水，并用契约测试锁定。核心匹配不导入 Pi SDK。项目既有模块边界、英文代码注释与双语文档约束继续执行。  依据：[enpin 项目约束](https://github.com/ethan-blue/enpin/blob/bed85e5367a7f6d502ac993d46571548e9ce4d63/AGENTS.md)。
 
 ## 五、编辑契约与匹配算法
 
@@ -152,7 +152,7 @@ FileSnapshot 包含原始字节、无提示污染的正文、编码、BOM、行�
 
 观察版本按会话与规范化文件身份隔离。已有观察版本与当前文件不符时返回 STALE_READ，要求重新读；没有既往观察版本时，可保持宿主兼容行为，在当前快照上做唯一精确替换。该兼容行为不等于保证模型看过整份当前文件。
 
-元数据与正文分离：编码警告、拒写原因和说明放在 diagnostics/工具详情中，不能拼进参与匹配或写回的 text。当前 UNKNOWN/force 路径会附加说明，虽然后续拒写机制提供保护，新内核仍应去除这种隐式耦合。  依据：[pi-charset 文件操作](https://github.com/ethan-blue/pi-charset/blob/bed85e5367a7f6d502ac993d46571548e9ce4d63/src/operations.ts)、[pi-charset 编码决策](https://github.com/ethan-blue/pi-charset/blob/bed85e5367a7f6d502ac993d46571548e9ce4d63/src/resolve.ts)。
+元数据与正文分离：编码警告、拒写原因和说明放在 diagnostics/工具详情中，不能拼进参与匹配或写回的 text。当前 UNKNOWN/force 路径会附加说明，虽然后续拒写机制提供保护，新内核仍应去除这种隐式耦合。  依据：[enpin 文件操作](https://github.com/ethan-blue/enpin/blob/bed85e5367a7f6d502ac993d46571548e9ce4d63/src/operations.ts)、[enpin 编码决策](https://github.com/ethan-blue/enpin/blob/bed85e5367a7f6d502ac993d46571548e9ce4d63/src/resolve.ts)。
 
 ### 6.2 队列与提交
 
@@ -160,9 +160,9 @@ FileSnapshot 包含原始字节、无提示污染的正文、编码、BOM、行�
 
 预览允许在执行队列外读取，但只展示当时快照，不为模型批准新版内容。执行若复用计划，必须验证版本与配置代次完全相同；不能在文件改变后静默重新定位旧计划。取消发生于提交前则不写入；提交已经开始后必须准确返回实际状态，不能提前释放队列。
 
-提交顺序：完成全部匹配与编码校验；同目录写临时文件并同步；紧邻替换前复核原始字节和文件身份；替换一次；回读验证；最后更新已知版本。Windows 临时占用重试保留现有有界退避，并在每次替换尝试前重新复核。  依据：[pi-charset 文件操作](https://github.com/ethan-blue/pi-charset/blob/bed85e5367a7f6d502ac993d46571548e9ce4d63/src/operations.ts)。
+提交顺序：完成全部匹配与编码校验；同目录写临时文件并同步；紧邻替换前复核原始字节和文件身份；替换一次；回读验证；最后更新已知版本。Windows 临时占用重试保留现有有界退避，并在每次替换尝试前重新复核。  依据：[enpin 文件操作](https://github.com/ethan-blue/enpin/blob/bed85e5367a7f6d502ac993d46571548e9ce4d63/src/operations.ts)。
 
-这是单文件提交边界。rename 与事前复核不能提供跨进程 compare-and-swap；外部程序仍可能在最后复核与替换之间修改文件。原子可见性也不等于完整断电持久性保证。支持范围先定义为普通本地文件；符号链接继续拒写，硬链接默认拒写并给出原因，特殊 ACL、扩展流和网络盘另设兼容验证。  依据：[pi-charset 文件操作](https://github.com/ethan-blue/pi-charset/blob/bed85e5367a7f6d502ac993d46571548e9ce4d63/src/operations.ts)、[Node.js 文件系统文档](https://nodejs.org/api/fs.html)。
+这是单文件提交边界。rename 与事前复核不能提供跨进程 compare-and-swap；外部程序仍可能在最后复核与替换之间修改文件。原子可见性也不等于完整断电持久性保证。支持范围先定义为普通本地文件；符号链接继续拒写，硬链接默认拒写并给出原因，特殊 ACL、扩展流和网络盘另设兼容验证。  依据：[enpin 文件操作](https://github.com/ethan-blue/enpin/blob/bed85e5367a7f6d502ac993d46571548e9ce4d63/src/operations.ts)、[Node.js 文件系统文档](https://nodejs.org/api/fs.html)。
 
 ## 七、编码无损与性能取舍
 
@@ -180,7 +180,7 @@ FileSnapshot 包含原始字节、无提示污染的正文、编码、BOM、行�
 | 未编辑区域 | 在冻结测试集中逐字节验证计划区间外不变；不能只检查解码后的字符串。 |
 | 异常文本 | 不可编码字符、非法代理项、损坏字节不得被静默替换为问号或 U+FFFD。 |
 
-既有显式转换/escape 配置应在迁移说明中保留其独立用途；不得将其默认为精准编辑失败后的自动补救。用户的历史 C 工程按现有 .pi-charset.json 声明编码范围，保持逐文件判断；本轮不另造工程配置体系。编码候选通过 roundtrip 不代表能证明原作者 intended encoding。  依据：[pi-charset 编码转换](https://github.com/ethan-blue/pi-charset/blob/bed85e5367a7f6d502ac993d46571548e9ce4d63/src/encoding/converter.ts)、[pi-charset 编码决策](https://github.com/ethan-blue/pi-charset/blob/bed85e5367a7f6d502ac993d46571548e9ce4d63/src/resolve.ts)。
+既有显式转换/escape 配置应在迁移说明中保留其独立用途；不得将其默认为精准编辑失败后的自动补救。用户的历史 C 工程按现有 .enpin.json 声明编码范围，保持逐文件判断；本轮不另造工程配置体系。编码候选通过 roundtrip 不代表能证明原作者 intended encoding。  依据：[enpin 编码转换](https://github.com/ethan-blue/enpin/blob/bed85e5367a7f6d502ac993d46571548e9ce4d63/src/encoding/converter.ts)、[enpin 编码决策](https://github.com/ethan-blue/enpin/blob/bed85e5367a7f6d502ac993d46571548e9ce4d63/src/resolve.ts)。
 
 ### 7.2 后续引入 Raw splice 的条件
 
@@ -289,7 +289,7 @@ Raw splice 仍需要完整输出缓冲和同目录临时文件提交，不意味
 
 ### 11.1 本地引擎基准
 
-已有性能测试可以复用为起点，但平均耗时不能替代新方案的完整基准。对照组使用冻结的原 pi-charset，同一 Pi 版本下比较旧/新实现；v1.4 与 v1.7 的差异单独列出。纯 Pi 只作为 UTF-8 参考，不把它较少的编码校验成本直接当作公平比较。  依据：[pi-charset 性能测试](https://github.com/ethan-blue/pi-charset/blob/bed85e5367a7f6d502ac993d46571548e9ce4d63/test/perf/io-latency.test.ts)。
+已有性能测试可以复用为起点，但平均耗时不能替代新方案的完整基准。对照组使用冻结的原 enpin，同一 Pi 版本下比较旧/新实现；v1.4 与 v1.7 的差异单独列出。纯 Pi 只作为 UTF-8 参考，不把它较少的编码校验成本直接当作公平比较。  依据：[enpin 性能测试](https://github.com/ethan-blue/enpin/blob/bed85e5367a7f6d502ac993d46571548e9ce4d63/test/perf/io-latency.test.ts)。
 
 | 维度 | 建议固定取值或方法 |
 | --- | --- |
@@ -319,7 +319,7 @@ Raw splice 仍需要完整输出缓冲和同目录临时文件提交，不意味
 
 建议以小型 PR 分批交付：基线测试；纯计划；共享预览；快照/提交；诊断与性能。行为变更必须说明：自动模糊编辑可能变为拒绝并提示原文、重复候选处理更严格、观察版本检查增强。保留原生调用参数，不同时重构包名、配置格式或命令体系。
 
-发布前执行仓库要求的 npm run verify，覆盖类型、测试与发布资源检查；用户可见行为变更同步英文/简体中文 README、CHANGELOG 和相关文档。任务到候选版本及可审查改动为止，是否合并与公开发布在实际执行阶段按用户授权处理。  依据：[pi-charset 项目约束](https://github.com/ethan-blue/pi-charset/blob/bed85e5367a7f6d502ac993d46571548e9ce4d63/AGENTS.md)。
+发布前执行仓库要求的 npm run verify，覆盖类型、测试与发布资源检查；用户可见行为变更同步英文/简体中文 README、CHANGELOG 和相关文档。任务到候选版本及可审查改动为止，是否合并与公开发布在实际执行阶段按用户授权处理。  依据：[enpin 项目约束](https://github.com/ethan-blue/enpin/blob/bed85e5367a7f6d502ac993d46571548e9ce4d63/AGENTS.md)。
 
 Raw splice、Hashline、输入 patch、多文件事务和自动缩进恢复只有在真实任务或剖析数据证明必要时另立任务。当前目标达成后停止继续扩建抽象层；有更多模块、更多编辑模式不作为成功指标。
 
@@ -362,7 +362,7 @@ CommitResult = {
 
 ## 附录 B：验证记录与复现说明
 
-既有验证命令：在冻结的 pi-charset 检出与 lockfile 依赖环境中，运行 tsc --noEmit，以及 vitest 的 test/host-integration.test.ts、test/edit-preview.test.ts、test/concurrency.test.ts、test/roundtrip.test.ts、test/regressions.test.ts。类型检查与 64 个测试通过。本次未把完整仓库 verify、Windows 或 Pi v1.7.0 完整宿主集成计为已验证。
+既有验证命令：在冻结的 enpin 检出与 lockfile 依赖环境中，运行 tsc --noEmit，以及 vitest 的 test/host-integration.test.ts、test/edit-preview.test.ts、test/concurrency.test.ts、test/roundtrip.test.ts、test/regressions.test.ts。类型检查与 64 个测试通过。本次未把完整仓库 verify、Windows 或 Pi v1.7.0 完整宿主集成计为已验证。
 
 3 个快照探针均使用临时 UTF-8 文件：初值为 external=1 与 target=1；外部进程将 external 改为 9；工具将 target 改为 2。分别比较没有内部重读、模拟预览重读、实际宿主 edit 三条路径。测试按当前行为断言，因此“通过”代表问题和边界被复现，不代表缺口已经修复。
 
@@ -372,7 +372,7 @@ Aider 验证仅抽取纯匹配函数，不运行其 Agent。重复出现的 SEAR
 
 ## 附录 C：可复核来源与完整提交号
 
-pi-charset：bed85e5367a7f6d502ac993d46571548e9ce4d63
+enpin：bed85e5367a7f6d502ac993d46571548e9ce4d63
 
 Pi：cf8c2dc0fd0e23303cdd435ab603a97f6edf2daf
 
@@ -380,21 +380,21 @@ Aider：5dc9490bb35f9729ef2c95d00a19ccd30c26339c
 
 来源优先级：固定提交的官方源码与测试，其次官方说明；前文对话中尚未核实的功能描述不作为事实依据。网页工具未能展开的项目文件已通过只读本地检出核对，链接仍指向对应固定提交。
 
-C1  [pi-charset 项目约束](https://github.com/ethan-blue/pi-charset/blob/bed85e5367a7f6d502ac993d46571548e9ce4d63/AGENTS.md)
+C1  [enpin 项目约束](https://github.com/ethan-blue/enpin/blob/bed85e5367a7f6d502ac993d46571548e9ce4d63/AGENTS.md)
 
-C2  [pi-charset 包与版本](https://github.com/ethan-blue/pi-charset/blob/bed85e5367a7f6d502ac993d46571548e9ce4d63/package.json)
+C2  [enpin 包与版本](https://github.com/ethan-blue/enpin/blob/bed85e5367a7f6d502ac993d46571548e9ce4d63/package.json)
 
-C3  [pi-charset 工具接入](https://github.com/ethan-blue/pi-charset/blob/bed85e5367a7f6d502ac993d46571548e9ce4d63/src/index.ts)
+C3  [enpin 工具接入](https://github.com/ethan-blue/enpin/blob/bed85e5367a7f6d502ac993d46571548e9ce4d63/src/index.ts)
 
-C4  [pi-charset 文件操作](https://github.com/ethan-blue/pi-charset/blob/bed85e5367a7f6d502ac993d46571548e9ce4d63/src/operations.ts)
+C4  [enpin 文件操作](https://github.com/ethan-blue/enpin/blob/bed85e5367a7f6d502ac993d46571548e9ce4d63/src/operations.ts)
 
-C5  [pi-charset 编辑预览](https://github.com/ethan-blue/pi-charset/blob/bed85e5367a7f6d502ac993d46571548e9ce4d63/src/edit-preview.ts)
+C5  [enpin 编辑预览](https://github.com/ethan-blue/enpin/blob/bed85e5367a7f6d502ac993d46571548e9ce4d63/src/edit-preview.ts)
 
-C6  [pi-charset 编码转换](https://github.com/ethan-blue/pi-charset/blob/bed85e5367a7f6d502ac993d46571548e9ce4d63/src/encoding/converter.ts)
+C6  [enpin 编码转换](https://github.com/ethan-blue/enpin/blob/bed85e5367a7f6d502ac993d46571548e9ce4d63/src/encoding/converter.ts)
 
-C7  [pi-charset 编码决策](https://github.com/ethan-blue/pi-charset/blob/bed85e5367a7f6d502ac993d46571548e9ce4d63/src/resolve.ts)
+C7  [enpin 编码决策](https://github.com/ethan-blue/enpin/blob/bed85e5367a7f6d502ac993d46571548e9ce4d63/src/resolve.ts)
 
-C8  [pi-charset 性能测试](https://github.com/ethan-blue/pi-charset/blob/bed85e5367a7f6d502ac993d46571548e9ce4d63/test/perf/io-latency.test.ts)
+C8  [enpin 性能测试](https://github.com/ethan-blue/enpin/blob/bed85e5367a7f6d502ac993d46571548e9ce4d63/test/perf/io-latency.test.ts)
 
 P1  [Pi 编辑工具](https://github.com/earendil-works/pi/blob/cf8c2dc0fd0e23303cdd435ab603a97f6edf2daf/packages/coding-agent/src/core/tools/edit.ts)
 

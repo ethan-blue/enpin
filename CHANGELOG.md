@@ -9,6 +9,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.6] - 2026-12-14
+
+- Renamed the project to Enpin. The standalone MCP server and CLI run without Pi. See the [migration guide](docs/INSTALL.md) for command, configuration and tool compatibility.
+
+### Added & Architecture
+
+- The Node-API addon supports reads, exact edits, search and corresponding undo operations. A synchronous lock attempt for small cached files can still block on disk I/O. Other edits can run on libuv workers. Set `ENPIN_DISABLE_NAPI=1` to disable the addon.
+- Use `--shared` or `ENPIN_SHARED_DAEMON=1` for the local daemon. Compatible sessions share the search index and decoded cache while retaining independent read baselines and undo journals.
+- Set `ENPIN_RECOVERY_ROOT` to a workspace with a private `.enpin-recovery` directory. Rust records writes, edits, patch deletions and move sources, EOL normalization and conversion. Creation records require `ENPIN_RECOVERY_WAL=1`.
+
+### Performance
+
+- Run `node tools/pi-edit-gate.mjs <report.json>`. Each sample uses a fresh path and checks the written bytes. The gate reports edit and combined read plus edit p50 and p95 for 192 measured samples after warm-up. Native GBK decoding failures are excluded. Earlier results used different reset methods and are not comparable.
+- **Bounded Single-Line Dense Patch Matcher**: Rust MCP uses a bounded single-line matcher for eligible dense patches (at least 128 hunks per file). Smaller patches and unsupported inputs still use sequential matching; the text buffer is reused between replacements. Matching order, encoding, and undo semantics are unchanged.
+
+### Reliability & Hardening
+
+- Windows writers retain a disk claim and validate live bytes before snapshot reuse. Rust defaults to `strict` and accepts an explicit `write-through` policy.
+- **CI/Release Native Gate Parity (`.github/workflows/{ci,release}.yml`, `tools/candidate-gate.mjs`)**: Builds, tests, signs (on Windows when configured), stages, and gates both `enpin-mcp` and `enpin-napi` binaries from the unmodified frozen tarball.
+
 ## [0.2.5] - 2026-12-09
 
 ### Fixed

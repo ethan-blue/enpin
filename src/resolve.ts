@@ -1,4 +1,4 @@
-// Read and write encoding plan resolution (supports both explicit .pi-charset.json and zero-config adaptive inference).
+// Read and write encoding plan resolution (supports both explicit .enpin.json and zero-config adaptive inference).
 import { readFile } from "node:fs/promises";
 import * as path from "node:path";
 import { adaptiveVerdictFor, findNearestConfig, inferAdaptiveRuleAsync, resolveFileRule, resolveLocale, CONFIG_FILENAME, type ResolvedConfig } from "./config";

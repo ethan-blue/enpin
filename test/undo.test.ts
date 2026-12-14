@@ -15,7 +15,7 @@ import { clearClassifyCache } from "../src/encoding/classify";
 
 let dir: string;
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "charset-undo-"));
+  dir = mkdtempSync(join(tmpdir(), "enpin-undo-"));
   clearJournal(); clearConfigCache(); clearClassifyCache(); clearEncodingNotes();
 });
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
@@ -97,11 +97,11 @@ describe("session undo journal", () => {
     if (!hasGit) return;
     execFileSync("git", ["init", "-q"], { cwd: dir });
     execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir });
-    execFileSync("git", ["config", "user.name", "pi-charset test"], { cwd: dir });
+    execFileSync("git", ["config", "user.name", "enpin test"], { cwd: dir });
     writeFileSync(join(dir, "base.txt"), "base\n");
     execFileSync("git", ["add", "."], { cwd: dir });
     execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: dir });
-    writeFileSync(join(dir, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GBK", autoCommit: true }));
+    writeFileSync(join(dir, ".enpin.json"), JSON.stringify({ sourceEncoding: "GBK", autoCommit: true }));
     writeFileSync(join(dir, "staged.txt"), "user staged\n");
     execFileSync("git", ["add", "staged.txt"], { cwd: dir });
 
@@ -111,13 +111,13 @@ describe("session undo journal", () => {
     await w.writeFile(target, "int a = 2; // 中文\r\n");
     const committed = execFileSync("git", ["show", "--name-only", "--format=", "HEAD"], { cwd: dir, encoding: "utf8" }).trim().split("\n");
     expect(committed).toEqual(["t.c"]);
-    expect(execFileSync("git", ["log", "-1", "--format=%s"], { cwd: dir, encoding: "utf8" }).trim()).toBe("pi-charset: write t.c");
+    expect(execFileSync("git", ["log", "-1", "--format=%s"], { cwd: dir, encoding: "utf8" }).trim()).toBe("enpin: write t.c");
     expect(execFileSync("git", ["status", "--porcelain"], { cwd: dir, encoding: "utf8" })).toContain("A  staged.txt");
     expect(drainEncodingNotes(target).some((n) => /autoCommit/.test(n))).toBe(false);
   });
 
   it("reports a failed autoCommit as a notice and never fails the write", async () => {
-    writeFileSync(join(dir, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "UTF-8", autoCommit: true }));
+    writeFileSync(join(dir, ".enpin.json"), JSON.stringify({ sourceEncoding: "UTF-8", autoCommit: true }));
     const target = join(dir, "d.txt");
     writeFileSync(target, "x\n");
     await makeWriteOperations().writeFile(target, "y\n");
@@ -157,12 +157,12 @@ describe("session undo journal", () => {
     if (!hasGit) return;
     execFileSync("git", ["init", "-q"], { cwd: dir });
     execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir });
-    execFileSync("git", ["config", "user.name", "pi-charset test"], { cwd: dir });
+    execFileSync("git", ["config", "user.name", "enpin test"], { cwd: dir });
     writeFileSync(join(dir, "u.c"), gbk("int x = 1; // 旧\r\n"));
     writeFileSync(join(dir, "del.c"), gbk("int dead = 0;\r\n"));
     execFileSync("git", ["add", "."], { cwd: dir });
     execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: dir });
-    writeFileSync(join(dir, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GBK", autoCommit: true }));
+    writeFileSync(join(dir, ".enpin.json"), JSON.stringify({ sourceEncoding: "GBK", autoCommit: true }));
     writeFileSync(join(dir, "keep-staged.txt"), "staged\n");
     execFileSync("git", ["add", "keep-staged.txt"], { cwd: dir });
 
@@ -186,7 +186,7 @@ describe("session undo journal", () => {
 
   it("atomically reverts an entire multi-file apply_patch batch (update + add + delete + move) in one undo", async () => {
     writeFileSync(
-      join(dir, ".pi-charset.json"),
+      join(dir, ".enpin.json"),
       JSON.stringify({
         sourceEncoding: "GBK",
         writeEncoding: "GBK",
@@ -353,7 +353,7 @@ describe("session undo journal", () => {
     expect(journalEntries().filter((e) => e.batchId === oldBatch)).toHaveLength(0);
   });
 
-  it("wires /charset-undo list and batch undo cleanly through the registered extension command", async () => {
+  it("wires /enpin-undo list and batch undo cleanly through the registered extension command", async () => {
     const prevCwd = process.cwd();
     process.chdir(dir);
     try {
@@ -383,10 +383,10 @@ describe("session undo journal", () => {
 
       const notes: string[] = [];
       const ctx = { ui: { notify: (msg: string) => notes.push(msg) } };
-      await commands.get("charset-undo")!.handler("list", ctx);
+      await commands.get("enpin-undo")!.handler("list", ctx);
       expect(notes.at(-1)).toMatch(/\[B\d+\]/);
 
-      await commands.get("charset-undo")!.handler("", ctx);
+      await commands.get("enpin-undo")!.handler("", ctx);
       expect(notes.at(-1)).toContain("已整批撤销");
       expect(readFileSync(join(dir, "x.txt"), "utf8")).toBe("x1\n");
       expect(readFileSync(join(dir, "y.txt"), "utf8")).toBe("y1\n");
@@ -399,9 +399,9 @@ describe("session undo journal", () => {
       await tools.get("write")!.execute("wb1", { path: "b1", content: "new-b1\n" });
       await tools.get("write")!.execute("w12", { path: "12", content: "new-12\n" });
 
-      await commands.get("charset-undo")!.handler("b1", ctx);
+      await commands.get("enpin-undo")!.handler("b1", ctx);
       expect(readFileSync(fileB1, "utf8")).toBe("orig-b1\n");
-      await commands.get("charset-undo")!.handler("12", ctx);
+      await commands.get("enpin-undo")!.handler("12", ctx);
       expect(readFileSync(file12, "utf8")).toBe("orig-12\n");
     } finally {
       process.chdir(prevCwd);

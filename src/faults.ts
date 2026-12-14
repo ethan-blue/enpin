@@ -9,6 +9,7 @@ export type FaultCode =
   | "AMBIGUOUS_ENCODING"
   | "MIXED_EOL"
   | "STALE_VERSION"
+  | "STALE_PLAN"
   | "STALE_READ"
   | "CONFLICT"
   | "CANCELLED"

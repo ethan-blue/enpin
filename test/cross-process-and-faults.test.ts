@@ -13,7 +13,7 @@ import { clearClassifyCache } from "../src/encoding/classify";
 import { clearJournal } from "../src/journal";
 import { clearReadBaselines } from "../src/operations";
 
-const MCP_BIN = path.resolve(process.cwd(), "tools", "pi-charset-mcp.mjs");
+const MCP_BIN = path.resolve(process.cwd(), "tools", "enpin-mcp.mjs");
 const gbk = (s: string) => iconv.encode(s, "GBK");
 
 class LiveMcpClient {
@@ -90,14 +90,14 @@ afterEach(() => {
 });
 
 describe("Cross-process MCP concurrency, Windows complex paths, and typed fault contract", () => {
-  it("prevents silent overwrites across TWO independent OS pi-charset-mcp processes via expectedVersion and supports complex Chinese/space/bracket paths", async () => {
+  it("prevents silent overwrites across TWO independent OS enpin-mcp processes via expectedVersion and supports complex Chinese/space/bracket paths", async () => {
     const subDir = path.join(dir, "项目 电机 (测试) [1]");
     mkdirSync(subDir, { recursive: true });
     const relFile = path.join("项目 电机 (测试) [1]", "驱动 主控.c");
     const absFile = path.join(dir, relFile);
     writeFileSync(absFile, gbk("// 嵌入式电机控制初始化\r\nint rpm = 100;\r\n"));
 
-    const env = { ...process.env, PI_CHARSET_DIAGNOSTICS_DIR: diagDir };
+    const env = { ...process.env, ENPIN_DIAGNOSTICS_DIR: diagDir };
     const procA = new LiveMcpClient(dir, env);
     const procB = new LiveMcpClient(dir, env);
     try {
@@ -105,15 +105,15 @@ describe("Cross-process MCP concurrency, Windows complex paths, and typed fault 
       await procB.call("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "antigravity", version: "1.0" } });
 
       // Both independent OS processes read version V1.
-      const readA = await procA.call("tools/call", { name: "charset_read", arguments: { path: relFile } });
-      const readB = await procB.call("tools/call", { name: "charset_read", arguments: { path: relFile } });
+      const readA = await procA.call("tools/call", { name: "enpin_read", arguments: { path: relFile } });
+      const readB = await procB.call("tools/call", { name: "enpin_read", arguments: { path: relFile } });
       const v1 = readA.result.structuredContent.version;
       expect(v1).toBe(readB.result.structuredContent.version);
       expect(readA.result.content[0].text).toContain("嵌入式电机控制初始化");
 
       // Process B edits with expectedVersion=v1 -> succeeds, moves file to V2.
       const editB = await procB.call("tools/call", {
-        name: "charset_edit",
+        name: "enpin_edit",
         arguments: { path: relFile, expectedVersion: v1, edits: [{ oldText: "int rpm = 100;", newText: "int rpm = 250;" }] },
       });
       expect(editB.result.isError).toBeUndefined();
@@ -124,7 +124,7 @@ describe("Cross-process MCP concurrency, Windows complex paths, and typed fault 
 
       // Process A attempts stale write with expectedVersion=v1 -> typed STALE_VERSION rejection, zero overwrite!
       const staleWriteA = await procA.call("tools/call", {
-        name: "charset_write",
+        name: "enpin_write",
         arguments: { path: relFile, expectedVersion: v1, content: "// 过期写入\nint rpm = 999;\n" },
       });
       expect(staleWriteA.result.isError).toBe(true);
@@ -139,7 +139,7 @@ describe("Cross-process MCP concurrency, Windows complex paths, and typed fault 
 
       // Process A attempts stale edit with expectedVersion=v1 -> typed STALE_VERSION rejection!
       const staleEditA = await procA.call("tools/call", {
-        name: "charset_edit",
+        name: "enpin_edit",
         arguments: { path: relFile, expectedVersion: v1, edits: [{ oldText: "int rpm = 100;", newText: "int rpm = 300;" }] },
       });
       expect(staleEditA.result.isError).toBe(true);
@@ -166,7 +166,7 @@ describe("Cross-process MCP concurrency, Windows complex paths, and typed fault 
     writeFileSync(f, gbk("// 中文电机控制示例文件\r\nint x = 1;\r\n"));
     const unmap = await handleRequest({
       jsonrpc: "2.0", id: 1, method: "tools/call",
-      params: { name: "charset_write", arguments: { path: "gbk.c", content: "// 中文\n// rocket 🚀\n" } },
+      params: { name: "enpin_write", arguments: { path: "gbk.c", content: "// 中文\n// rocket 🚀\n" } },
     });
     expect((unmap?.result as any).isError).toBe(true);
     expect((unmap?.result as any).structuredContent).toMatchObject({
@@ -182,7 +182,7 @@ describe("Cross-process MCP concurrency, Windows complex paths, and typed fault 
     writeFileSync(path.join(dir, "mixed.c"), gbk("// 第一行\r\n// 第二行\n"));
     const mixed = await handleRequest({
       jsonrpc: "2.0", id: 2, method: "tools/call",
-      params: { name: "charset_write", arguments: { path: "mixed.c", content: "// 改写\n" } },
+      params: { name: "enpin_write", arguments: { path: "mixed.c", content: "// 改写\n" } },
     });
     expect((mixed?.result as any).structuredContent).toMatchObject({
       status: "failed",
@@ -194,7 +194,7 @@ describe("Cross-process MCP concurrency, Windows complex paths, and typed fault 
     writeFileSync(path.join(dir, "bin.dat"), Buffer.from([0x00, 0x01, 0x02, 0x03]));
     const bin = await handleRequest({
       jsonrpc: "2.0", id: 3, method: "tools/call",
-      params: { name: "charset_read", arguments: { path: "bin.dat" } },
+      params: { name: "enpin_read", arguments: { path: "bin.dat" } },
     });
     expect((bin?.result as any).structuredContent.error.code).toBe("BINARY_FILE");
 
@@ -204,6 +204,6 @@ describe("Cross-process MCP concurrency, Windows complex paths, and typed fault 
 
     // 4. AGY selective alwaysLoad metadata is ONLY on the 3 core tools (read, edit, grep).
     const alwaysLoaded = MCP_TOOLS.filter((t) => (t as { _meta?: Record<string, unknown> })._meta?.["antigravity/alwaysLoad"] === true).map((t) => t.name);
-    expect(alwaysLoaded).toEqual(["charset_read", "charset_edit", "charset_grep"]);
+    expect(alwaysLoaded).toEqual(["enpin_read", "enpin_edit", "enpin_grep"]);
   });
 });

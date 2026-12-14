@@ -14,7 +14,7 @@ const TINY_PNG = Buffer.from(TINY_PNG_BASE64, "base64");
 
 let root: string;
 function putConfig(dir: string) {
-  writeFileSync(join(dir, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GB18030" }));
+  writeFileSync(join(dir, ".enpin.json"), JSON.stringify({ sourceEncoding: "GB18030" }));
 }
 beforeEach(() => {
   clearConfigCache();
@@ -33,7 +33,7 @@ describe("read operations", () => {
   });
 
   it("with GB config: returns UTF-8 buffer that decodes to correct Chinese", async () => {
-    writeFileSync(join(root, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GB18030" }));
+    writeFileSync(join(root, ".enpin.json"), JSON.stringify({ sourceEncoding: "GB18030" }));
     const f = join(root, "cn.txt");
     writeFileSync(f, iconv.encode("你好世界", "GB18030"));
     const ops = makeReadOperations();
@@ -57,7 +57,7 @@ describe("read operations", () => {
   });
 
   it("with GB config: PNG bytes are returned unchanged", async () => {
-    writeFileSync(join(root, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GB18030" }));
+    writeFileSync(join(root, ".enpin.json"), JSON.stringify({ sourceEncoding: "GB18030" }));
     const f = join(root, "dot.png");
     writeFileSync(f, TINY_PNG);
     const ops = makeReadOperations();
@@ -93,7 +93,7 @@ describe("write operations", () => {
   });
 
   it("with GB config: new file written as GB18030 bytes", async () => {
-    writeFileSync(join(root, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GB18030" }));
+    writeFileSync(join(root, ".enpin.json"), JSON.stringify({ sourceEncoding: "GB18030" }));
     const f = join(root, "cn.txt");
     const ops = makeWriteOperations();
     await ops.writeFile(f, "你好世界");
@@ -103,7 +103,7 @@ describe("write operations", () => {
   });
 
   it("preserves CRLF line endings of existing GB file on rewrite", async () => {
-    writeFileSync(join(root, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GB18030" }));
+    writeFileSync(join(root, ".enpin.json"), JSON.stringify({ sourceEncoding: "GB18030" }));
     const f = join(root, "cn.txt");
     writeFileSync(f, iconv.encode("a中\r\nb文\r\n", "GB18030"));
     const ops = makeWriteOperations();
@@ -137,7 +137,7 @@ describe("integration: wrapped edit tool", () => {
 
 describe("混合换行拦截", () => {
   const gbkCfg = (dir: string) =>
-    writeFileSync(join(dir, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK" }));
+    writeFileSync(join(dir, ".enpin.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK" }));
 
   it("write 拒绝混合换行的 GBK 文件且磁盘字节不变", async () => {
     gbkCfg(root);
@@ -162,7 +162,7 @@ describe("混合换行拦截", () => {
 
 describe("newFileLineEnding 新建文件行尾配置", () => {
   const cfg = (dir: string, extra: Record<string, unknown>) =>
-    writeFileSync(join(dir, ".pi-charset.json"), JSON.stringify(extra));
+    writeFileSync(join(dir, ".enpin.json"), JSON.stringify(extra));
 
   it("新建文件按 override 的 CRLF 写出 GBK", async () => {
     cfg(root, {
@@ -213,7 +213,7 @@ describe("newFileLineEnding 新建文件行尾配置", () => {
 
     const bad = join(root, "bad");
     mkdirSync(bad, { recursive: true });
-    writeFileSync(join(bad, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GBK", newFileLineEnding: "CR" }));
+    writeFileSync(join(bad, ".enpin.json"), JSON.stringify({ sourceEncoding: "GBK", newFileLineEnding: "CR" }));
     await makeWriteOperations().writeFile(join(bad, "n.c"), "int c;\n");
     expect(iconv.decode(readFileSync(join(bad, "n.c")), "GBK")).toBe("int c;\n");
   });
@@ -221,7 +221,7 @@ describe("newFileLineEnding 新建文件行尾配置", () => {
 
 describe("读取基线 SHA-1 冲突检测", () => {
   it("read 之后文件被外部改写则 write 报冲突，重新 read 后允许写入", async () => {
-    writeFileSync(join(root, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK" }));
+    writeFileSync(join(root, ".enpin.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK" }));
     const f = join(root, "base.c");
     writeFileSync(f, iconv.encode("/* v1 */\r\n", "GBK"));
     const rd = makeReadOperations();
@@ -238,7 +238,7 @@ describe("读取基线 SHA-1 冲突检测", () => {
   });
 
   it("未先调用 read 的直接 write 正常写入", async () => {
-    writeFileSync(join(root, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK" }));
+    writeFileSync(join(root, ".enpin.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK" }));
     const f = join(root, "direct.c");
     writeFileSync(f, iconv.encode("/* v1 */\r\n", "GBK"));
     await makeWriteOperations().writeFile(f, "/* v2 */\r\n");

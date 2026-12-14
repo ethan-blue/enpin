@@ -1,6 +1,6 @@
-// End-to-end tests for Pi's thin TypeScript adapter backed by a persistent native Rust `pi-charset-mcp` child process
+// End-to-end tests for Pi's thin TypeScript adapter backed by a persistent native Rust `enpin-mcp` child process
 // (Review §8 & §10 Phase 2): single-process reuse, AbortSignal cancellation, embedded-C symbol read,
-// `/charset-status` reporting, `PI_CHARSET_ENGINE=node` opt-out, crash/missing-binary fallback, and clean shutdown.
+// `/enpin-status` reporting, `ENPIN_ENGINE=node` opt-out, crash/missing-binary fallback, and clean shutdown.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -16,18 +16,18 @@ import { clearReadBaselines } from "../src/operations";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const RUST_MCP_BIN =
-  process.env.PI_CHARSET_RUST_MCP_BIN ||
+  process.env.ENPIN_RUST_MCP_BIN ||
   path.join(
     REPO_ROOT,
     "rust",
     "target",
     "release",
-    process.platform === "win32" ? "pi-charset-mcp.exe" : "pi-charset-mcp",
+    process.platform === "win32" ? "enpin-mcp.exe" : "enpin-mcp",
   );
 
 const HAS_RUST = existsSync(RUST_MCP_BIN);
-if (process.env.PI_CHARSET_REQUIRE_RUST === "1" && !HAS_RUST) {
-  throw new Error(`PI_CHARSET_REQUIRE_RUST=1 set, but Rust binary is missing at ${RUST_MCP_BIN}`);
+if (process.env.ENPIN_REQUIRE_RUST === "1" && !HAS_RUST) {
+  throw new Error(`ENPIN_REQUIRE_RUST=1 set, but Rust binary is missing at ${RUST_MCP_BIN}`);
 }
 
 function makeFakePi() {
@@ -58,40 +58,40 @@ function makeFakePi() {
 describe("Pi persistent native Rust bridge (§8 & §10 Phase 2)", () => {
   let root: string;
   const prevCwd = process.cwd();
-  const prevEngine = process.env.PI_CHARSET_ENGINE;
+  const prevEngine = process.env.ENPIN_ENGINE;
 
   beforeEach(() => {
     clearConfigCache();
     clearClassifyCache();
     clearEncodingNotes();
     clearReadBaselines();
-    delete process.env.PI_CHARSET_ENGINE;
+    delete process.env.ENPIN_ENGINE;
     root = mkdtempSync(path.join(tmpdir(), "pi-native-bridge-"));
     process.chdir(root);
   });
 
   afterEach(async () => {
-    if (prevEngine === undefined) delete process.env.PI_CHARSET_ENGINE;
-    else process.env.PI_CHARSET_ENGINE = prevEngine;
+    if (prevEngine === undefined) delete process.env.ENPIN_ENGINE;
+    else process.env.ENPIN_ENGINE = prevEngine;
     await disposeAllNativeClients();
     process.chdir(prevCwd);
     rmSync(root, { recursive: true, force: true });
   });
 
-  it("falls back cleanly to Node when PI_CHARSET_ENGINE=node or native binary is missing", async () => {
+  it("falls back cleanly to Node when ENPIN_ENGINE=node or native binary is missing", async () => {
     const file = path.join(root, "motor.c");
     writeFileSync(
       file,
       iconv.encode("// 电机伺服模块\r\nint Motor_Calc(int x) {\r\n  return x + 1;\r\n}\r\n", "GBK"),
     );
 
-    process.env.PI_CHARSET_ENGINE = "node";
+    process.env.ENPIN_ENGINE = "node";
     const { piStub, tools, commands } = makeFakePi();
     register(piStub as never);
 
-    // 1. /charset-status honestly reports node fallback
+    // 1. /enpin-status honestly reports node fallback
     const notices: string[] = [];
-    await commands.get("charset-status").handler("", {
+    await commands.get("enpin-status").handler("", {
       cwd: root,
       ui: { notify: (msg: string) => notices.push(msg) },
     });
@@ -105,7 +105,7 @@ describe("Pi persistent native Rust bridge (§8 & §10 Phase 2)", () => {
     // 3. Direct client with nonexistent binary reports node status and returns null cleanly
     const missing = new NativeCharsetClient(root, { binaryPath: null });
     expect(missing.status().engine).toBe("node");
-    expect(await missing.callTool("charset_grep", { pattern: "Motor_Calc" })).toBeNull();
+    expect(await missing.callTool("enpin_grep", { pattern: "Motor_Calc" })).toBeNull();
     await missing.close();
   });
 
@@ -133,9 +133,9 @@ describe("Pi persistent native Rust bridge (§8 & §10 Phase 2)", () => {
     expect(g1.content[0].text).toContain("servo.c:4:");
     expect(g1.details?.searchedWith).toEqual(["rust-native"]);
 
-    // 2. /charset-status reports persistent rust-native engine
+    // 2. /enpin-status reports persistent rust-native engine
     const notices: string[] = [];
-    await commands.get("charset-status").handler("", {
+    await commands.get("enpin-status").handler("", {
       cwd: root,
       ui: { notify: (msg: string) => notices.push(msg) },
     });

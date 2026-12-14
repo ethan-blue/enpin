@@ -6,9 +6,9 @@
 - `src/config.ts` & `src/resolve.ts`: Configuration discovery, validation, zero-config sibling inference, and side-effect-free read/write plan resolution.
 - `src/edit/`: Pure exact edit planning, paths, and multi-file patch core (`paths.ts`, `plan.ts`, `hashline.ts`, `patch.ts`, `apply-patch-core.ts`, `diagnostics.ts`); only `tool.ts` and `apply-patch.ts` depend on Pi.
 - `src/operations.ts` & `src/grep-core.ts`: Pi-independent read/write/edit I/O, Gate 1/2/3 enforcement, SHA-1 read baselines, path-serialized write locks, atomic temp-file replacement, and multi-encoding ripgrep core.
-- `src/mcp/server.ts` & `tools/pi-charset-mcp.mjs`: Zero-dependency same-core stdio MCP server (`pi-charset-mcp`) for Codex, Antigravity, Claude Code, and other MCP clients without Pi SDK runtime imports.
-- `src/grep.ts`, `src/edit-preview.ts`, `src/shell.ts`, `src/scaffold.ts`, `src/index.ts`: Pi host integration (`read`, `write`, `edit`, `apply_patch`, `grep`, optional `bash`/`powershell`, and `/charset*` commands).
-- `skills/charset-rules/` & `prompts/charset-setup.md`: Bundled Pi package skill and prompt template declared under `package.json` `"pi"`.
+- `src/mcp/server.ts` & `tools/enpin-mcp.mjs`: Zero-dependency same-core stdio MCP server (`enpin-mcp`) for Codex, Antigravity, Claude Code, and other MCP clients without Pi SDK runtime imports.
+- `src/grep.ts`, `src/edit-preview.ts`, `src/shell.ts`, `src/scaffold.ts`, `src/index.ts`: Pi host integration (`read`, `write`, `edit`, `apply_patch`, `grep`, optional `bash`/`powershell`, and `/enpin*` commands).
+- `skills/enpin-rules/` & `prompts/enpin-setup.md`: Bundled Pi package skill and prompt template declared under `package.json` `"pi"`.
 
 ## Core Invariants
 

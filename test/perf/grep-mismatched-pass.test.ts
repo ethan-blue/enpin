@@ -11,7 +11,7 @@ it.skipIf(!findRg())("rejects wrong-pass regex hits and preserves GBK context, l
   const root = mkdtempSync(join(tmpdir(), "grep-mixed-"));
   const benchmark = !!process.env.CHARSET_GREP_TIMINGS;
   try {
-    writeFileSync(join(root, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "UTF-8", autoCandidates: ["GB18030"], overrides: [
+    writeFileSync(join(root, ".enpin.json"), JSON.stringify({ sourceEncoding: "UTF-8", autoCandidates: ["GB18030"], overrides: [
       { pattern: "*.c", encoding: "GBK" },
     ] }));
     const source = "中文";

@@ -1,11 +1,22 @@
-# pi-charset
+# Enpin
 
-[![CI](https://github.com/ethan-blue/pi-charset/actions/workflows/ci.yml/badge.svg)](https://github.com/ethan-blue/pi-charset/actions/workflows/ci.yml)
-[![npm](https://img.shields.io/npm/v/pi-charset.svg)](https://www.npmjs.com/package/pi-charset)
+[![CI](https://github.com/ethan-blue/enpin/actions/workflows/ci.yml/badge.svg)](https://github.com/ethan-blue/enpin/actions/workflows/ci.yml)
+[Migration guide](docs/INSTALL.md)
 [![Node](https://img.shields.io/badge/node-%3E%3D22.19.0-brightgreen.svg)](./package.json)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](./LICENSE)
 
-Encoding-aware `read`, `write`, `edit`, and `grep` extension for [Pi](https://github.com/earendil-works) (`@earendil-works/pi-coding-agent`).
+Enpin provides a standalone MCP server and CLI for UTF-8 and legacy encodings. The Pi extension is optional.
+
+**Enpin is not yet published on npm.** Run these commands from the repository root. Existing users can continue using `pi-charset`.
+
+```sh
+npm ci
+npm run build
+node tools/enpin-cli.mjs setup --dry-run
+node tools/enpin-mcp.mjs --help
+```
+
+[Installation and migration](docs/INSTALL.md)
 
 English | [简体中文](./README.zh-CN.md)
 
@@ -13,15 +24,17 @@ English | [简体中文](./README.zh-CN.md)
 
 ## Overview
 
-`pi-charset` intercepts file I/O and search operations in Pi to handle repositories that mix `GBK`, `GB18030`, `Big5`, `Shift_JIS`, `EUC-KR`, `ISO-8859-1`, `UTF-16`, and `UTF-8` files within the same workspace. All byte classification and transcoding run in-process without external Python or `chardet` subprocesses.
+Enpin provides read, write, edit and search tools via MCP and Pi to handle repositories that mix `GBK`, `GB18030`, `Big5`, `Shift_JIS`, `EUC-KR`, `ISO-8859-1`, `UTF-16`, and `UTF-8` files within the same workspace. All byte classification and transcoding run in-process without external Python or `chardet` subprocesses.
 
 ## Working with a GBK Project
 
-For an existing GBK project, run `/charset-init --dry-run` (or `/charset-init embedded-c --dry-run`) inside Pi to review the suggested rules before generating `.pi-charset.json`. Keep `unmappable: "error"` and `verifyWrite: true`: characters that GBK cannot represent should stop a write rather than turn into `?`.
+For an existing GBK project, run `/enpin-init --dry-run` (or `/enpin-init embedded-c --dry-run`) inside Pi to review the suggested rules before generating `.enpin.json`. Keep `unmappable: "error"` and `verifyWrite: true`: characters that GBK cannot represent should stop a write rather than turn into `?`.
 
-Use Pi's `read`, `edit`, `apply_patch`, and `write` tools for source changes. By default (`"shellGuard": "block"` when `.pi-charset.json` applies, or automatically in zero-config non-UTF-8 directories), `pi-charset` also hooks Pi's `tool_call` event to block accidental shell bypasses (`python -c` file writes/`chardet`, `iconv`, `dos2unix`, `sed -i`, `perl -pi`, `node -e writeFile*`, PowerShell `Set-Content`/`Out-File`/`[IO.File]::WriteAll*`, and source redirects) before execution, steering the agent back to encoding-safe tools (set `"shellGuard": "warn"` or `"off"` to relax). After installation, run `/charset-status`, edit a small tracked file, and inspect the diff in your usual editor before wider use.
+Use Pi's `read`, `edit`, `apply_patch`, and `write` tools for source changes. By default (`"shellGuard": "block"` when `.enpin.json` applies, or automatically in zero-config non-UTF-8 directories), `enpin` also hooks Pi's `tool_call` event to block accidental shell bypasses (`python -c` file writes/`chardet`, `iconv`, `dos2unix`, `sed -i`, `perl -pi`, `node -e writeFile*`, PowerShell `Set-Content`/`Out-File`/`[IO.File]::WriteAll*`, and source redirects) before execution, steering the agent back to encoding-safe tools (set `"shellGuard": "warn"` or `"off"` to relax). After installation, run `/enpin-status`, edit a small tracked file, and inspect the diff in your usual editor before wider use. When the bundled in-process Rust N-API addon (`enpin-napi`) is present, Pi executes `read`, exact `edit`, `grep`, and their `/enpin-undo` directly inside `node.exe` through the unified Rust core (falling back to the persistent `enpin-mcp` child or TypeScript when `ENPIN_ENGINE=node` or `ENPIN_DISABLE_NAPI=1` is set). Checking `/enpin-status` does not spawn a child process.
 
 Byte detection is not proof of an encoding: GBK and GB18030 overlap, and some bytes also decode under other encodings. For a project that requires GBK, declare GBK explicitly instead of relying on inference, especially for new or ASCII-only files. This extension prevents new encoding damage; it cannot reconstruct text that was already saved as question marks or mojibake.
+
+For a one-off Pi search, set `bypassIndex: true` on `grep` (for example, `{ "pattern": "MOTOR_EDGE", "path": "src", "bypassIndex": true }`). When Rust is active, this scans the requested scope on disk without using or warming its index. Omit the option or use `false` to keep the existing route, especially for repeated searches. If Rust is unavailable, Pi still uses its usual fallback, which ignores this option.
 
 ## Architecture
 
@@ -39,7 +52,7 @@ Files are classified in memory in a fixed order:
 ### 2. Write Safety Gates
 
 - **Gate 1 (Unmappable Code Points)**: Checks every code point against the target encoding before writing. Default policy `error` aborts the write and lists unmappable characters with `U+XXXX` code points. Optional policies: `escape` (`\uXXXX`) and `drop-to-gb18030` (promotes GB-family writes to `GB18030`).
-- **Gate 2 (Pre-Write Round-Trip & Post-Write Read-Back)**: Verifies `decode(encode(text)) === text` in memory before touching disk, then reads back the written file to verify byte and text equality. If post-write verification fails, `pi-charset` reports the mismatch and preserves the on-disk file without rolling back to a stale backup.
+- **Gate 2 (Pre-Write Round-Trip & Post-Write Read-Back)**: Verifies `decode(encode(text)) === text` in memory before touching disk, then reads back the written file to verify byte and text equality. If post-write verification fails, `enpin` reports the mismatch and preserves the on-disk file without rolling back to a stale backup.
 - **Gate 3 (Unknown & Lossy Conversion Guard)**: Rejects writes to `BINARY` or `UNKNOWN` files, preserves existing `UTF-8` files by default (`protectUtf8: true`), and rejects writes when existing on-disk bytes cannot losslessly round-trip in the target encoding.
 
 ### Exact edit tool, token-efficient views & multi-file `apply_patch`
@@ -48,11 +61,11 @@ Files are classified in memory in a fixed order:
 
 ### Cross-family disambiguation
 
-Byte-exact round-trips do not separate CJK families: most Big5, Shift_JIS and EUC-KR text also decodes and re-encodes losslessly as GBK, as different characters. When several families round-trip the same bytes, the extension decodes a sample under each and picks the family whose text is plausible (common and frequent Han characters for Chinese, kana plus common kanji for Japanese, frequent Hangul for Korean). A thin margin marks the bytes `crossFamilyAmbiguous`: `read` shows the best guess with a warning, and `write` or `edit` refuses non-ASCII content with `AMBIGUOUS_ENCODING` until the path has a declared `encoding`. ASCII-only replacements are identical in every family and stay allowed. Declare `encoding` in `.pi-charset.json` to override the decision.
+Byte-exact round-trips do not separate CJK families: most Big5, Shift_JIS and EUC-KR text also decodes and re-encodes losslessly as GBK, as different characters. When several families round-trip the same bytes, the extension decodes a sample under each and picks the family whose text is plausible (common and frequent Han characters for Chinese, kana plus common kanji for Japanese, frequent Hangul for Korean). A thin margin marks the bytes `crossFamilyAmbiguous`: `read` shows the best guess with a warning, and `write` or `edit` refuses non-ASCII content with `AMBIGUOUS_ENCODING` until the path has a declared `encoding`. ASCII-only replacements are identical in every family and stay allowed. Declare `encoding` in `.enpin.json` to override the decision.
 
 ### Undo and git
 
-Every verified `write`, `edit`, and `apply_patch` operation is recorded in a bounded (32 MiB) session journal. Multi-file `apply_patch` commits share one batch ID: `/charset-undo` without arguments atomically pre-validates and reverts the entire latest patch batch (including `Update`, `Add`, `Delete`, and `Move`, restoring move sources before removing destinations), or the latest single-file `write`/`edit`. Use `/charset-undo list` to inspect entries, `/charset-undo b<batch>` for a specific batch, `/charset-undo #<id>` for an exact entry, or `/charset-undo <path>` for a single file. Any external modification, deletion, or newer session write on a target file refuses the undo with zero disk mutations, mirroring Aider's `/undo` safety guards. Set `"autoCommit": true` in `.pi-charset.json` to also commit each written file (or an entire `apply_patch` atomically) to git with a path-limited commit, so other staged work stays staged.
+The session journal records verified `write`, `edit`, and `apply_patch` operations. Without arguments, `/enpin-undo` selects the latest single-file entry or the recorded entries from its patch batch. Use `/enpin-undo list` to inspect entries, `/enpin-undo b<batch>` to select a batch, `/enpin-undo #<id>` to select one entry, or `/enpin-undo <path>` to select one file. Undo preflights all selected entries. If it detects a conflict in file presence, primary bytes, recorded identity, or a newer session write, it refuses before changing the selected files. It then restores or removes files one at a time, restoring a move’s source first when both entries are selected. A later error or cancellation can leave some entries already undone; inspect the affected paths and any remaining entries before retrying. Undo does not guarantee restoration of all metadata or Windows alternate data streams. With `"autoCommit": true`, the tool can make a separate path-limited Git commit without including unrelated staged work.
 
 ### 3. Line Endings & Baseline Conflict Detection
 
@@ -63,10 +76,10 @@ Every verified `write`, `edit`, and `apply_patch` operation is recorded in a bou
 
 ### 4. Zero-Config Self-Adaptive Mode & Sibling Inference
 
-`pi-charset` works out-of-the-box without requiring a `.pi-charset.json` file:
+`enpin` works out-of-the-box without requiring a `.enpin.json` file:
 - **Existing Files**: Automatically read in their byte-classified encoding (`GBK`, `GB18030`, `Big5`, `UTF-16`, `UTF-8`) and written back preserving their original encoding, line endings (`CRLF` or `LF`), and BOM.
-- **New & Pure-ASCII Files**: When no `.pi-charset.json` is present, `pi-charset` inspects sibling files in the same directory (matching extension group first, e.g. `.c`/`.h`) and inherits the dominant encoding and line-ending style (defaulting to `UTF-8` when siblings are UTF-8 or ASCII).
-- **Multi-Encoding Search (`grep`)**: The first ripgrep pass searches UTF-8 and detects UTF-16 by BOM. Regex patterns and non-ASCII literals also run a GB18030 pass in zero-config mode, or the configured candidate passes when `.pi-charset.json` is present. Matches are verified against each file's classified encoding and deduplicated by `file:line`. A hit on a pure-ASCII line is exact in every encoding, so it is shown without reading the file — including in text whose encoding cannot be determined.
+- **New & Pure-ASCII Files**: When no `.enpin.json` is present, `enpin` inspects sibling files in the same directory (matching extension group first, e.g. `.c`/`.h`) and inherits the dominant encoding and line-ending style (defaulting to `UTF-8` when siblings are UTF-8 or ASCII).
+- **Multi-Encoding Search (`grep`)**: The first ripgrep pass searches UTF-8 and detects UTF-16 by BOM. Regex patterns and non-ASCII literals also run a GB18030 pass in zero-config mode, or the configured candidate passes when `.enpin.json` is present. Matches are verified against each file's classified encoding and deduplicated by `file:line`. A hit on a pure-ASCII line is exact in every encoding, so it is shown without reading the file — including in text whose encoding cannot be determined.
 
 ## Quick Start
 
@@ -74,26 +87,26 @@ Every verified `write`, `edit`, and `apply_patch` operation is recorded in a bou
 
 ```bash
 # Install globally from npm (recommended; omit -l for global, add -l for project .pi/settings.json)
-pi install npm:pi-charset
+pi install npm:enpin
 
 # Upgrade to the latest release at any time
 pi update --extensions
 
 # Or install directly from Git
-pi install git:github.com/ethan-blue/pi-charset -l
+pi install git:github.com/ethan-blue/enpin -l
 ```
 
-### 2. Scaffold or Create `.pi-charset.json`
+### 2. Scaffold or Create `.enpin.json`
 
-Inside a Pi session, generate `.pi-charset.json` directly with `/charset-init` (auto-scan or preset template):
+Inside a Pi session, generate `.enpin.json` directly with `/enpin-init` (auto-scan or preset template):
 
 ```text
-/charset-scan                        # Read-only encoding & line-ending profile
-/charset-scan --damaged              # Check for pre-existing U+FFFD / mojibake files
-/charset-init --dry-run              # Preview auto-inferred config without writing disk
-/charset-init                        # Generate .pi-charset.json from project declarations & bytes
-/charset-init embedded-c             # Or scaffold from preset: embedded-c | legacy-java-web | mixed-repo | all-utf8
-/charset-setup                       # Prompt template: guided workspace audit + config preview
+/enpin-scan                        # Read-only encoding & line-ending profile
+/enpin-scan --damaged              # Check for pre-existing U+FFFD / mojibake files
+/enpin-init --dry-run              # Preview auto-inferred config without writing disk
+/enpin-init                        # Generate .enpin.json from project declarations & bytes
+/enpin-init embedded-c             # Or scaffold from preset: embedded-c | legacy-java-web | mixed-repo | all-utf8
+/enpin-setup                       # Prompt template: guided workspace audit + config preview
 ```
 
 Or run the standalone CLI scanner outside Pi:
@@ -103,7 +116,7 @@ node tools/scan-encoding.mjs /path/to/project --init --dry-run
 node tools/scan-encoding.mjs /path/to/project --init
 ```
 
-Or create `.pi-charset.json` manually in the project root (JSONC comments supported):
+Or create `.enpin.json` manually in the project root (JSONC comments supported):
 
 ```jsonc
 {
@@ -133,31 +146,33 @@ Or create `.pi-charset.json` manually in the project root (JSONC comments suppor
 
 ### 3. Diagnostics, Recovery & CI Gate
 
-**Zero-config works out of the box** — install once and edit normally (automatically detects GBK/GB18030/Big5/Shift_JIS/EUC-KR/EUC-JP/UTF-16/UTF-8, searches all CJK encodings, and inherits `.editorconfig` / `.gitattributes` / `pom.xml` / `CMakeLists.txt`). When you ever need help, remember just one command: `/charset`:
+**Zero-config works out of the box** — install once and edit normally (automatically detects GBK/GB18030/Big5/Shift_JIS/EUC-KR/EUC-JP/UTF-16/UTF-8, searches all CJK encodings, and inherits `.editorconfig` / `.gitattributes` / `pom.xml` / `CMakeLists.txt`). When you ever need help, remember just one command: `/enpin`:
 
 ```text
-/charset                                          # Instant health check ("everything OK" or exact next step)
-/charset fix [path]                               # Auto-normalize mixed CRLF/LF to majority style (preserves encoding; undoable)
-/charset setup                                    # Auto-generate .pi-charset.json from bytes + project hints
-/charset-undo [list|b<batch>|#<id>|<path>]        # Undo the latest write or whole apply_patch / fix batch
-/charset-explain <path>                           # Full decision trace (bytes, rule/override, BOM/EOL, project hints)
-/charset-convert <path> --to UTF-8 [--bom]        # Controlled Gate-1/2 transcoding without disabling shellGuard (undoable)
+/enpin                                          # Instant health check ("everything OK" or exact next step)
+/enpin fix [path]                               # Auto-normalize mixed CRLF/LF to majority style (preserves encoding; undoable)
+/enpin setup                                    # Auto-generate .enpin.json from bytes + project hints
+/enpin-undo [list|b<batch>|#<id>|<path>]        # Undo the latest write or whole apply_patch / fix batch
+/enpin-explain <path>                           # Full decision trace (bytes, rule/override, BOM/EOL, project hints)
+/enpin-convert <path> --to UTF-8 [--bom]        # Controlled Gate-1/2 transcoding without disabling shellGuard (undoable)
 ```
 
-Run in CI or Git pre-commit hooks (uses the same `.pi-charset.json` rules, plus IDE autocomplete via [schema/pi-charset.schema.json](./schema/pi-charset.schema.json)):
+Run in CI or Git pre-commit hooks (uses the same `.enpin.json` rules, plus IDE autocomplete via [schema/enpin.schema.json](./schema/enpin.schema.json)):
 
 ```bash
-npx pi-charset check --staged --strict-eol        # Fail CI/pre-commit on damaged bytes, mixed EOL, or encoding drift
-npx pi-charset install-hook --strict-eol          # Install managed Git pre-commit gate (worktree-safe)
-npx pi-charset mcp-config                         # Print Codex / Antigravity / Claude Code MCP config for pi-charset-mcp
-npx pi-charset hints                              # Show .editorconfig / .gitattributes / pom.xml / CMakeLists.txt hints
+npx enpin check --staged --strict-eol        # Fail CI/pre-commit on damaged bytes, mixed EOL, or encoding drift
+npx enpin install-hook --strict-eol          # Install managed Git pre-commit gate (worktree-safe)
+npx enpin mcp-config                         # Print Codex / Antigravity / Claude Code MCP config for enpin-mcp
+npx enpin hints                              # Show .editorconfig / .gitattributes / pom.xml / CMakeLists.txt hints
 ```
+
+`check --staged` reads repository `.gitattributes` and the nearest `.enpin.json` from the Git index, not the working tree. Stage a policy change to use it for the check. If no indexed enpin policy exists, use `--encoding` and `--eol` for a local policy. Local Git settings and attributes (such as `.git/info/attributes`) still apply.
 
 ## Scope & Boundaries
 
 | Entry Point | Handled | Notes |
 |---|---|---|
-| `read`, `write`, `edit`, `grep` tools | Yes | Works out-of-the-box in zero-config adaptive mode; customizable via optional `.pi-charset.json` |
+| `read`, `write`, `edit`, `grep` tools | Yes | Works out-of-the-box in zero-config adaptive mode; customizable via optional `.enpin.json` |
 | `bash`, `powershell` stdout/stderr | Optional | Disabled by default; enable via `transcodeBash: "auto"` |
 | Shell output redirection (`echo >`, `Set-Content`) | No | Bypasses file tools; use `write` or `edit` instead |
 | CLI startup `@file` arguments | No | Read by the host before extensions load |

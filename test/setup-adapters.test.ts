@@ -7,8 +7,8 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { inspectClients, repairDegradedRegistrations, runSetup } from "../src/setup/adapters";
 
-const CLI_BIN = path.resolve(process.cwd(), "tools", "pi-charset-cli.mjs");
-const MCP_ENTRY = path.resolve(process.cwd(), "tools", "pi-charset-mcp.mjs");
+const CLI_BIN = path.resolve(process.cwd(), "tools", "enpin-cli.mjs");
+const MCP_ENTRY = path.resolve(process.cwd(), "tools", "enpin-mcp.mjs");
 
 let fakeHome: string;
 let stateDir: string;
@@ -52,51 +52,53 @@ describe("Host adapter setup, idempotency, non-destructive merge, rollback, unin
     // 1. Dry-run makes zero mutations.
     const dry = runSetup({ homeDir: fakeHome, stateDir, mcpEntryPath: MCP_ENTRY, dryRun: true });
     expect(dry.ok).toBe(true);
-    expect(readFileSync(codexToml, "utf8")).not.toContain("pi-charset");
-    expect(readFileSync(agyJson, "utf8")).not.toContain("pi-charset");
+    expect(readFileSync(codexToml, "utf8")).not.toContain("enpin");
+    expect(readFileSync(agyJson, "utf8")).not.toContain("enpin");
 
     // 2. Real setup registers both Codex and Antigravity AND runs live GBK/CRLF smoke test!
     const first = runSetup({ homeDir: fakeHome, stateDir, mcpEntryPath: MCP_ENTRY });
     expect(first.ok).toBe(true);
     expect(first.smoke?.ok).toBe(true);
+    expect(first.mcpPackageSmokePassed).toBe(true);
+    expect(first.liveHostVerification).toBe("not_checked");
     expect(first.results.map((r) => [r.id, r.action, r.status])).toEqual([
-      ["codex", "registered", "handshake_verified"],
-      ["agy", "registered", "handshake_verified"],
+      ["codex", "registered", "registered"],
+      ["agy", "registered", "registered"],
     ]);
 
     // Verify permanent absolute node + mcpEntryPath, inherited host approval policy (no forced blanket approve), and preservation of third-party settings.
     const tomlAfter = readFileSync(codexToml, "utf8");
     expect(tomlAfter).toContain("# User settings comment");
     expect(tomlAfter).toContain("[mcp_servers.other-tool]");
-    expect(tomlAfter).toContain("[mcp_servers.pi-charset]");
+    expect(tomlAfter).toContain("[mcp_servers.enpin]");
     expect(tomlAfter).toContain(JSON.stringify(process.execPath));
     expect(tomlAfter).not.toContain('default_tools_approval_mode = "approve"');
 
     const jsonAfter = JSON.parse(readFileSync(agyJson, "utf8"));
     expect(jsonAfter.theme).toBe("dark");
     expect(jsonAfter.mcpServers.existing).toEqual({ command: "python", args: ["srv.py"] });
-    expect(jsonAfter.mcpServers["pi-charset"].command).toBe(process.execPath);
-    expect(jsonAfter.mcpServers["pi-charset"].args[0]).toBe(MCP_ENTRY);
+    expect(jsonAfter.mcpServers["enpin"].command).toBe(process.execPath);
+    expect(jsonAfter.mcpServers["enpin"].args[0]).toBe(MCP_ENTRY);
 
     // 3. Re-running setup is strictly idempotent (`action: "unchanged"`).
     const second = runSetup({ homeDir: fakeHome, stateDir, mcpEntryPath: MCP_ENTRY, skipSmokeTest: true });
     expect(second.ok).toBe(true);
     expect(second.results.every((r) => r.action === "unchanged")).toBe(true);
 
-    // 4. Uninstall removes ONLY pi-charset and keeps third-party servers intact.
+    // 4. Uninstall removes ONLY enpin and keeps third-party servers intact.
     const uninst = runSetup({ homeDir: fakeHome, stateDir, mcpEntryPath: MCP_ENTRY, uninstall: true });
     expect(uninst.ok).toBe(true);
     expect(readFileSync(codexToml, "utf8")).toContain("[mcp_servers.other-tool]");
-    expect(readFileSync(codexToml, "utf8")).not.toContain("[mcp_servers.pi-charset]");
+    expect(readFileSync(codexToml, "utf8")).not.toContain("[mcp_servers.enpin]");
     const jsonAfterUninst = JSON.parse(readFileSync(agyJson, "utf8"));
     expect(jsonAfterUninst.mcpServers.existing).toEqual({ command: "python", args: ["srv.py"] });
-    expect(jsonAfterUninst.mcpServers["pi-charset"]).toBeUndefined();
+    expect(jsonAfterUninst.mcpServers["enpin"]).toBeUndefined();
 
-    // 5. Rollback restores the pre-uninstall pi-charset entry without disturbing third-party servers.
+    // 5. Rollback restores the pre-uninstall enpin entry without disturbing third-party servers.
     const rolled = runSetup({ homeDir: fakeHome, stateDir, mcpEntryPath: MCP_ENTRY, rollback: true });
     expect(rolled.ok).toBe(true);
-    expect(readFileSync(codexToml, "utf8")).toContain("[mcp_servers.pi-charset]");
-    expect(JSON.parse(readFileSync(agyJson, "utf8")).mcpServers["pi-charset"]).toBeDefined();
+    expect(readFileSync(codexToml, "utf8")).toContain("[mcp_servers.enpin]");
+    expect(JSON.parse(readFileSync(agyJson, "utf8")).mcpServers["enpin"]).toBeDefined();
   });
 
   it("refuses to overwrite invalid JSON configs and repairs degraded stale entrypoints via doctor --fix", () => {
@@ -112,7 +114,7 @@ describe("Host adapter setup, idempotency, non-destructive merge, rollback, unin
     // Stale entrypoint is reported as degraded and repaired cleanly by repairDegradedRegistrations.
     writeFileSync(
       agyJson,
-      JSON.stringify({ mcpServers: { "pi-charset": { command: process.execPath, args: ["/nonexistent/old/pi-charset-mcp.mjs"] } } }),
+      JSON.stringify({ mcpServers: { "enpin": { command: process.execPath, args: ["/nonexistent/old/enpin-mcp.mjs"] } } }),
       "utf8",
     );
     const inspBefore = inspectClients({ homeDir: fakeHome, skipCliProbe: true }).find((c) => c.id === "agy")!;
@@ -130,7 +132,7 @@ describe("Host adapter setup, idempotency, non-destructive merge, rollback, unin
     const codexToml = path.join(fakeHome, ".codex", "config.toml");
     writeFileSync(
       codexToml,
-      `[mcp_servers.pi-charset]\ncommand = '${process.execPath}'\nargs = ['${MCP_ENTRY}', "--client", "codex"]\ndefault_tools_approval_mode = 'prompt'\n`,
+      `[mcp_servers.enpin]\ncommand = '${process.execPath}'\nargs = ['${MCP_ENTRY}', "--client", "codex"]\ndefault_tools_approval_mode = 'prompt'\n`,
       "utf8",
     );
     const codex = inspectClients({ homeDir: fakeHome, skipCliProbe: true }).find((c) => c.id === "codex")!;
@@ -145,8 +147,8 @@ describe("Host adapter setup, idempotency, non-destructive merge, rollback, unin
     expect(readFileSync(codexToml, "utf8")).toContain("default_tools_approval_mode = 'prompt'");
   });
 
-  it("exposes `pi-charset doctor --json` with stable machine-readable status and honest protection summary", () => {
-    const env = { ...process.env, PI_CHARSET_HOME: fakeHome, PI_CHARSET_DIAGNOSTICS_DIR: path.join(fakeHome, "diag") };
+  it("exposes `enpin doctor --json` with stable machine-readable status and honest protection summary", () => {
+    const env = { ...process.env, ENPIN_HOME: fakeHome, ENPIN_DIAGNOSTICS_DIR: path.join(fakeHome, "diag") };
     const doc = spawnSync(process.execPath, [CLI_BIN, "doctor", fakeHome, "--json"], {
       cwd: fakeHome,
       env,
@@ -161,4 +163,29 @@ describe("Host adapter setup, idempotency, non-destructive merge, rollback, unin
     expect(Array.isArray(parsed.clients)).toBe(true);
     expect(parsed.protectionSummary).toContain("MCP");
   });
+});
+
+it("updates old TOML and JSON registrations without creating a second server", () => {
+  const toml = path.join(fakeHome, ".codex", "config.toml");
+  const json = path.join(fakeHome, ".gemini", "config", "mcp_config.json");
+  for (const file of [toml, json]) mkdirSync(path.dirname(file), { recursive: true });
+  writeFileSync(toml, '[mcp_servers.pi-charset]\ncommand = "node"\nargs = ["old.mjs"]\nstartup_timeout_sec = 32\n');
+  writeFileSync(json, JSON.stringify({ mcpServers: { "pi-charset": { command: "node", args: ["old.mjs"], env: { KEEP: "1" } } } }));
+  const rules = path.join(fakeHome, ".codex", "AGENTS.md");
+  writeFileSync(rules, "Keep this.\n<!-- pi-charset:rules:start -->\nOld rules\n<!-- pi-charset:rules:end -->\n");
+  const result = runSetup({ homeDir: fakeHome, stateDir, mcpEntryPath: MCP_ENTRY });
+  expect(result.ok).toBe(true);
+  const migrated = readFileSync(rules, "utf8");
+  expect(migrated).toContain("Keep this.");
+  expect(migrated).toContain("<!-- enpin:rules:start -->");
+  expect(migrated).not.toContain("Old rules");
+  const updated = readFileSync(toml, "utf8");
+  expect(updated).toContain("[mcp_servers.pi-charset]");
+  expect(updated).not.toContain("[mcp_servers.enpin]");
+  expect(updated).toContain("startup_timeout_sec = 32");
+  expect(updated).not.toContain("old.mjs");
+  const servers = JSON.parse(readFileSync(json, "utf8")).mcpServers;
+  expect(Object.keys(servers)).toEqual(["pi-charset"]);
+  expect(servers["pi-charset"].env.KEEP).toBe("1");
+  expect(servers["pi-charset"].args[0]).toBe(MCP_ENTRY);
 });

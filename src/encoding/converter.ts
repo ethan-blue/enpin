@@ -147,6 +147,12 @@ export function decodeToUtf8(buffer: Buffer, encoding: string): string {
   return iconv.decode(buffer, encoding);
 }
 
+/** Decode a text body whose outer BOM (if any) has already been separated. */
+export function decodeTextBody(buffer: Buffer, encoding: string): string {
+  if (encoding === "UTF-8") return buffer.toString("utf8");
+  return fastDecodeDbcs(buffer, encoding) ?? iconv.decode(buffer, encoding, { stripBOM: false });
+}
+
 export function encodeFromUtf8(text: string, encoding: string): Buffer {
   if (encoding === "UTF-8") return Buffer.from(text, "utf8");
   const fast = fastEncodeDbcs(text, encoding);

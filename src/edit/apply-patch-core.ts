@@ -1,5 +1,6 @@
-// Pure, Pi-independent multi-file `apply_patch` engine shared by Pi's apply_patch tool and pi-charset-mcp.
+// Pure, Pi-independent multi-file `apply_patch` engine shared by Pi's apply_patch tool and enpin-mcp.
 // Enforces all-or-nothing pre-flight validation before any disk mutation and acquires path locks in sorted order.
+import { requirePlainStreams } from "../windows-streams";
 import { lstat, mkdir, readFile, unlink } from "node:fs/promises";
 import * as path from "node:path";
 import {
@@ -168,6 +169,7 @@ export async function executeApplyPatch(
           staged.push({ kind: "add", displayPath: op.path, absPath, key, prepared });
         } else if (op.type === "delete") {
           const snapshot = await loadSnapshot(absPath, scope, expectedVer, opts?.callerId);
+          requirePlainStreams(snapshot.absPath);
           staged.push({ kind: "delete", displayPath: op.path, absPath: snapshot.absPath, snapshot });
         } else if (destAbsPath) {
           const destKey = await canonicalKey(destAbsPath);
@@ -177,6 +179,7 @@ export async function executeApplyPatch(
           }
           await assertPathAbsent(destAbsPath, destExpectedVer === "absent");
           const prepared = await prepareEditWithPlan(absPath, plannerForPatchOp(op), scope, expectedVer, opts?.callerId);
+          requirePlainStreams(prepared.snapshot.absPath);
           const diff = formatDiff(op.moveTo!, prepared.plan);
           staged.push({
             kind: "move", displayPath: op.path, moveToDisplay: op.moveTo!,
@@ -185,6 +188,7 @@ export async function executeApplyPatch(
           });
         } else {
           const prepared = await prepareEditWithPlan(absPath, plannerForPatchOp(op), scope, expectedVer, opts?.callerId);
+          if (prepared.plan.changed) requirePlainStreams(prepared.snapshot.absPath);
           const diff = formatDiff(op.path, prepared.plan);
           staged.push({ kind: "update", displayPath: op.path, absPath: prepared.snapshot.absPath, prepared, diff, isHashline: !!op.hashlines });
         }
@@ -309,7 +313,7 @@ export async function executeApplyPatch(
             ? error.toFaultMetadata().code
             : "WRITE_FAILED";
         throw new CharsetFault(
-          `Partial commit (${committedLabels.length} completed: ${committedLabels.join(", ")}; use /charset-undo b${batchId} to revert): ${baseMsg}`,
+          `Partial commit (${committedLabels.length} completed: ${committedLabels.join(", ")}; use /enpin-undo b${batchId} to revert): ${baseMsg}`,
           {
             code: faultCode,
             category: faultCode === "CANCELLED" || faultCode === "STALE_VERSION" || faultCode === "STALE_READ" ? "conflict" : "io",

@@ -1,4 +1,4 @@
-// Cooperative same-user cross-process file lock for pi-charset write/edit/patch/maintenance/undo critical sections.
+// Cooperative same-user cross-process file lock for enpin write/edit/patch/maintenance/undo critical sections.
 // - Resolves deepest existing ancestor via realpath so directory aliases share one canonical lock key even for new files.
 // - Acquires multi-file locks in strict sorted canonical-key order; rejects recursive and out-of-order nesting loudly.
 // - Uses an atomic exclusive single-file `wx` claim at the exact v0.1.11 `<root>/<hash>.lock` path so legacy directory
@@ -8,10 +8,110 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomBytes } from "node:crypto";
 import { lstat, mkdir, open, readFile, realpath, unlink } from "node:fs/promises";
+import { createRequire } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import { CharsetFault } from "./faults";
 import { normalizePathKey } from "./path-key";
+
+interface WinKernelMutexApi {
+  createMutexW(sa: null, initialOwner: number, name: string): number | bigint;
+  waitForSingleObject(handle: number | bigint, ms: number): number;
+  releaseMutex(handle: number | bigint): number;
+  closeHandle(handle: number | bigint): number;
+}
+
+let cachedWinMutexApi: WinKernelMutexApi | null | undefined;
+
+function loadWinKernelMutexApi(): WinKernelMutexApi | null {
+  if (process.platform !== "win32") return null;
+  if (cachedWinMutexApi !== undefined) return cachedWinMutexApi;
+  try {
+    const ffi = createRequire(import.meta.url)("koffi");
+    const kernel = ffi.load("kernel32.dll");
+    cachedWinMutexApi = {
+      createMutexW: kernel.func("intptr_t __stdcall CreateMutexW(void *, int, str16)"),
+      waitForSingleObject: kernel.func("uint32_t __stdcall WaitForSingleObject(intptr_t, uint32_t)"),
+      releaseMutex: kernel.func("int __stdcall ReleaseMutex(intptr_t)"),
+      closeHandle: kernel.func("int __stdcall CloseHandle(intptr_t)"),
+    };
+  } catch {
+    cachedWinMutexApi = null;
+  }
+  return cachedWinMutexApi;
+}
+
+function kernelMutexNameForKey(root: string, canonicalKey: string): string {
+  const rootHash = sha256Hex(normalizePathKey(root)).slice(0, 16);
+  const keyHash = sha256Hex(canonicalKey).slice(0, 32);
+  return `Local\\pi-charset-lock-v2-${rootHash}-${keyHash}`;
+}
+
+async function acquireWinKernelMutex(
+  root: string,
+  canonicalKey: string,
+  deadline: number,
+  timeoutMs: number,
+  claimBasename: string,
+  signal?: AbortSignal,
+): Promise<number | bigint | null> {
+  const api = loadWinKernelMutexApi();
+  if (!api) return null;
+  const h = api.createMutexW(null, 0, kernelMutexNameForKey(root, canonicalKey));
+  if (!h || h === 0 || h === 0n) return null;
+  let backoff = 2;
+  for (;;) {
+    if (signal?.aborted) {
+      api.closeHandle(h);
+      throw new CharsetFault("[CANCELLED; not_applied] Operation cancelled while waiting for cooperative file lock.", {
+        code: "CANCELLED",
+        category: "conflict",
+        phase: "validate",
+        outcome: "not_applied",
+        retryable: false,
+        actionHint: "Retry the operation if it should still be applied.",
+      });
+    }
+    // Non-blocking poll (0ms) so the Node event loop stays responsive and honors AbortSignal.
+    const wait = api.waitForSingleObject(h, 0);
+    if (wait === 0 /* WAIT_OBJECT_0 */ || wait === 0x80 /* WAIT_ABANDONED */) {
+      return h;
+    }
+    if (wait !== 0x102 /* WAIT_TIMEOUT */) {
+      api.closeHandle(h);
+      return null;
+    }
+    if (Date.now() >= deadline) {
+      api.closeHandle(h);
+      throw new CharsetFault(
+        `[LOCK_BUSY; not_applied] Timed out after ${timeoutMs}ms waiting for cooperative lock (${claimBasename}). ` +
+          `Another enpin process may be writing.`,
+        {
+          code: "LOCK_BUSY",
+          category: "conflict",
+          phase: "validate",
+          outcome: "not_applied",
+          retryable: true,
+          actionHint: "Retry shortly once the concurrent enpin writer completes.",
+        },
+      );
+    }
+    const waitMs = Math.min(backoff, Math.max(1, deadline - Date.now()));
+    await sleep(waitMs);
+    backoff = Math.min(40, Math.round(backoff * 1.6));
+  }
+}
+
+function releaseWinKernelMutex(handle: number | bigint | null | undefined): void {
+  if (!handle || handle === 0 || handle === 0n) return;
+  const api = loadWinKernelMutexApi();
+  if (!api) return;
+  try {
+    api.releaseMutex(handle);
+  } finally {
+    api.closeHandle(handle);
+  }
+}
 
 const DEFAULT_LOCK_TIMEOUT_MS = 10_000;
 const inProcessQueues = new Map<string, Promise<void>>();
@@ -26,14 +126,14 @@ function sha256Hex(input: string): string {
 
 function getLockTimeoutMs(override?: number): number {
   if (typeof override === "number" && Number.isFinite(override) && override > 0) return override;
-  const envVal = Number(process.env.PI_CHARSET_LOCK_TIMEOUT_MS);
+  const envVal = Number((process.env.ENPIN_LOCK_TIMEOUT_MS ?? process.env.PI_CHARSET_LOCK_TIMEOUT_MS));
   if (Number.isFinite(envVal) && envVal > 0) return envVal;
   return DEFAULT_LOCK_TIMEOUT_MS;
 }
 
 export function getCrossProcessLockRoot(): string {
-  if (process.env.PI_CHARSET_LOCK_DIR && process.env.PI_CHARSET_LOCK_DIR.trim()) {
-    return path.resolve(process.env.PI_CHARSET_LOCK_DIR.trim());
+  if ((process.env.ENPIN_LOCK_DIR ?? process.env.PI_CHARSET_LOCK_DIR) && (process.env.ENPIN_LOCK_DIR ?? process.env.PI_CHARSET_LOCK_DIR)!.trim()) {
+    return path.resolve((process.env.ENPIN_LOCK_DIR ?? process.env.PI_CHARSET_LOCK_DIR)!.trim());
   }
   let userTag = "user";
   try {
@@ -90,6 +190,7 @@ interface HeldOsLock {
   readonly pin?: import("node:fs/promises").FileHandle;
   readonly dev: bigint;
   readonly ino: bigint;
+  readonly kernelMutex?: number | bigint | null;
 }
 
 function validateTrustedLockRoot(root: string, st: import("node:fs").BigIntStats): void {
@@ -100,7 +201,7 @@ function validateTrustedLockRoot(root: string, st: import("node:fs").BigIntStats
       phase: "validate",
       outcome: "not_applied",
       retryable: false,
-      actionHint: "Verify PI_CHARSET_LOCK_DIR / temp lock root is a private directory owned by the current user.",
+      actionHint: "Verify ENPIN_LOCK_DIR / temp lock root is a private directory owned by the current user.",
     });
   }
   if (process.platform !== "win32") {
@@ -162,8 +263,18 @@ async function acquireOsLockClaim(
   const token = pinIdentity ? createHash("sha256").update(`${process.pid}:${PROCESS_NONCE}:${canonicalKey}`).digest("hex").slice(0, 24) : randomBytes(12).toString("hex");
   const timeoutMs = getLockTimeoutMs(timeoutMsOverride);
   const deadline = Date.now() + timeoutMs;
+  // The disk claim remains mandatory for clients without the Windows mutex API.
+  const kernelMutex = await acquireWinKernelMutex(
+    root,
+    canonicalKey,
+    deadline,
+    timeoutMs,
+    path.basename(claimPath),
+    signal,
+  );
   let backoff = 2;
 
+  try {
   for (;;) {
     if (signal?.aborted) {
       throw new CharsetFault("[CANCELLED; not_applied] Operation cancelled while waiting for cooperative file lock.", {
@@ -178,7 +289,7 @@ async function acquireOsLockClaim(
     try {
       // Single atomic exclusive file claim at `<root>/<hash>.lock` mutually excludes both new `wx` claims
       // and legacy v0.1.11 `mkdir` claims at the exact same directory entry.
-      const fh = await open(claimPath, "wx", 0o600);
+      const fh = await open(claimPath, pinIdentity && process.platform === "win32" ? "wx+" : "wx", 0o600);
       const record: LockOwnerRecord = { pid: process.pid, token, createdAt: PROCESS_EPOCH_MS };
       const ownerBytes = Buffer.from(JSON.stringify(record), "utf8");
       let dev = 0n;
@@ -200,9 +311,9 @@ async function acquireOsLockClaim(
         await fh.close();
         throw initErr;
       }
-      if (pinIdentity) return { claimPath, ownerBytes, dev, ino, pin: fh };
+      if (pinIdentity) return { claimPath, ownerBytes, dev, ino, pin: fh, kernelMutex };
       await fh.close();
-      return { claimPath, ownerBytes, dev, ino };
+      return { claimPath, ownerBytes, dev, ino, kernelMutex };
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
       if (code === "ENOENT") {
@@ -220,7 +331,7 @@ async function acquireOsLockClaim(
       if (Date.now() >= deadline) {
         throw new CharsetFault(
           `[LOCK_BUSY; not_applied] Timed out after ${timeoutMs}ms waiting for cooperative lock (${path.basename(claimPath)}). ` +
-            `Another pi-charset process may be writing, or a crashed process left a stale lock claim. Verify no active writer before removing ${claimPath}.`,
+            `Another enpin process may be writing, or a crashed process left a stale lock claim. Verify no active writer before removing ${claimPath}.`,
           {
             code: "LOCK_BUSY",
             category: "conflict",
@@ -237,9 +348,24 @@ async function acquireOsLockClaim(
       backoff = Math.min(40, Math.round(backoff * 1.6));
     }
   }
+  } catch (err) {
+    releaseWinKernelMutex(kernelMutex);
+    throw err;
+  }
 }
 
 async function releaseOsLockClaim(held: HeldOsLock): Promise<void> {
+  // Read through the pinned claim before checking that its name still refers to it.
+  // One extra byte detects appended data without allocating for an untrusted size.
+  if (held.pin && process.platform === "win32") {
+    const probe = Buffer.allocUnsafe(held.ownerBytes.length + 1);
+    try {
+      const { bytesRead } = await held.pin.read(probe, 0, probe.length, 0);
+      if (bytesRead !== held.ownerBytes.length || !probe.subarray(0, bytesRead).equals(held.ownerBytes)) return;
+    } catch {
+      return;
+    }
+  }
   let st: import("node:fs").BigIntStats;
   try {
     st = await lstat(held.claimPath, { bigint: true });
@@ -260,17 +386,15 @@ async function releaseOsLockClaim(held: HeldOsLock): Promise<void> {
     );
   }
   // Cooperating writers leave active claims in place throughout this check and unlink.
-  if (!st.isFile() || st.isSymbolicLink() || st.dev !== held.dev || st.ino !== held.ino || held.ino === 0n) {
+  if (!st.isFile() || st.isSymbolicLink() || st.dev !== held.dev || st.ino !== held.ino || st.size !== BigInt(held.ownerBytes.length) || held.ino === 0n) {
     return;
   }
-  let raw: Buffer;
-  try {
-    raw = await readFile(held.claimPath);
-  } catch {
-    return;
-  }
-  if (Buffer.compare(raw, held.ownerBytes) !== 0) {
-    return;
+  if (!held.pin || process.platform !== "win32") {
+    try {
+      if (!(await readFile(held.claimPath)).equals(held.ownerBytes)) return;
+    } catch {
+      return;
+    }
   }
   try {
     await unlink(held.claimPath);
@@ -380,7 +504,11 @@ export async function withCooperativeFileLocks<T>(
       } catch (releaseErr) {
         if (!hasCallbackErr) throw releaseErr;
       } finally {
-        await held.pin?.close();
+        try {
+          await held.pin?.close();
+        } finally {
+          releaseWinKernelMutex(held.kernelMutex);
+        }
       }
       if (hasCallbackErr) throw callbackErr;
       return result;

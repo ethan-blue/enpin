@@ -21,7 +21,7 @@ The matrix below maps expected behavior to test suites; it is not a live CI repo
 |---|---|---|---|
 | A-01 | Read GBK Chinese source files | PASS | `test/acceptance.test.ts` (with full-tree SHA-256 verification) |
 | A-02 | Edit GBK Chinese and numeric literals preserving encoding and `CRLF` | PASS | `test/acceptance.test.ts`, `test/host-integration.test.ts` |
-| A-03 | Zero-config self-adaptive read/write/sibling inference without `.pi-charset.json` | PASS | `test/zero-config.test.ts`, `test/operations.test.ts` |
+| A-03 | Zero-config self-adaptive read/write/sibling inference without `.enpin.json` | PASS | `test/zero-config.test.ts`, `test/operations.test.ts` |
 | A-04 | Preserve single BOM when editing UTF-8 BOM files | PASS | `test/acceptance.test.ts`, `test/roundtrip.test.ts` |
 | A-05 | Write pure-ASCII files as GBK when Chinese characters are first added | PASS | `test/acceptance.test.ts`, `test/roundtrip.test.ts` |
 | A-06 | Apply `newFileLineEnding` (`GBK + CRLF`) to new `.c`/`.h` files; write new docs as `UTF-8` | PASS | `test/acceptance.test.ts`, `test/operations.test.ts` |
@@ -33,7 +33,7 @@ The matrix below maps expected behavior to test suites; it is not a live CI repo
 | A-12 | Search Chinese keywords across mixed GBK and UTF-8 files without duplicate hits | PASS | `test/grep.test.ts`, `test/acceptance.test.ts`, `test/perf/grep-scale.test.ts` |
 | A-13 | Support `glob`, `literal`, `ignoreCase`, `context`, `limit`, and `AbortSignal` in `grep` | PASS | `test/grep.test.ts`, `test/perf/grep-scale.test.ts` |
 | A-14 | Exclude `.git`, `.svn`, `.hg`, and `node_modules` from search results | PASS | `test/grep.test.ts`, `test/acceptance.test.ts` |
-| A-15 | Emit warning and apply safe defaults when `.pi-charset.json` contains malformed JSON | PASS | `test/acceptance.test.ts`, `test/resolve.test.ts` |
+| A-15 | Emit warning and apply safe defaults when `.enpin.json` contains malformed JSON | PASS | `test/acceptance.test.ts`, `test/resolve.test.ts` |
 | A-16 | Detect external file modification or deletion via SHA-1 read baseline and reject stale writes | PASS | `test/acceptance.test.ts`, `test/operations.test.ts`, `test/regressions.test.ts` |
 | A-17 | Preserve on-disk file state without rollback when post-write verification detects conflict | PASS | `test/gates.test.ts`, `test/regressions.test.ts` |
 | A-18 | Report write errors on read-only or locked files and clean up temporary `.tmp` files | PASS | `test/acceptance.test.ts`, `test/gates.test.ts` |
@@ -50,13 +50,13 @@ The matrix below maps expected behavior to test suites; it is not a live CI repo
 | A-29 | Recheck identity and bytes before replacement and read back afterwards; report `TEMP_WRITE_FAILED`, `VERIFY_FAILED` and `COMMIT_UNKNOWN` with commit state and never roll back | PASS | `test/edit-transaction.test.ts`, `test/edit-win-lock.test.ts` |
 | A-30 | Reject symbolic links, hard links and read-only targets for `edit` and `write` with original bytes intact | PASS | `test/edit-transaction.test.ts`, `test/regressions.test.ts` |
 | A-31 | Return bounded diagnostics from actual source within 4 KiB, including JSON-escaped text | PASS | `test/edit-plan.test.ts` |
-| A-32 | Compare native `edit` and pi-charset on model-driven tasks over a mixed-encoding corpus | PASS | `test/eval/` harness and raw records; results in [`MODEL-EVAL.md`](MODEL-EVAL.md) |
+| A-32 | Compare native `edit` and enpin on model-driven tasks over a mixed-encoding corpus | PASS | `test/eval/` harness and raw records; results in [`MODEL-EVAL.md`](MODEL-EVAL.md) |
 | A-33 | In zero-config mode, undecodable bytes stay `unknown`: `read` reports the UNKNOWN notice and both `edit` and `write` refuse | PASS | `test/zero-config.test.ts` |
 | A-34 | Sibling inference gives the same encoding and line ending as the exhaustive candidate list, is cached per directory, and is recomputed when a sibling changes | PASS | `test/zero-config.test.ts` |
 | A-35 | Show a pure-ASCII hit line without reading the file, also in undecodable text; never surface binary files | PASS | `test/grep.test.ts` |
 | A-36 | Tell CJK families apart by the decoded text: Big5, GBK, Shift_JIS, EUC-JP and EUC-KR files are read in their own encoding in zero-config mode, including short comments and files with mixed scripts | PASS | `test/family.test.ts`, `test/classify.test.ts` |
 | A-37 | Mark bytes with no script evidence `crossFamilyAmbiguous`: warn on read, refuse non-ASCII `write`/`edit` with `AMBIGUOUS_ENCODING`, allow ASCII replacements, honour a declared `encoding` | PASS | `test/family.test.ts` |
-| A-38 | Journal every verified write and undo it with `/charset-undo`, restoring the exact prior bytes, removing created files, refusing when the file changed or disappeared, and keeping the observed version in step | PASS | `test/undo.test.ts`, command registration in `test/host-integration.test.ts` |
+| A-38 | Journal every verified write and undo it with `/enpin-undo`, restoring the exact prior bytes, removing created files, refusing when the file changed or disappeared, and keeping the observed version in step | PASS | `test/undo.test.ts`, command registration in `test/host-integration.test.ts` |
 | A-39 | With `autoCommit`, commit only the written file to git and leave other staged work staged; a failed commit becomes a note, never a write failure | PASS | `test/undo.test.ts` |
 
 ## 2. Test Suite Breakdown
@@ -66,7 +66,7 @@ The matrix below maps expected behavior to test suites; it is not a live CI repo
 | `test/classify.test.ts` | 16 fixture classifications, UTF-8 priority, single-byte exclusion, 1MB classification latency & cache |
 | `test/converter.test.ts` | Encoding alias normalization, GB-family detection, unmappable code point detection & `\uXXXX` escaping |
 | `test/regressions.test.ts` | GBK question marks and emoji; UTF-8/UTF-16 line endings and BOM; external deletion and pre-rename conflicts; platform path keys; unsupported shell encodings; Rust regex; POSIX mode/symlink checks (platform-conditional) |
-| `test/config.test.ts` | `.pi-charset.json` nearest-directory lookup, override specificity scoring & validation |
+| `test/config.test.ts` | `.enpin.json` nearest-directory lookup, override specificity scoring & validation |
 | `test/resolve.test.ts` | Read/write decision matrix, `writeIntent` resolution, UTF-8 protection, BOM rules, config hot-reload |
 | `test/gates.test.ts` | Gate 1 (`error`/`escape`/`drop-to-gb18030`), Gate 2 (read-back verification preserving disk state), Gate 3 |
 | `test/roundtrip.test.ts` | Byte-exact `read -> write` round-trip across 12 encodings, ASCII-to-GBK writes, `CRLF` idempotency |
@@ -83,7 +83,7 @@ The matrix below maps expected behavior to test suites; it is not a live CI repo
 | `test/zero-config.test.ts` | Zero-config self-adaptive read, write, edit, and same-directory sibling inference |
 | `test/scan-init.test.ts` | `tools/scan-encoding.mjs` CLI validation, `--init` declaration extraction, narrowest encoding selection, `--damaged` |
 | `test/concurrency.test.ts` | 20-way concurrent single-file writes and multi-file concurrent writes |
-| `test/host-integration.test.ts` | Extension registration, `/charset-status` + `/charset-init` + `/charset-scan` scaffolding commands, and `discoverAndLoadExtensions` loader test |
+| `test/host-integration.test.ts` | Extension registration, `/enpin-status` + `/enpin-init` + `/enpin-scan` scaffolding commands, and `discoverAndLoadExtensions` loader test |
 | `test/perf/io-latency.test.ts` | 300x 8.7KB GBK read/write loop and 1MB file read/write latency |
 | `test/perf/grep-scale.test.ts` | 2,000-file mixed GBK/UTF-8 search and `AbortSignal` cancellation latency |
 | `test/perf/grep-mismatched-pass.test.ts`, `test/perf/search-tree.test.ts` | Wrong-pass regex rejection with GBK context and line numbers, child-process teardown, opt-in timing probes |
@@ -95,4 +95,4 @@ The matrix below maps expected behavior to test suites; it is not a live CI repo
 | `test/family.test.ts` | Cross-family disambiguation for all five CJK families, ambiguity refusal and ASCII allowance, declared override, sibling inference by family, Big5 edit round trip |
 | `test/undo.test.ts` | Session undo journal: restore after write and edit, remove created files, refusal guards, observed-version update, path-limited auto-commit and its failure notice |
 | `test/perf/edit-engine.bench.test.ts`, `test/perf/edit-engine-phases.bench.test.ts` | Opt-in 36-scenario edit benchmark and per-stage timings (`CHARSET_BENCH_OUT`, `CHARSET_PHASES_OUT`); raw samples under `test/perf/results/` |
-| `test/eval/` | Paired model-task harness, frozen task set, corpus provenance and raw records for the native versus pi-charset comparison; run with Node, not vitest |
+| `test/eval/` | Paired model-task harness, frozen task set, corpus provenance and raw records for the native versus enpin comparison; run with Node, not vitest |

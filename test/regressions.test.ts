@@ -112,7 +112,7 @@ describe("encoding safety regressions", () => {
     writeFileSync(p, "external change");
     await expect(atomicReplace(p, Buffer.from("replacement"), Buffer.from("old content"))).rejects.toThrow(/外部进程/);
     expect(readFileSync(p, "utf8")).toBe("external change");
-    expect(readdirSync(root).filter(name => name.endsWith(".pi-charset.tmp"))).toEqual([]);
+    expect(readdirSync(root).filter(name => name.endsWith(".enpin.tmp"))).toEqual([]);
   });
   it("uses platform-specific path identity", () => {
     expect(normalizePathKey(join(root, "Foo.c"), "win32")).toBe(normalizePathKey(join(root, "foo.c"), "win32"));

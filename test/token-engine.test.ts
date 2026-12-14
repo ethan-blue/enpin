@@ -72,7 +72,7 @@ afterEach(() => {
 });
 
 describe("Per-turn schema & prompt token budget", () => {
-  it("keeps all 5 pi-charset tools + ENCODING_NOTE strictly smaller than Native Pi's 4 tools", () => {
+  it("keeps all 5 enpin tools + ENCODING_NOTE strictly smaller than Native Pi's 4 tools", () => {
     const nativeTools = [
       piHost.createReadToolDefinition(root),
       piHost.createWriteToolDefinition(root),
@@ -393,7 +393,7 @@ describe("Token-efficient read: outline=true & multi-range slices", () => {
   it("navigates a 2,000-line GBK/CRLF C file with >20x token savings via outline + multi-range read, recording SHA-1 baseline", async () => {
     const { piStub, tools } = makeFakePi();
     register(piStub as never);
-    writeFileSync(join(root, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK" }));
+    writeFileSync(join(root, ".enpin.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK" }));
 
     const lines: string[] = ["// 嵌入式云台控制主文件", "#define MAX_SPEED 1000", ""];
     for (let f = 0; f < 40; f++) {
@@ -483,7 +483,7 @@ describe("Zero-re-read chained Hashline editing", () => {
   it("chains two consecutive Hashline edits on a GBK/CRLF file with ZERO intermediate read calls", async () => {
     const { piStub, tools } = makeFakePi();
     register(piStub as never);
-    writeFileSync(join(root, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK" }));
+    writeFileSync(join(root, ".enpin.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK" }));
     const p = join(root, "chain.c");
     writeFileSync(p, iconv.encode("int a = 1;\r\nint b = 2;\r\nint c = 3;\r\n", "GBK"));
 
@@ -512,7 +512,7 @@ describe("Multi-file *** Hashline File: in apply_patch", () => {
   it("applies multi-file Hashline edits + Move + Gate 1 all-or-nothing + undo across GBK and UTF-8-BOM", async () => {
     const scope = createReadScope();
     writeFileSync(
-      join(root, ".pi-charset.json"),
+      join(root, ".enpin.json"),
       JSON.stringify({
         sourceEncoding: "GBK",
         writeEncoding: "GBK",
@@ -570,7 +570,7 @@ describe("Multi-file *** Hashline File: in apply_patch", () => {
 
 describe("grep(filesOnly=true) discovery & mathematical encodability pass pruning", () => {
   it("lists matching GBK and UTF-8 files with counts in <10% of full grep tokens and prunes impossible CJK passes", async () => {
-    writeFileSync(join(root, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "UTF-8" }));
+    writeFileSync(join(root, ".enpin.json"), JSON.stringify({ sourceEncoding: "UTF-8" }));
     mkdirSync(join(root, "src"));
     for (let i = 0; i < 10; i++) {
       const body = Array.from({ length: 15 }, (_, k) => `    int v_${k} = ${k}; // 报警阈值处理逻辑详细注释内容_${i}_${k}`).join("\r\n") + "\r\n";
@@ -601,7 +601,7 @@ describe("grep(filesOnly=true) discovery & mathematical encodability pass prunin
   });
 
   it("never prunes alternation regex passes across scripts", async () => {
-    writeFileSync(join(root, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "UTF-8" }));
+    writeFileSync(join(root, ".enpin.json"), JSON.stringify({ sourceEncoding: "UTF-8" }));
     writeFileSync(join(root, "tw.txt"), iconv.encode("這是繁體標記\r\n", "Big5"));
     writeFileSync(join(root, "cn.txt"), iconv.encode("这是简体标记\r\n", "GBK"));
     const res = await searchFiles(root, { pattern: "标记|標記" });

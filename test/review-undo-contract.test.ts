@@ -14,7 +14,7 @@ describe("Undo partial-failure, cancellation, and read-back mismatch contracts",
   let dir: string;
 
   beforeEach(() => {
-    dir = mkdtempSync(path.join(tmpdir(), "pi-charset-undo-contract-"));
+    dir = mkdtempSync(path.join(tmpdir(), "enpin-undo-contract-"));
     clearJournal();
   });
 

@@ -29,7 +29,7 @@ describe.skipIf(!process.env.CHARSET_PHASES_OUT)("candidate stage timings", () =
           const original = encode(lines.join(""));
           const expected = encode(lines.map((line, i) => indexes.has(i) ? line.replace("142", "875") : line).join(""));
           const samples = [];
-          writeFileSync(join(root, ".pi-charset.json"), JSON.stringify({ sourceEncoding: encoding }));
+          writeFileSync(join(root, ".enpin.json"), JSON.stringify({ sourceEncoding: encoding }));
           const file = join(root, "phases.c");
           for (let i = 0; i < 12; i++) {
             writeFileSync(file, original);

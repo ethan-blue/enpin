@@ -38,7 +38,7 @@ afterAll(() => {
 });
 
 describe("零配置自适应模式：已有文件读写", () => {
-  it("无 .pi-charset.json 时读取 GBK 文件自动解码为 UTF-8，写入时自动保持 GBK 与原行尾", async () => {
+  it("无 .enpin.json 时读取 GBK 文件自动解码为 UTF-8，写入时自动保持 GBK 与原行尾", async () => {
     const d = tmp();
     const p = put(d, "A.c", gbk("/* 订单服务 */\r\nint a = 1;\r\n"));
     const r = makeReadOperations();
@@ -52,7 +52,7 @@ describe("零配置自适应模式：已有文件读写", () => {
     expect(after.equals(gbk("/* 订单服务（已改） */\r\nint a = 2;\r\n"))).toBe(true);
   });
 
-  it("无 .pi-charset.json 时同一目录下 GBK 与 UTF-8 文件各自保持原编码与行尾", async () => {
+  it("无 .enpin.json 时同一目录下 GBK 与 UTF-8 文件各自保持原编码与行尾", async () => {
     const d = tmp();
     const gbkFile = put(d, "motor.c", gbk("/* 电机控制 */\r\nint m = 1;\r\n"));
     const utf8File = put(d, "readme.md", "# 说明文档\n正文\n");
@@ -62,7 +62,7 @@ describe("零配置自适应模式：已有文件读写", () => {
     expect(readFileSync(utf8File).toString("utf-8")).toBe("# 说明文档\n更新正文\n");
   });
 
-  it("无 .pi-charset.json 时同样启用三道写入门禁与混合换行保护", async () => {
+  it("无 .enpin.json 时同样启用三道写入门禁与混合换行保护", async () => {
     const d = tmp();
     const gbkFile = put(d, "rare.c", gbk("/* 普通注释 */\r\nint r = 1;\r\n"));
     const mixedFile = put(d, "mixed.c", gbk("/* 混合换行 */\r\nint m = 1;\n"));

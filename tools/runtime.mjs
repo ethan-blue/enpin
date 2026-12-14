@@ -13,7 +13,7 @@ export function loadRuntime(name) {
     useSource = !existsSync(path.join(root, "dist", "encoding", "classify.js"));
     if (useSource) {
       if (root.split(path.sep).includes("node_modules") || !existsSync(path.join(src, "config.ts"))) {
-        throw new Error("Compiled pi-charset runtime missing. Run npm run build or reinstall pi-charset.");
+        throw new Error("Compiled enpin runtime missing. Run npm run build or reinstall enpin.");
       }
       registerHooks({
         resolve(specifier, context, nextResolve) {

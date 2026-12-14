@@ -375,7 +375,7 @@ describe("I6-I8: BOM corruption, zero-config unknown, and sibling inference boun
     const dir = mkdtempSync(join(tmpdir(), "inv-bom-"));
     try {
       clearConfigCache();
-      writeFileSync(join(dir, ".pi-charset.json"), JSON.stringify({
+      writeFileSync(join(dir, ".enpin.json"), JSON.stringify({
         overrides: [{ pattern: "*", encoding: "UTF-8", force: true }],
       }));
       const badBodies: Buffer[] = [
@@ -618,7 +618,7 @@ describe("I12-I16: Property tests for every newly fixed bug (stream ASCII/UTF-16
       const files = ["a.c", "b.c", "c.c"].map((n) => join(dir, n));
       const orig = files.map((_, i) => iconv.encode(`int v${i} = 0; // 初始\r\n`, "GBK"));
       files.forEach((f, i) => writeFileSync(f, orig[i]));
-      writeFileSync(join(dir, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK" }));
+      writeFileSync(join(dir, ".enpin.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK" }));
 
       // 1. Two sequential writes to a.c -> undoWrite("a.c") unwinds v2 -> v1 -> v0 newest-first
       await w.writeFile(files[0], "int v0 = 1; // 一次\r\n");

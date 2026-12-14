@@ -1,0 +1,14 @@
+# Standalone probe workspace: deliberately NOT a member of rust/Cargo.toml (that workspace uses
+# explicit members, and this [workspace] table makes this tree independent). bench.mjs builds into
+# a temp target dir, so no binaries land in the repository.
+[workspace]
+resolver = "2"
+members = ["shared", "addon", "child"]
+
+# Match the production release profile (rust/Cargo.toml) so both arms run the same optimized core.
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

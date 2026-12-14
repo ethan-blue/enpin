@@ -348,8 +348,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "pi-charset-core"
-version = "0.2.5"
+name = "enpin-core"
+version = "0.2.6"
 dependencies = [
  "aho-corasick",
  "encoding_rs",
@@ -370,14 +370,24 @@ dependencies = [
 ]
 
 [[package]]
-name = "pi-charset-mcp"
-version = "0.2.5"
+name = "enpin-mcp"
+version = "0.2.6"
 dependencies = [
  "ignore",
  "parking_lot",
- "pi-charset-core",
+ "enpin-core",
  "rayon",
  "regex",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "enpin-napi"
+version = "0.2.6"
+dependencies = [
+ "parking_lot",
+ "enpin-core",
  "serde",
  "serde_json",
 ]

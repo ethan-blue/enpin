@@ -1,4 +1,4 @@
-// Concurrency, sound grep alternation pruning, cold-read coalescing, batch charset_read, and MCP schema budget tests.
+// Concurrency, sound grep alternation pruning, cold-read coalescing, batch enpin_read, and MCP schema budget tests.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -14,7 +14,7 @@ import { createMcpDispatcher, MCP_TOOLS } from "../src/mcp/server";
 import { clearDecodedReadCache, clearReadBaselines, makeReadOperations } from "../src/operations";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const MCP_BIN = path.join(REPO_ROOT, "tools", "pi-charset-mcp.mjs");
+const MCP_BIN = path.join(REPO_ROOT, "tools", "enpin-mcp.mjs");
 
 let dir: string;
 
@@ -24,7 +24,7 @@ beforeEach(() => {
   clearDecodedReadCache();
   clearReadBaselines();
   clearJournal();
-  dir = mkdtempSync(path.join(tmpdir(), "pi-charset-perf-conc-"));
+  dir = mkdtempSync(path.join(tmpdir(), "enpin-perf-conc-"));
 });
 
 afterEach(() => {
@@ -85,7 +85,7 @@ describe("In-flight cold read coalescing", () => {
   });
 });
 
-describe("Batch charset_read(paths[]) and compact MCP schemas", () => {
+describe("Batch enpin_read(paths[]) and compact MCP schemas", () => {
   it("reads 10 mixed GBK/UTF-8 files in one call with per-caller readReceipts and tolerates partial missing files", async () => {
     const names: string[] = [];
     for (let i = 0; i < 10; i++) {
@@ -101,7 +101,7 @@ describe("Batch charset_read(paths[]) and compact MCP schemas", () => {
       id: 1,
       method: "tools/call",
       params: {
-        name: "charset_read",
+        name: "enpin_read",
         arguments: { paths: [...names, "missing.c"], outline: true, callerId: "agent-batch" },
       },
     });
@@ -122,7 +122,7 @@ describe("Batch charset_read(paths[]) and compact MCP schemas", () => {
       id: 2,
       method: "tools/call",
       params: {
-        name: "charset_edit",
+        name: "enpin_edit",
         arguments: {
           path: "mod_0.c",
           expectedVersion: receipt0.version,
@@ -186,18 +186,18 @@ describe("Per-path concurrent stdio MCP scheduling", () => {
       // Fire 16 concurrent single-file reads + 2 edits on independent files + 1 workspace health check concurrently.
       const tasks: Promise<any>[] = [];
       for (let i = 0; i < 16; i++) {
-        tasks.push(send(10 + i, "tools/call", { name: "charset_read", arguments: { path: `f_${i}.c` } }));
+        tasks.push(send(10 + i, "tools/call", { name: "enpin_read", arguments: { path: `f_${i}.c` } }));
       }
-      tasks.push(send(100, "tools/call", { name: "charset_check", arguments: {} }));
+      tasks.push(send(100, "tools/call", { name: "enpin_check", arguments: {} }));
       tasks.push(
         send(101, "tools/call", {
-          name: "charset_edit",
+          name: "enpin_edit",
           arguments: { path: "f_0.c", edits: [{ oldText: "v_0 = 0;", newText: "v_0 = 100; // 改A" }] },
         }),
       );
       tasks.push(
         send(102, "tools/call", {
-          name: "charset_edit",
+          name: "enpin_edit",
           arguments: { path: "f_1.c", edits: [{ oldText: "v_1 = 1;", newText: "v_1 = 200; // 改B" }] },
         }),
       );
@@ -219,7 +219,7 @@ describe("Per-path concurrent stdio MCP scheduling", () => {
     }
   });
 
-  it("schedules multi-file charset_apply_patch on per-path write_paths lanes with strict overlapping FIFO and disjoint parallelism", async () => {
+  it("schedules multi-file enpin_apply_patch on per-path write_paths lanes with strict overlapping FIFO and disjoint parallelism", async () => {
     for (let i = 0; i < 8; i++) {
       writeFileSync(path.join(dir, `p_${i}.c`), iconv.encode(`// 补丁文件 ${i}\r\nint k_${i} = ${i};\r\n`, "GBK"));
     }
@@ -280,16 +280,16 @@ describe("Per-path concurrent stdio MCP scheduling", () => {
 
       // Fire 2 disjoint multi-file patches + 1 overlapping follow-up edit on p_0.c + 4 concurrent reads on p_4..p_7.
       const tasks = [
-        send(10, "tools/call", { name: "charset_apply_patch", arguments: { patch: patchA } }),
-        send(11, "tools/call", { name: "charset_apply_patch", arguments: { patch: patchB } }),
+        send(10, "tools/call", { name: "enpin_apply_patch", arguments: { patch: patchA } }),
+        send(11, "tools/call", { name: "enpin_apply_patch", arguments: { patch: patchB } }),
         send(12, "tools/call", {
-          name: "charset_edit",
+          name: "enpin_edit",
           arguments: { path: "p_0.c", edits: [{ oldText: "k_0 = 10; // 补丁A0", newText: "k_0 = 100; // 顺序追加" }] },
         }),
-        send(13, "tools/call", { name: "charset_read", arguments: { path: "p_4.c" } }),
-        send(14, "tools/call", { name: "charset_read", arguments: { path: "p_5.c" } }),
-        send(15, "tools/call", { name: "charset_read", arguments: { path: "p_6.c" } }),
-        send(16, "tools/call", { name: "charset_read", arguments: { path: "p_7.c" } }),
+        send(13, "tools/call", { name: "enpin_read", arguments: { path: "p_4.c" } }),
+        send(14, "tools/call", { name: "enpin_read", arguments: { path: "p_5.c" } }),
+        send(15, "tools/call", { name: "enpin_read", arguments: { path: "p_6.c" } }),
+        send(16, "tools/call", { name: "enpin_read", arguments: { path: "p_7.c" } }),
       ];
       const settled = await Promise.all(tasks);
       for (const r of settled) {
@@ -314,7 +314,7 @@ describe("Per-path concurrent stdio MCP scheduling", () => {
     const deepDir = path.join(dir, "a", "b", "c", "d");
     mkdirSync(deepDir, { recursive: true });
     writeFileSync(path.join(dir, ".editorconfig"), "[*]\ncharset = gbk\nend_of_line = crlf\n");
-    writeFileSync(path.join(dir, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GBK" }));
+    writeFileSync(path.join(dir, ".enpin.json"), JSON.stringify({ sourceEncoding: "GBK" }));
 
     clearConfigCache();
     const results = await Promise.all(Array.from({ length: 16 }, () => findNearestConfig(deepDir)));
@@ -354,7 +354,7 @@ describe("Per-path concurrent stdio MCP scheduling", () => {
       jsonrpc: "2.0",
       id: 1,
       method: "tools/call",
-      params: { name: "charset_read", arguments: { paths: names, outline: true } },
+      params: { name: "enpin_read", arguments: { paths: names, outline: true } },
     });
     const result = res?.result as {
       isError?: boolean;
@@ -396,7 +396,7 @@ describe("Per-path concurrent stdio MCP scheduling", () => {
       jsonrpc: "2.0",
       id: 1,
       method: "tools/call",
-      params: { name: "charset_read", arguments: { path: "servo.c", symbol: "Motor_PosLoop", callerId: "c-agent" } },
+      params: { name: "enpin_read", arguments: { path: "servo.c", symbol: "Motor_PosLoop", callerId: "c-agent" } },
     });
     const single = singleRes?.result as {
       isError?: boolean;
@@ -417,7 +417,7 @@ describe("Per-path concurrent stdio MCP scheduling", () => {
       jsonrpc: "2.0",
       id: 2,
       method: "tools/call",
-      params: { name: "charset_read", arguments: { path: "servo.c", symbol: "Pwm_Update" } },
+      params: { name: "enpin_read", arguments: { path: "servo.c", symbol: "Pwm_Update" } },
     });
     const multi = multiRes?.result as {
       isError?: boolean;

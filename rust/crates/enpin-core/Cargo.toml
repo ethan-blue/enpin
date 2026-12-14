@@ -1,0 +1,29 @@
+[package]
+name = "enpin-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aho-corasick = "1"
+encoding_rs = "0.8"
+globset = "0.4"
+ignore = "0.4"
+memchr = "2"
+notify = { version = "6", default-features = false }
+parking_lot = "0.12"
+rayon = "1.10"
+regex = "1.11"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+sha2 = "0.10"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }
+
+[dev-dependencies]
+tempfile = "3"

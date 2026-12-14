@@ -24,7 +24,7 @@ export function writeSpecTree(spec: TreeSpecLike): Map<string, string> {
 export const readBytes = (abs: string): Buffer => readFileSync(abs);
 
 export function putConfig(dir: string, cfg: Record<string, unknown> | string): string {
-  const p = path.join(dir, ".pi-charset.json");
+  const p = path.join(dir, ".enpin.json");
   writeFileSync(p, typeof cfg === "string" ? cfg : JSON.stringify(cfg, null, 2), "utf-8");
   return p;
 }

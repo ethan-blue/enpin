@@ -2,7 +2,7 @@
 //   natural : bytes exactly as cloned (mixed GBK / UTF-8, CRLF, one damaged file)
 //   utf8    : every GBK file transcoded to UTF-8 (damaged usart.c left untouched)
 //   gbk     : every UTF-8 file transcoded to GBK (damaged usart.c left untouched)
-//   natural-config : natural plus a .pi-charset.json declaring GBK with a narrowed candidate list
+//   natural-config : natural plus a .enpin.json declaring GBK with a narrowed candidate list
 // Line endings are not changed. Unmappable characters abort the build.
 const fs = require("fs");
 const path = require("path");
@@ -51,7 +51,7 @@ for (const variant of ["natural", "utf8", "gbk"]) {
 
 // Configured deployment: a legacy project that declares GBK at the root while still mixing in UTF-8 files.
 fs.cpSync(path.join(outRoot, "natural"), path.join(outRoot, "natural-config"), { recursive: true });
-fs.writeFileSync(path.join(outRoot, "natural-config", ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GBK", autoCandidates: ["GBK", "GB18030", "Big5"], newFileLineEnding: "CRLF" }, null, 2) + "\n");
+fs.writeFileSync(path.join(outRoot, "natural-config", ".enpin.json"), JSON.stringify({ sourceEncoding: "GBK", autoCandidates: ["GBK", "GB18030", "Big5"], newFileLineEnding: "CRLF" }, null, 2) + "\n");
 
 // ---- per-variant task files: same edits, reference recomputed against variant bytes ----
 const enc = (str, e) => e === "GBK" ? iconv.encode(str, "GBK") : Buffer.from(str, "utf8");

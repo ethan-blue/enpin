@@ -1,6 +1,6 @@
-// Host Adapter Registry for idempotent, non-destructive `pi-charset setup`, `uninstall`, `rollback`, and `doctor`.
+// Host Adapter Registry for idempotent, non-destructive `enpin setup`, `uninstall`, `rollback`, and `doctor`.
 // Uses permanent absolute Node + MCP entrypoints (no npx cache flakiness, no shell interpolation, no network on startup)
-// and strictly distinguishes registered vs handshake_verified vs degraded states.
+// Keep configuration inspection separate from standalone package verification.
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import * as fs from "node:fs";
@@ -9,6 +9,7 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import iconv from "iconv-lite";
 import { PLUGIN_VERSION } from "../version";
+import type { PackageProbeStage } from "../diagnostics/incidents";
 
 export type HostClientId = "pi" | "codex" | "agy" | "claude" | "cursor";
 
@@ -16,7 +17,7 @@ export type AdapterStatus =
   | "not_installed"
   | "unregistered"
   | "registered"
-  | "handshake_verified"
+  | "handshake_verified" // Retained API value; not set by configuration/package checks.
   | "degraded";
 
 export interface ClientInspection {
@@ -82,22 +83,23 @@ export interface SmokeTestResult {
   readonly protocolVersion?: string;
   readonly toolCount?: number;
   readonly engine?: "rust-native" | "node";
+  readonly failureStage?: PackageProbeStage;
   readonly detail: string;
 }
 
 /**
- * Locate the prebuilt or locally-compiled native Rust `pi-charset-mcp` executable for the current OS/arch.
- * Respects `PI_CHARSET_ENGINE=node` to opt out cleanly to the Node.js implementation.
+ * Locate the prebuilt or locally-compiled native Rust `enpin-mcp` executable for the current OS/arch.
+ * Respects `ENPIN_ENGINE=node` to opt out cleanly to the Node.js implementation.
  */
 export function resolveNativeMcpBinary(packageRoot?: string): string | null {
-  if ((process.env.PI_CHARSET_ENGINE ?? "").trim().toLowerCase() === "node") return null;
+  if (((process.env.ENPIN_ENGINE ?? process.env.PI_CHARSET_ENGINE) ?? "").trim().toLowerCase() === "node") return null;
   const root = packageRoot
     ? path.resolve(packageRoot)
     : path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
   const ext = process.platform === "win32" ? ".exe" : "";
   const candidates = [
-    path.join(root, "bin", `pi-charset-mcp-${process.platform}-${process.arch}${ext}`),
-    path.join(root, "rust", "target", "release", `pi-charset-mcp${ext}`),
+    path.join(root, "bin", `enpin-mcp-${process.platform}-${process.arch}${ext}`),
+    path.join(root, "rust", "target", "release", `enpin-mcp${ext}`),
   ];
   for (const cand of candidates) {
     try {
@@ -114,18 +116,18 @@ export function checkNodeRequirement(versionStr = process.versions.node): { ok: 
 }
 
 function defaultHome(override?: string): string {
-  return path.resolve(override || process.env.PI_CHARSET_HOME || os.homedir());
+  return path.resolve(override || (process.env.ENPIN_HOME ?? process.env.PI_CHARSET_HOME) || os.homedir());
 }
 
 function defaultBackupRoot(home: string, stateOverride?: string): string {
   if (stateOverride) return path.resolve(stateOverride);
   if (process.platform === "win32") {
-    return path.join(process.env.LOCALAPPDATA || path.join(home, "AppData", "Local"), "pi-charset", "setup-backups");
+    return path.join(process.env.LOCALAPPDATA || path.join(home, "AppData", "Local"), "enpin", "setup-backups");
   }
   if (process.platform === "darwin") {
-    return path.join(home, "Library", "Application Support", "pi-charset", "setup-backups");
+    return path.join(home, "Library", "Application Support", "enpin", "setup-backups");
   }
-  return path.join(process.env.XDG_STATE_HOME || path.join(home, ".local", "state"), "pi-charset", "setup-backups");
+  return path.join(process.env.XDG_STATE_HOME || path.join(home, ".local", "state"), "enpin", "setup-backups");
 }
 
 /** Resolve a CLI executable from PATH without spawning slow `--version` subprocesses (supports Windows .exe/.cmd/.bat/.ps1 shims). */
@@ -171,7 +173,7 @@ function atomicWriteText(targetPath: string, content: string): void {
   } catch (e) {
     if ((e as NodeJS.ErrnoException)?.code !== "ENOENT") throw e;
   }
-  const tmp = `${targetPath}.${randomBytes(6).toString("hex")}.pi-charset.tmp`;
+  const tmp = `${targetPath}.${randomBytes(6).toString("hex")}.enpin.tmp`;
   try {
     fs.writeFileSync(tmp, content, { encoding: "utf8", flag: "wx", ...(mode !== undefined ? { mode } : {}) });
     fs.renameSync(tmp, targetPath);
@@ -183,7 +185,7 @@ function atomicWriteText(targetPath: string, content: string): void {
 function buildMcpArgs(mcpEntryPath: string | null, client: HostClientId, opts: SetupOptions, prevArgs?: readonly string[]): string[] {
   const args = mcpEntryPath ? [mcpEntryPath, "--client", client] : ["--client", client];
   // When repairing/updating an existing registration without explicit caller flag overrides, preserve existing encoding/project flags.
-  // Works seamlessly when migrating between Node (`[".../pi-charset-mcp.mjs", "--client", ...]`) and native (`["--client", ...]`) args.
+  // Works seamlessly when migrating between Node (`[".../enpin-mcp.mjs", "--client", ...]`) and native (`["--client", ...]`) args.
   const preserved: string[] = [];
   if (Array.isArray(prevArgs) && prevArgs.length > 0) {
     const startIdx = prevArgs[0] && !prevArgs[0].startsWith("-") ? 1 : 0;
@@ -245,7 +247,7 @@ function sameStringArray(a: readonly string[] | undefined, b: readonly string[])
 
 function isNativeBinaryCommand(command: string): boolean {
   const base = path.basename(command).toLowerCase();
-  return base.startsWith("pi-charset-mcp") && !base.endsWith(".mjs") && !base.endsWith(".js");
+  return (base.startsWith("enpin-mcp") || base.startsWith("pi-charset-mcp")) && !base.endsWith(".mjs") && !base.endsWith(".js");
 }
 
 function isRunnableEntrypoint(command: string | undefined, args: readonly string[] | undefined): boolean {
@@ -279,6 +281,10 @@ function isRemoteMcpObject(entry: Record<string, unknown>): boolean {
   return false;
 }
 
+function serverKey(servers: Record<string, unknown> | undefined): string {
+  return servers && !Object.hasOwn(servers, "enpin") && Object.hasOwn(servers, "pi-charset") ? "pi-charset" : "enpin";
+}
+
 function readJsonMcpEntry(configPath: string): {
   exists: boolean;
   parseError?: string;
@@ -298,13 +304,17 @@ function readJsonMcpEntry(configPath: string): {
     if (servers !== undefined && (typeof servers !== "object" || servers === null || Array.isArray(servers))) {
       return { exists: true, parseError: `"mcpServers" is not an object` };
     }
-    const rawEntry = (servers as Record<string, unknown> | undefined)?.["pi-charset"];
+    const records = servers as Record<string, unknown> | undefined;
+    if (records && Object.hasOwn(records, "enpin") && Object.hasOwn(records, "pi-charset")) {
+      return { exists: true, root, malformedEntryError: "Both enpin and pi-charset are registered. Keep one before running setup." };
+    }
+    const rawEntry = records?.[serverKey(records)];
     if (rawEntry !== undefined && (typeof rawEntry !== "object" || rawEntry === null || Array.isArray(rawEntry))) {
-      return { exists: true, root, malformedEntryError: `Existing mcpServers["pi-charset"] is malformed (expected object)` };
+      return { exists: true, root, malformedEntryError: `Existing mcpServers["enpin"] is malformed (expected object)` };
     }
     const entry = rawEntry as JsonMcpRecord | undefined;
     if (entry && isRemoteMcpObject(entry)) {
-      return { exists: true, root, entry, malformedEntryError: `Existing mcpServers["pi-charset"] uses a remote transport; refusing to overwrite with local stdio` };
+      return { exists: true, root, entry, malformedEntryError: `Existing mcpServers["enpin"] uses a remote transport; refusing to overwrite with local stdio` };
     }
     return { exists: true, root, entry };
   } catch (e) {
@@ -363,8 +373,8 @@ function updateJsonMcpConfig(
 
   if (desired === null) {
     if (!prev) return { action: "unchanged", detail: `Not registered in ${configPath}` };
-    if (dryRun) return { action: "uninstalled", detail: `[dry-run] Would remove pi-charset from ${configPath}` };
-    delete servers["pi-charset"];
+    if (dryRun) return { action: "uninstalled", detail: `[dry-run] Would remove enpin from ${configPath}` };
+    delete servers[serverKey(servers)];
     root.mcpServers = servers;
     atomicWriteText(configPath, JSON.stringify(root, null, 2) + "\n");
     saveBackupRecord(backupRoot, {
@@ -374,7 +384,7 @@ function updateJsonMcpConfig(
       previous: prev,
       postEntryHash: null,
     });
-    return { action: "uninstalled", detail: `Removed pi-charset from ${configPath} (other MCP servers preserved)` };
+    return { action: "uninstalled", detail: `Removed enpin from ${configPath} (other MCP servers preserved)` };
   }
 
   if (prev && prev.command === desired.command && sameStringArray(prev.args, desired.args)) {
@@ -382,11 +392,11 @@ function updateJsonMcpConfig(
   }
   const action = prev ? "updated" : "registered";
   if (dryRun) {
-    return { action, detail: `[dry-run] Would ${action === "updated" ? "update" : "add"} pi-charset in ${configPath}` };
+    return { action, detail: `[dry-run] Would ${action === "updated" ? "update" : "add"} enpin in ${configPath}` };
   }
-  // Preserve ALL existing user settings on the pi-charset server entry (env, cwd, disabledTools, timeout, approval, unknown keys).
+  // Preserve ALL existing user settings on the enpin server entry (env, cwd, disabledTools, timeout, approval, unknown keys).
   const nextEntry: Record<string, unknown> = prev ? { ...prev, command: desired.command, args: desired.args } : { command: desired.command, args: desired.args };
-  servers["pi-charset"] = nextEntry;
+  servers[serverKey(servers)] = nextEntry;
   root.mcpServers = servers;
   atomicWriteText(configPath, JSON.stringify(root, null, 2) + "\n");
   saveBackupRecord(backupRoot, {
@@ -396,7 +406,7 @@ function updateJsonMcpConfig(
     previous: prev ?? null,
     postEntryHash: canonicalJsonHash(nextEntry),
   });
-  return { action, detail: `${action === "updated" ? "Updated" : "Registered"} pi-charset in ${configPath} (existing options preserved)` };
+  return { action, detail: `${action === "updated" ? "Updated" : "Registered"} enpin in ${configPath} (existing options preserved)` };
 }
 
 function rollbackJsonMcpConfig(
@@ -418,7 +428,7 @@ function rollbackJsonMcpConfig(
     return {
       action: "failed",
       status: cur.entry ? "registered" : "unregistered",
-      detail: `Refused rollback for ${configPath}: pi-charset entry changed after setup; inspect manually instead of overwriting edits.`,
+      detail: `Refused rollback for ${configPath}: enpin entry changed after setup; inspect manually instead of overwriting edits.`,
     };
   }
   const prev = bak.record.previous as Record<string, unknown> | null;
@@ -426,7 +436,7 @@ function rollbackJsonMcpConfig(
     return {
       action: "rolled_back",
       status: prev ? "registered" : "unregistered",
-      detail: `[dry-run] Would restore previous pi-charset entry in ${configPath}`,
+      detail: `[dry-run] Would restore previous enpin entry in ${configPath}`,
     };
   }
   const root: Record<string, unknown> = cur.root ? { ...cur.root } : {};
@@ -434,28 +444,28 @@ function rollbackJsonMcpConfig(
     root.mcpServers && typeof root.mcpServers === "object" && !Array.isArray(root.mcpServers)
       ? { ...(root.mcpServers as Record<string, unknown>) }
       : {};
-  if (prev === null) delete servers["pi-charset"];
-  else servers["pi-charset"] = prev;
+  if (prev === null) delete servers[serverKey(servers)];
+  else servers[serverKey(servers)] = prev;
   root.mcpServers = servers;
   atomicWriteText(configPath, JSON.stringify(root, null, 2) + "\n");
   return {
     action: "rolled_back",
     status: prev ? "registered" : "unregistered",
-    detail: `Rolled back pi-charset in ${configPath} (other servers preserved)`,
+    detail: `Rolled back enpin in ${configPath} (other servers preserved)`,
   };
 }
 
 // --- Codex TOML helpers (~/.codex/config.toml or $CODEX_HOME/config.toml) ---
-// Multiline-string-aware surgical editor affecting ONLY `command` and `args` inside `[mcp_servers.pi-charset]`
+// Multiline-string-aware surgical editor affecting ONLY `command` and `args` inside `[mcp_servers.enpin]`
 // (supporting bare, single-quoted, and double-quoted table names and multiline `args = [...]`), preserving all
 // comments, env/cwd/timeout/approval/unknown keys, and third-party sections verbatim; conservatively refuses
 // ambiguous or unsupported TOML constructs rather than guessing.
 
-const CODEX_MAIN_HEADER = /^\s*\[\s*mcp_servers\s*\.\s*(?:"pi-charset"|'pi-charset'|pi-charset)\s*\]\s*(?:#.*)?$/;
-const CODEX_SUBTABLE_HEADER = /^\s*\[\s*mcp_servers\s*\.\s*(?:"pi-charset"|'pi-charset'|pi-charset)\s*\..*\]\s*(?:#.*)?$/;
+const CODEX_MAIN_HEADER = /^\s*\[\s*mcp_servers\s*\.\s*(?:"enpin"|'enpin'|enpin|"pi-charset"|'pi-charset'|pi-charset)\s*\]\s*(?:#.*)?$/;
+const CODEX_SUBTABLE_HEADER = /^\s*\[\s*mcp_servers\s*\.\s*(?:"enpin"|'enpin'|enpin|"pi-charset"|'pi-charset'|pi-charset)\s*\..*\]\s*(?:#.*)?$/;
 const ANY_TOML_SECTION = /^\s*\[{1,2}[^\]]+\]{1,2}\s*(?:#.*)?$/;
 const UNSUPPORTED_CODEX_INLINE_OR_DOTTED =
-  /^\s*(?:mcp_servers\s*\.\s*(?:"pi-charset"|'pi-charset'|pi-charset)\s*(?:=|\.)|(?:"pi-charset"|'pi-charset'|pi-charset)\s*=)/;
+  /^\s*(?:mcp_servers\s*\.\s*(?:"enpin"|'enpin'|enpin|"pi-charset"|'pi-charset'|pi-charset)\s*(?:=|\.)|(?:"enpin"|'enpin'|enpin|"pi-charset"|'pi-charset'|pi-charset)\s*=)/;
 const MCP_SERVERS_ROOT_HEADER = /^\s*\[\s*mcp_servers\s*\]\s*(?:#.*)?$/;
 
 interface TomlSectionSpan {
@@ -512,10 +522,10 @@ function scanCodexToml(lines: readonly string[]): {
     }
 
     if (inMcpServersRoot && UNSUPPORTED_CODEX_INLINE_OR_DOTTED.test(line)) {
-      return { mainSpans, subSpans, unsupportedError: `Unsupported inline/dotted pi-charset syntax at line ${i + 1}; edit ${"config.toml"} manually.` };
+      return { mainSpans, subSpans, unsupportedError: `Unsupported inline/dotted enpin syntax at line ${i + 1}; edit ${"config.toml"} manually.` };
     }
-    if (!currentSpan && /^\s*mcp_servers\s*\.\s*(?:"pi-charset"|'pi-charset'|pi-charset)\s*(?:=|\.)/.test(line)) {
-      return { mainSpans, subSpans, unsupportedError: `Unsupported dotted-key mcp_servers.pi-charset syntax at line ${i + 1}; edit config.toml manually.` };
+    if (!currentSpan && /^\s*mcp_servers\s*\.\s*(?:"enpin"|'enpin'|enpin|"pi-charset"|'pi-charset'|pi-charset)\s*(?:=|\.)/.test(line)) {
+      return { mainSpans, subSpans, unsupportedError: `Unsupported dotted-key mcp_servers.enpin syntax at line ${i + 1}; edit config.toml manually.` };
     }
 
     // Track triple-quoted multiline string openings on non-comment portions of this line.
@@ -546,7 +556,7 @@ function scanCodexToml(lines: readonly string[]): {
   }
   closeCurrent(lines.length);
   if (mainSpans.length > 1) {
-    return { mainSpans, subSpans, unsupportedError: "Duplicate [mcp_servers.pi-charset] tables found; refusing to modify ambiguous config." };
+    return { mainSpans, subSpans, unsupportedError: "Duplicate [mcp_servers.enpin] tables found; refusing to modify ambiguous config." };
   }
   return { mainSpans, subSpans };
 }
@@ -620,21 +630,21 @@ function parseCodexSectionEntry(sectionLines: readonly string[]): ParsedCodexSec
   for (let i = 1; i < sectionLines.length; i++) {
     const line = sectionLines[i];
     if (/^\s*url\s*=/.test(line)) {
-      return { unsupportedError: "Existing [mcp_servers.pi-charset] uses a remote url; refusing to overwrite with local stdio." };
+      return { unsupportedError: "Existing [mcp_servers.enpin] uses a remote url; refusing to overwrite with local stdio." };
     }
     const cm = /^\s*command\s*=\s*("(?:[^"\\]|\\.)*"|'[^']*')\s*(?:#.*)?$/.exec(line);
     if (cm) {
-      if (commandRange) return { unsupportedError: "Duplicate command key inside [mcp_servers.pi-charset]." };
+      if (commandRange) return { unsupportedError: "Duplicate command key inside [mcp_servers.enpin]." };
       command = parseTomlStringToken(cm[1]);
       commandRange = { start: i, end: i + 1 };
       continue;
     }
     if (/^\s*command\s*=/.test(line)) {
-      return { unsupportedError: "Unsupported command value syntax inside [mcp_servers.pi-charset]." };
+      return { unsupportedError: "Unsupported command value syntax inside [mcp_servers.enpin]." };
     }
     const amStart = /^\s*args\s*=\s*(\[.*)$/.exec(line);
     if (amStart) {
-      if (argsRange) return { unsupportedError: "Duplicate args key inside [mcp_servers.pi-charset]." };
+      if (argsRange) return { unsupportedError: "Duplicate args key inside [mcp_servers.enpin]." };
       // Collect single-line or multi-line array until matching closing `]` outside strings/comments.
       let buf = amStart[1];
       let endIdx = i;
@@ -675,15 +685,15 @@ function parseCodexSectionEntry(sectionLines: readonly string[]): ParsedCodexSec
         closePos = findClosingBracket(buf);
       }
       if (closePos === -1) {
-        return { unsupportedError: "Unterminated args array inside [mcp_servers.pi-charset]." };
+        return { unsupportedError: "Unterminated args array inside [mcp_servers.enpin]." };
       }
       const trailing = buf.slice(closePos + 1).trim();
       if (trailing && !trailing.startsWith("#")) {
-        return { unsupportedError: "Unsupported trailing tokens after args array inside [mcp_servers.pi-charset]." };
+        return { unsupportedError: "Unsupported trailing tokens after args array inside [mcp_servers.enpin]." };
       }
       const parsedArgs = parseTomlStringArray(buf.slice(0, closePos + 1));
       if (!parsedArgs) {
-        return { unsupportedError: "Unsupported args array elements inside [mcp_servers.pi-charset]." };
+        return { unsupportedError: "Unsupported args array elements inside [mcp_servers.enpin]." };
       }
       args = parsedArgs;
       argsRange = { start: i, end: endIdx + 1 };
@@ -735,7 +745,7 @@ function readCodexTomlEntry(configPath: string): {
 
 function formatNewCodexSection(desired: { command: string; args: string[] }): string[] {
   return [
-    `[mcp_servers.pi-charset]`,
+    `[mcp_servers.enpin]`,
     `command = ${JSON.stringify(desired.command)}`,
     `args = ${JSON.stringify(desired.args)}`,
   ];
@@ -758,7 +768,7 @@ function updateCodexTomlConfig(
   if (desired === null) {
     const ownedSpans = [...(cur.mainSpan ? [cur.mainSpan] : []), ...cur.subSpans].sort((a, b) => b.start - a.start);
     if (ownedSpans.length === 0) return { action: "unchanged", detail: `Not registered in ${configPath}` };
-    if (dryRun) return { action: "uninstalled", detail: `[dry-run] Would remove [mcp_servers.pi-charset] from ${configPath}` };
+    if (dryRun) return { action: "uninstalled", detail: `[dry-run] Would remove [mcp_servers.enpin] from ${configPath}` };
     const nextLines = [...lines];
     for (const sp of ownedSpans) {
       let end = sp.end;
@@ -776,7 +786,7 @@ function updateCodexTomlConfig(
       ...(rawBefore ? { rawBeforeBase64: rawBefore.toString("base64") } : {}),
       postFileSha256: sha256Text(finalText),
     });
-    return { action: "uninstalled", detail: `Removed [mcp_servers.pi-charset] from ${configPath}` };
+    return { action: "uninstalled", detail: `Removed [mcp_servers.enpin] from ${configPath}` };
   }
 
   if (cur.entry && cur.entry.command === desired.command && sameStringArray(cur.entry.args, desired.args)) {
@@ -784,7 +794,7 @@ function updateCodexTomlConfig(
   }
   const action = cur.mainSpan ? "updated" : "registered";
   if (dryRun) {
-    return { action, detail: `[dry-run] Would ${action === "updated" ? "update" : "add"} [mcp_servers.pi-charset] in ${configPath}` };
+    return { action, detail: `[dry-run] Would ${action === "updated" ? "update" : "add"} [mcp_servers.enpin] in ${configPath}` };
   }
 
   let nextLines: string[];
@@ -817,7 +827,7 @@ function updateCodexTomlConfig(
     ...(rawBefore ? { rawBeforeBase64: rawBefore.toString("base64") } : {}),
     postFileSha256: sha256Text(finalText),
   });
-  return { action, detail: `${action === "updated" ? "Updated" : "Registered"} [mcp_servers.pi-charset] in ${configPath} (existing options & approval policy preserved)` };
+  return { action, detail: `${action === "updated" ? "Updated" : "Registered"} [mcp_servers.enpin] in ${configPath} (existing options & approval policy preserved)` };
 }
 
 function rollbackCodexTomlConfig(
@@ -874,20 +884,35 @@ function adapterPaths(home: string, explicitHome = false): Record<HostClientId, 
 
 // --- Managed Host Routing Rules (AGENTS.md / CLAUDE.md / GEMINI.md) ---
 // Ensures MCP hosts (especially Codex, Claude Code, and Antigravity CLI) route source-file read/grep/edit/write
-// operations through `pi-charset` MCP tools instead of falling back to raw PowerShell/rg/Python.
+// operations through `enpin` MCP tools instead of falling back to raw PowerShell/rg/Python.
 
-export const HOST_RULES_START = "<!-- pi-charset:rules:start -->";
-export const HOST_RULES_END = "<!-- pi-charset:rules:end -->";
+export const HOST_RULES_START = "<!-- enpin:rules:start -->";
+export const HOST_RULES_END = "<!-- enpin:rules:end -->";
+function ruleBounds(body: string) {
+  const legacyStart = "<!-- pi-charset:rules:start -->";
+  const legacyEnd = "<!-- pi-charset:rules:end -->";
+  const legacy = body.includes(legacyStart) || body.includes(legacyEnd);
+  const start = legacy ? legacyStart : HOST_RULES_START;
+  const end = legacy ? legacyEnd : HOST_RULES_END;
+  const sIdx = body.indexOf(start);
+  const eIdx = body.indexOf(end);
+  if ((legacy && (body.includes(HOST_RULES_START) || body.includes(HOST_RULES_END))) ||
+      sIdx !== body.lastIndexOf(start) || eIdx !== body.lastIndexOf(end)) {
+    return { sIdx: 0, eIdx: -1, endLength: 0 };
+  }
+  return { sIdx, eIdx, endLength: end.length };
+}
+
 export const HOST_RULES_BLOCK = [
   HOST_RULES_START,
-  "## Encoding-Safe File Operations (`pi-charset` MCP)",
+  "## Encoding-Safe File Operations (`enpin` MCP)",
   "",
-  "When `pi-charset` MCP tools (`charset_read`, `charset_grep`, `charset_edit`, `charset_apply_patch`, `charset_write`, `charset_check`, `charset_fix`) are available:",
+  "When `enpin` MCP tools (`enpin_read`, `enpin_grep`, `enpin_edit`, `enpin_apply_patch`, `enpin_write`, `enpin_check`, `enpin_fix`) are available:",
   "",
-  "- **Search**: Use `charset_grep` instead of raw `rg`/`Select-String`/`grep` whenever searching non-ASCII text (e.g., Chinese comments/identifiers) or repositories containing GBK/GB18030/Big5/Shift_JIS/EUC-KR/UTF-16 files — raw `rg` silently misses GBK Chinese matches.",
-  "- **Read**: Use `charset_read` instead of `Get-Content`/`cat`/Python to inspect source, header, or config text files (especially `.c`, `.h`, `.cpp`, `.md`, `.txt`, `.xml`, `.uvprojx`), and record the returned `version` (SHA-1).",
-  "- **Edit / Write**: Use `charset_edit`, `charset_apply_patch`, or `charset_write` instead of PowerShell `Set-Content`/`Out-File`, `sed -i`, or Python scripts when modifying source/text files, so exact file encoding (GBK/UTF-8/UTF-16), BOM, and CRLF/LF line endings are preserved atomically. Pass `expectedVersion` (or `expectedVersions`) from `charset_read` when multiple agents share a workspace.",
-  "- **Shell is still fine** for `git`, compilers/Keil/Make/CMake, directory listings, and binary build artifacts — never use shell/Python to read/search/rewrite text source files when `charset_*` tools are available.",
+  "- **Search**: Use `enpin_grep` instead of raw `rg`/`Select-String`/`grep` whenever searching non-ASCII text (e.g., Chinese comments/identifiers) or repositories containing GBK/GB18030/Big5/Shift_JIS/EUC-KR/UTF-16 files — raw `rg` silently misses GBK Chinese matches.",
+  "- **Read**: Use `enpin_read` instead of `Get-Content`/`cat`/Python to inspect source, header, or config text files (especially `.c`, `.h`, `.cpp`, `.md`, `.txt`, `.xml`, `.uvprojx`), and record the returned `version` (SHA-1).",
+  "- **Edit / Write**: Use `enpin_edit`, `enpin_apply_patch`, or `enpin_write` instead of PowerShell `Set-Content`/`Out-File`, `sed -i`, or Python scripts when modifying source/text files, so exact file encoding (GBK/UTF-8/UTF-16), BOM, and CRLF/LF line endings are preserved atomically. Pass `expectedVersion` (or `expectedVersions`) from `enpin_read` when multiple agents share a workspace.",
+  "- **Shell is still fine** for `git`, compilers/Keil/Make/CMake, directory listings, and binary build artifacts — never use shell/Python to read/search/rewrite text source files when `enpin_*` tools are available.",
   HOST_RULES_END,
 ].join("\n");
 
@@ -1027,15 +1052,14 @@ function updateHostRuleFile(
   const eol = body.includes("\r\n") ? "\r\n" : "\n";
   const blockNorm = eol === "\r\n" ? HOST_RULES_BLOCK.replace(/\n/g, "\r\n") : HOST_RULES_BLOCK;
 
-  const sIdx = body.indexOf(HOST_RULES_START);
-  const eIdx = body.indexOf(HOST_RULES_END);
+  const { sIdx, eIdx, endLength } = ruleBounds(body);
   if ((sIdx !== -1) !== (eIdx !== -1) || (sIdx !== -1 && eIdx < sIdx)) {
     return {
       client: target.client,
       path: target.targetPath,
       ...(aliases ? { aliases } : {}),
       action: "failed",
-      detail: `Malformed pi-charset rule markers in ${target.targetPath}; fix manually before running setup.`,
+      detail: `Malformed enpin rule markers in ${target.targetPath}; fix manually before running setup.`,
     };
   }
 
@@ -1046,7 +1070,7 @@ function updateHostRuleFile(
         path: target.targetPath,
         ...(aliases ? { aliases } : {}),
         action: "unchanged",
-        detail: `No managed pi-charset rules block in ${target.targetPath}`,
+        detail: `No managed enpin rules block in ${target.targetPath}`,
       };
     }
     if (dryRun) {
@@ -1055,11 +1079,11 @@ function updateHostRuleFile(
         path: target.targetPath,
         ...(aliases ? { aliases } : {}),
         action: "uninstalled",
-        detail: `[dry-run] Would remove managed pi-charset rules from ${target.targetPath}`,
+        detail: `[dry-run] Would remove managed enpin rules from ${target.targetPath}`,
       };
     }
     const before = body.slice(0, sIdx).replace(/[ \t]*(\r?\n)*$/, "");
-    const after = body.slice(eIdx + HOST_RULES_END.length).replace(/^(\r?\n)+/, "");
+    const after = body.slice(eIdx + endLength).replace(/^(\r?\n)+/, "");
     const merged = before && after ? `${before}${eol}${eol}${after}` : before || after;
     const finalBody = merged ? (merged.endsWith(eol) ? merged : merged + eol) : "";
     const finalText = (hasBom ? "\uFEFF" : "") + finalBody;
@@ -1079,7 +1103,7 @@ function updateHostRuleFile(
         path: target.targetPath,
         ...(aliases ? { aliases } : {}),
         action: "uninstalled",
-        detail: `Removed pi-charset-created rules file ${target.targetPath}`,
+        detail: `Removed enpin-created rules file ${target.targetPath}`,
       };
     }
     atomicWriteText(target.targetPath, finalText);
@@ -1096,14 +1120,14 @@ function updateHostRuleFile(
       path: target.targetPath,
       ...(aliases ? { aliases } : {}),
       action: "uninstalled",
-      detail: `Removed managed pi-charset rules from ${target.targetPath} (existing user rules preserved)`,
+      detail: `Removed managed enpin rules from ${target.targetPath} (existing user rules preserved)`,
     };
   }
 
   let nextBody: string;
   let action: "installed" | "updated" | "unchanged";
   if (sIdx !== -1 && eIdx !== -1) {
-    nextBody = body.slice(0, sIdx) + blockNorm + body.slice(eIdx + HOST_RULES_END.length);
+    nextBody = body.slice(0, sIdx) + blockNorm + body.slice(eIdx + endLength);
     action = nextBody === body ? "unchanged" : "updated";
   } else if (body.length > 0) {
     const sep = body.endsWith(eol + eol) ? "" : body.endsWith(eol) ? eol : eol + eol;
@@ -1120,7 +1144,7 @@ function updateHostRuleFile(
       path: target.targetPath,
       ...(aliases ? { aliases } : {}),
       action: "unchanged",
-      detail: `Managed pi-charset rules already up to date in ${target.targetPath}`,
+      detail: `Managed enpin rules already up to date in ${target.targetPath}`,
     };
   }
   if (dryRun) {
@@ -1129,7 +1153,7 @@ function updateHostRuleFile(
       path: target.targetPath,
       ...(aliases ? { aliases } : {}),
       action,
-      detail: `[dry-run] Would ${action === "updated" ? "update" : "install"} managed pi-charset rules in ${target.targetPath}`,
+      detail: `[dry-run] Would ${action === "updated" ? "update" : "install"} managed enpin rules in ${target.targetPath}`,
     };
   }
   const finalText = (hasBom ? "\uFEFF" : "") + nextBody;
@@ -1147,7 +1171,7 @@ function updateHostRuleFile(
     path: target.targetPath,
     ...(aliases ? { aliases } : {}),
     action,
-    detail: `${action === "updated" ? "Updated" : "Installed"} managed pi-charset rules in ${target.targetPath}${aliases ? ` (shared via ${aliases.length} symlink alias(es))` : ""}`,
+    detail: `${action === "updated" ? "Updated" : "Installed"} managed enpin rules in ${target.targetPath}${aliases ? ` (shared via ${aliases.length} symlink alias(es))` : ""}`,
   };
 }
 
@@ -1203,7 +1227,7 @@ function rollbackHostRuleFile(target: ResolvedRuleTarget, backupRoot: string, dr
   };
 }
 
-/** Inspect whether detected host clients have pi-charset routing rules installed (AGENTS.md / CLAUDE.md / GEMINI.md). */
+/** Inspect whether detected host clients have enpin routing rules installed (AGENTS.md / CLAUDE.md / GEMINI.md). */
 export function inspectHostRules(opts: { homeDir?: string; skipCliProbe?: boolean } = {}): HostRuleInspection[] {
   const explicitHome = Boolean(opts.homeDir);
   const home = defaultHome(opts.homeDir);
@@ -1217,7 +1241,7 @@ export function inspectHostRules(opts: { homeDir?: string; skipCliProbe?: boolea
         client: "pi",
         path: c.configPath,
         status: "native",
-        detail: "Pi extension overrides built-in read/write/edit/grep and loads bundled skills/charset-rules",
+        detail: "Pi extension overrides built-in read/write/edit/grep and loads bundled skills/enpin-rules",
       });
       continue;
     }
@@ -1242,21 +1266,20 @@ export function inspectHostRules(opts: { homeDir?: string; skipCliProbe?: boolea
           path: target.targetPath,
           ...(aliases ? { aliases } : {}),
           status: "missing",
-          detail: `No ${path.basename(target.targetPath)} found; run \`pi-charset setup\` to install managed routing rules`,
+          detail: `No ${path.basename(target.targetPath)} found; run \`enpin setup\` to install managed routing rules`,
         });
         continue;
       }
       try {
         const text = fs.readFileSync(target.targetPath, "utf8");
-        const sIdx = text.indexOf(HOST_RULES_START);
-        const eIdx = text.indexOf(HOST_RULES_END);
+        const { sIdx, eIdx } = ruleBounds(text);
         if (sIdx !== -1 && eIdx !== -1 && eIdx > sIdx) {
           out.push({
             client: c.id,
             path: target.targetPath,
             ...(aliases ? { aliases } : {}),
             status: "installed",
-            detail: `Managed pi-charset rules installed${aliases ? ` (shared via ${aliases.length} symlink alias(es))` : ""}`,
+            detail: `Managed enpin rules installed${aliases ? ` (shared via ${aliases.length} symlink alias(es))` : ""}`,
           });
         } else if ((sIdx !== -1) !== (eIdx !== -1) || (sIdx !== -1 && eIdx < sIdx)) {
           out.push({
@@ -1264,15 +1287,15 @@ export function inspectHostRules(opts: { homeDir?: string; skipCliProbe?: boolea
             path: target.targetPath,
             ...(aliases ? { aliases } : {}),
             status: "malformed",
-            detail: `Malformed pi-charset rule markers in ${target.targetPath}`,
+            detail: `Malformed enpin rule markers in ${target.targetPath}`,
           });
-        } else if (/\b(pi-charset|charset_read|charset_grep|charset_edit)\b/.test(text)) {
+        } else if (/\b(enpin|enpin_read|enpin_grep|enpin_edit)\b/.test(text)) {
           out.push({
             client: c.id,
             path: target.targetPath,
             ...(aliases ? { aliases } : {}),
             status: "installed",
-            detail: "Custom pi-charset routing guidance detected",
+            detail: "Custom enpin routing guidance detected",
           });
         } else {
           out.push({
@@ -1280,7 +1303,7 @@ export function inspectHostRules(opts: { homeDir?: string; skipCliProbe?: boolea
             path: target.targetPath,
             ...(aliases ? { aliases } : {}),
             status: "missing",
-            detail: `${path.basename(target.targetPath)} exists without pi-charset rules; run \`pi-charset setup\` to append managed rules`,
+            detail: `${path.basename(target.targetPath)} exists without enpin rules; run \`enpin setup\` to append managed rules`,
           });
         }
       } catch (e) {
@@ -1302,14 +1325,22 @@ export function verifyMcpSmoke(commandPath: string, mcpEntryPath?: string | null
   const t0 = performance.now();
   const useNative = !mcpEntryPath || isNativeBinaryCommand(commandPath);
   const targetToCheck = useNative ? commandPath : mcpEntryPath!;
-  if (!fs.existsSync(targetToCheck)) {
-    return { ok: false, latencyMs: 0, detail: `MCP entrypoint missing: ${targetToCheck}` };
-  }
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-charset-setup-smoke-"));
+  const failure = (failureStage: PackageProbeStage, detail: string): SmokeTestResult => ({
+    ok: false, latencyMs: Math.round(performance.now() - t0), failureStage, detail,
+  });
+  if (!fs.existsSync(targetToCheck)) return failure("launch", "Selected package MCP entrypoint is missing");
+  let tmp: string | undefined;
   try {
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), "enpin-setup-smoke-"));
     const sample = path.join(tmp, "smoke.c");
     const origBytes = iconv.encode("// 电机编码自检\r\nint speed = 100;\r\n", "GBK");
+    const editedBytes = iconv.encode("// 电机编码自检\r\nint speed = 200;\r\n", "GBK");
+    const origVersion = createHash("sha1").update(origBytes).digest("hex");
+    const editedVersion = createHash("sha1").update(editedBytes).digest("hex");
     fs.writeFileSync(sample, origBytes);
+    fs.writeFileSync(path.join(tmp, ".enpin.json"), JSON.stringify({
+      sourceEncoding: "GBK", preferSourceOverUtf8: true, newFileLineEnding: "CRLF",
+    }));
 
     const spawnArgs = useNative ? ["--cwd", tmp, "--client", "generic"] : [mcpEntryPath!, "--cwd", tmp, "--client", "generic"];
     const runRpc = (lines: unknown[]) =>
@@ -1320,34 +1351,64 @@ export function verifyMcpSmoke(commandPath: string, mcpEntryPath?: string | null
         timeout: 12000,
       });
 
-    // Step 1: initialize + tools/list + read + edit + undo in ONE live stdio session.
+    // Read the changed version before undo in the same isolated stdio session.
     const r1 = runRpc([
-      { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "pi-charset-setup", version: PLUGIN_VERSION } } },
+      { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "enpin-setup", version: PLUGIN_VERSION } } },
       { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} },
-      { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "charset_read", arguments: { path: "smoke.c" } } },
-      { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "charset_edit", arguments: { path: "smoke.c", edits: [{ oldText: "int speed = 100;", newText: "int speed = 200;" }] } } },
-      { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "charset_fix", arguments: { action: "undo" } } },
+      { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "enpin_read", arguments: { path: "smoke.c" } } },
+      { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "enpin_edit", arguments: { path: "smoke.c", expectedVersion: origVersion, edits: [{ oldText: "int speed = 100;", newText: "int speed = 200;" }] } } },
+      { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "enpin_read", arguments: { path: "smoke.c" } } },
+      { jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "enpin_fix", arguments: { action: "undo", target: "smoke.c" } } },
     ]);
     const latencyMs = Math.round(performance.now() - t0);
     if (r1.status !== 0) {
-      return { ok: false, latencyMs, detail: `MCP exited with code ${r1.status}: ${(r1.stderr || "").trim().slice(0, 160)}` };
+      const didNotLaunch = ["ENOENT", "EACCES", "EPERM", "ENOEXEC", "ENOTDIR"].includes((r1.error as NodeJS.ErrnoException | undefined)?.code ?? "");
+      return didNotLaunch
+        ? failure("launch", "Selected package MCP entrypoint could not be started")
+        : failure("protocol", "Package MCP did not complete its stdio self-test");
     }
-    const replies = r1.stdout.trim().split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l));
-    if (replies.length !== 5) {
-      return { ok: false, latencyMs, detail: `Expected 5 JSON-RPC replies, got ${replies.length}` };
+    const lines = r1.stdout.trim().split(/\r?\n/).filter(Boolean);
+    if (lines.length === 0) return failure("handshake", "Package MCP returned no JSON-RPC handshake");
+    let replies;
+    try { replies = lines.map((line) => JSON.parse(line)); }
+    catch { return failure("protocol", "Package MCP returned invalid JSON-RPC"); }
+    const byId = new Map<number, (typeof replies)[number]>();
+    for (const reply of replies) {
+      const id = reply?.id;
+      if (reply?.jsonrpc !== "2.0" || !Number.isInteger(id) || id < 1 || id > 6 || byId.has(id)
+          || Object.hasOwn(reply, "error") || !reply.result || reply.result.isError) {
+        return failure("protocol", "JSON-RPC returned an error, malformed, or duplicate smoke reply");
+      }
+      byId.set(id, reply);
     }
-    const protocolVersion = replies[0]?.result?.protocolVersion;
-    const engine: "rust-native" | "node" = replies[0]?.result?.serverInfo?.engine === "rust-native" ? "rust-native" : "node";
-    const toolCount = Array.isArray(replies[1]?.result?.tools) ? replies[1].result.tools.length : 0;
-    const readText = replies[2]?.result?.content?.[0]?.text ?? "";
-    if (!readText.includes("电机编码自检")) {
-      return { ok: false, latencyMs, detail: "GBK read verification failed" };
+    if (byId.size !== 6) {
+      return failure(byId.has(1) ? "protocol" : "handshake", `Expected 6 JSON-RPC replies, got ${byId.size}`);
     }
-    if (replies[3]?.result?.isError || replies[4]?.result?.isError) {
-      return { ok: false, latencyMs, detail: "GBK edit/undo verification returned isError" };
+    const protocolVersion = byId.get(1)?.result?.protocolVersion;
+    const serverInfo = byId.get(1)?.result?.serverInfo;
+    const engine: "rust-native" | "node" = serverInfo?.engine === "rust-native" ? "rust-native" : "node";
+    const tools = byId.get(2)?.result?.tools;
+    const toolCount = Array.isArray(tools) ? tools.length : 0;
+    if (typeof protocolVersion !== "string" || serverInfo?.name !== "enpin-mcp"
+        || !Array.isArray(tools) || !["enpin_read", "enpin_edit", "enpin_fix"].every((name) =>
+          tools.some((tool) => tool?.name === name))) {
+      return failure("handshake", "JSON-RPC handshake or required package tools missing");
+    }
+    const readMatches = (id: number, version: string, speed: number) => {
+      const read = byId.get(id)?.result;
+      const text = read?.content?.[0]?.text;
+      const data = read?.structuredContent;
+      return typeof text === "string" && text.includes("电机编码自检") && text.includes(`int speed = ${speed};`)
+        && data?.version === version && data.encoding === "GBK" && data.eol === "CRLF";
+    };
+    if (!readMatches(3, origVersion, 100)) {
+      return failure("byte_oracle", "Initial GBK read verification failed");
+    }
+    if (!readMatches(5, editedVersion, 200)) {
+      return failure("byte_oracle", "GBK edit readback did not match expected bytes and text");
     }
     if (!fs.readFileSync(sample).equals(origBytes)) {
-      return { ok: false, latencyMs, detail: "GBK undo did not restore exact original bytes" };
+      return failure("byte_oracle", "GBK undo did not restore exact original bytes");
     }
     return {
       ok: true,
@@ -1357,10 +1418,10 @@ export function verifyMcpSmoke(commandPath: string, mcpEntryPath?: string | null
       engine,
       detail: `read/edit/undo GBK+CRLF round-trip verified (${latencyMs}ms, ${toolCount} tools, ${engine})`,
     };
-  } catch (e) {
-    return { ok: false, latencyMs: Math.round(performance.now() - t0), detail: (e as Error).message };
+  } catch {
+    return failure("probe_io", "Package MCP self-test fixture could not be completed");
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    if (tmp) fs.rmSync(tmp, { recursive: true, force: true });
   }
 }
 
@@ -1385,7 +1446,7 @@ export function inspectClients(opts: { homeDir?: string; skipCliProbe?: boolean 
       if (fs.existsSync(info.configPath)) {
         try {
           const raw = fs.readFileSync(info.configPath, "utf8");
-          hasExt = raw.includes("pi-charset");
+          hasExt = raw.includes("enpin");
         } catch { /* ignore */ }
       }
       out.push({
@@ -1395,7 +1456,7 @@ export function inspectClients(opts: { homeDir?: string; skipCliProbe?: boolean 
         cliPath,
         configPath: info.configPath,
         status: hasExt ? "registered" : "unregistered",
-        detail: hasExt ? "pi-charset referenced in Pi settings" : "Install via `pi install npm:pi-charset`",
+        detail: hasExt ? "enpin referenced in Pi settings" : "Install via `pi install npm:enpin`",
       });
       continue;
     }
@@ -1419,7 +1480,7 @@ export function inspectClients(opts: { homeDir?: string; skipCliProbe?: boolean 
         continue;
       }
       if (!cur.entry) {
-        out.push({ id, label: info.label, detected: true, cliPath, configPath: info.configPath, status: "unregistered", detail: "Detected; pi-charset MCP not yet registered" });
+        out.push({ id, label: info.label, detected: true, cliPath, configPath: info.configPath, status: "unregistered", detail: "Detected; enpin MCP not yet registered" });
         continue;
       }
       const runnable = isRunnableEntrypoint(cur.entry.command, cur.entry.args);
@@ -1434,7 +1495,7 @@ export function inspectClients(opts: { homeDir?: string; skipCliProbe?: boolean 
         configPath: info.configPath,
         status: runnable ? "registered" : "degraded",
         detail: !runnable
-          ? "Registered entrypoint is missing or stale; run `pi-charset doctor --fix`"
+          ? "Registered entrypoint is missing or stale; run `enpin doctor --fix`"
           : `Registered in ${info.configPath} (${approvalTag}; MCP guarded; native tools require rules/hooks)`,
         entrypoint: cur.entry.command && cur.entry.args ? { command: cur.entry.command, args: cur.entry.args } : undefined,
       });
@@ -1456,7 +1517,7 @@ export function inspectClients(opts: { homeDir?: string; skipCliProbe?: boolean 
       continue;
     }
     if (!cur.entry) {
-      out.push({ id, label: info.label, detected: true, cliPath, configPath: info.configPath, status: "unregistered", detail: "Detected; pi-charset MCP not yet registered" });
+      out.push({ id, label: info.label, detected: true, cliPath, configPath: info.configPath, status: "unregistered", detail: "Detected; enpin MCP not yet registered" });
       continue;
     }
     const runnable = isRunnableEntrypoint(cur.entry.command, cur.entry.args);
@@ -1467,7 +1528,7 @@ export function inspectClients(opts: { homeDir?: string; skipCliProbe?: boolean 
       cliPath,
       configPath: info.configPath,
       status: runnable ? "registered" : "degraded",
-      detail: runnable ? `Registered in ${info.configPath}` : "Registered entrypoint is missing or stale; run `pi-charset doctor --fix`",
+      detail: runnable ? `Registered in ${info.configPath}` : "Registered entrypoint is missing or stale; run `enpin doctor --fix`",
       entrypoint: cur.entry.command && cur.entry.args ? { command: cur.entry.command, args: cur.entry.args } : undefined,
     });
   }
@@ -1481,13 +1542,15 @@ export function runSetup(opts: SetupOptions = {}): {
   results: SetupActionResult[];
   ruleResults: HostRuleActionResult[];
   smoke: SmokeTestResult | null;
+  mcpPackageSmokePassed: boolean | null;
+  liveHostVerification: "not_checked";
 } {
   const node = checkNodeRequirement();
   const explicitHome = Boolean(opts.homeDir);
   const home = defaultHome(opts.homeDir);
   const backupRoot = defaultBackupRoot(home, opts.stateDir);
   const nodePath = opts.nodePath || process.execPath;
-  const mcpEntryPath = opts.mcpEntryPath || path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "tools", "pi-charset-mcp.mjs");
+  const mcpEntryPath = opts.mcpEntryPath || path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "tools", "enpin-mcp.mjs");
   const nativeBinPath = opts.nativeBinPath && fs.existsSync(opts.nativeBinPath) ? opts.nativeBinPath : null;
   const dryRun = opts.dryRun === true;
   const manageRules = opts.rules !== false;
@@ -1499,6 +1562,8 @@ export function runSetup(opts: SetupOptions = {}): {
       results: [{ id: "codex", label: "Runtime", configPath: "", action: "failed", status: "degraded", detail: `Node ${node.current} does not meet ${node.required}. Upgrade Node.js and re-run.` }],
       ruleResults: [],
       smoke: null,
+      mcpPackageSmokePassed: null,
+      liveHostVerification: "not_checked",
     };
   }
 
@@ -1522,7 +1587,7 @@ export function runSetup(opts: SetupOptions = {}): {
         configPath: info.configPath,
         action: "skipped",
         status: piInsp.status,
-        detail: piInsp.status === "registered" ? "Already configured in Pi" : "Manage Pi extension via `pi install npm:pi-charset`",
+        detail: piInsp.status === "registered" ? "Already configured in Pi" : "Manage Pi extension via `pi install npm:enpin`",
       });
       continue;
     }
@@ -1579,23 +1644,16 @@ export function runSetup(opts: SetupOptions = {}): {
   let smoke: SmokeTestResult | null = null;
   if (!opts.uninstall && !opts.rollback && !dryRun && !opts.skipSmokeTest) {
     smoke = nativeBinPath ? verifyMcpSmoke(nativeBinPath, null) : verifyMcpSmoke(nodePath, mcpEntryPath);
-    if (smoke.ok) {
-      for (let i = 0; i < results.length; i++) {
-        if (results[i].status === "registered") {
-          results[i] = { ...results[i], status: "handshake_verified" };
-        }
-      }
-    }
   }
 
   const ok =
     results.every((r) => r.action !== "failed") &&
     ruleResults.every((r) => r.action !== "failed") &&
     (smoke === null || smoke.ok);
-  return { ok, node, results, ruleResults, smoke };
+  return { ok, node, results, ruleResults, smoke, mcpPackageSmokePassed: smoke?.ok ?? null, liveHostVerification: "not_checked" };
 }
 
-/** Repair ONLY pi-charset-owned stale/degraded MCP registrations (never touches user source files or custom hooks). */
+/** Repair ONLY enpin-owned stale/degraded MCP registrations (never touches user source files or custom hooks). */
 export function repairDegradedRegistrations(opts: { homeDir?: string; stateDir?: string; nodePath?: string; mcpEntryPath?: string; nativeBinPath?: string | null } = {}): SetupActionResult[] {
   const inspections = inspectClients({ homeDir: opts.homeDir, skipCliProbe: Boolean(opts.homeDir) });
   const degraded = inspections.filter((c) => c.id !== "pi" && c.status === "degraded" && c.entrypoint !== undefined);

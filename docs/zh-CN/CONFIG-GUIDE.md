@@ -1,4 +1,4 @@
-# 配置指南（`.pi-charset.json`）
+# 配置指南（`.enpin.json`）
 
 [English](../CONFIG-GUIDE.md) | 简体中文
 
@@ -8,15 +8,15 @@
 
 ## 1. 快速生成配置与脚手架
 
-在 Pi 会话内可直接通过脚手架命令扫描或初始化 `.pi-charset.json`（无需查找扩展包路径，写盘后自动刷新当前会话缓存）：
+在 Pi 会话内可直接通过脚手架命令扫描或初始化 `.enpin.json`（无需查找扩展包路径，写盘后自动刷新当前会话缓存）：
 
 ```text
-/charset-scan                        # 只读扫描目录编码与行尾分布
-/charset-scan --damaged              # 排查含 U+FFFD 或「锟斤拷」的历史受损文件
-/charset-init --dry-run              # 预览自动推断规则（不写盘）
-/charset-init                        # 根据工程声明与字节分布生成 .pi-charset.json
-/charset-init embedded-c             # 或套用预设模板：embedded-c | legacy-java-web | mixed-repo | all-utf8
-/charset-setup                       # 引导式提示模板：只读审计 + 预览确认
+/enpin-scan                        # 只读扫描目录编码与行尾分布
+/enpin-scan --damaged              # 排查含 U+FFFD 或「锟斤拷」的历史受损文件
+/enpin-init --dry-run              # 预览自动推断规则（不写盘）
+/enpin-init                        # 根据工程声明与字节分布生成 .enpin.json
+/enpin-init embedded-c             # 或套用预设模板：embedded-c | legacy-java-web | mixed-repo | all-utf8
+/enpin-setup                       # 引导式提示模板：只读审计 + 预览确认
 ```
 
 也可在终端中直接运行独立扫描脚本：
@@ -26,7 +26,7 @@
 node tools/scan-encoding.mjs D:/path/to/project
 node tools/scan-encoding.mjs D:/path/to/project --out report.csv
 
-# 2. 根据工程声明与字节分布生成 .pi-charset.json
+# 2. 根据工程声明与字节分布生成 .enpin.json
 node tools/scan-encoding.mjs D:/path/to/project --init --dry-run
 node tools/scan-encoding.mjs D:/path/to/project --init
 ```
@@ -35,15 +35,15 @@ node tools/scan-encoding.mjs D:/path/to/project --init
 1. **工程声明优先**：读取 Eclipse `.settings/org.eclipse.core.resources.prefs`、IDEA `.idea/encodings.xml`、Maven `pom.xml`、Gradle `build.gradle`、`.editorconfig` 与 `.gitattributes`。若某路径声明与该路径下超过 50% 的非 ASCII 文件实际字节冲突，跳过该声明并在配置文件头部注释中列出。
 2. **字节唯一候选**：无工程声明时，统计仅能通过单一候选编码无损回环的文件数。
 3. **最窄覆盖编码**：当非 UTF-8 文件均在多候选间歧义时，按 `GBK -> Big5 -> Shift_JIS -> EUC-KR -> EUC-JP -> GB18030` 顺序选取能覆盖全部已观测文件的最窄编码。
-4. **防覆盖保护**：若目标目录已存在 `.pi-charset.json`，默认以退出码 `1` 退出；传入 `--force` 才执行覆盖。
+4. **防覆盖保护**：若目标目录已存在 `.enpin.json`，默认以退出码 `1` 退出；传入 `--force` 才执行覆盖。
 
 ## 2. 零配置自适应模式（默认行为）
 
-当工作目录向上查找不到 `.pi-charset.json` 时，扩展默认运行在**零配置自适应模式**：
+当工作目录向上查找不到 `.enpin.json` 时，扩展默认运行在**零配置自适应模式**：
 - **已存在文件**：`read`、`write`、`edit` 直接根据文件自身字节判定编码。`GBK`、`GB18030`、`Big5`、`UTF-16` 与 `UTF-8` 文件在读取时自动解码为 UTF-8，在写入时自动保持原文件编码、原行尾（`CRLF` 或 `LF`）与 BOM，并默认启用全部三道写入门禁。
 - **新建文件与纯 ASCII 文件**：自动扫描同目录下最多 16 个相邻文件（优先匹配同语言后缀族，如 `.c`/`.h`），继承同目录的主流编码与行尾格式（同目录无传统编码文件时默认 `UTF-8`）。
 - **多编码搜索（`grep`）**：首趟搜索 UTF-8，并通过 BOM 自动识别 UTF-16。零配置时，正则与非 ASCII 字面量追加 GB18030 搜索趟，再按 `file:line` 去重。纯 ASCII 行上的命中无需分类或读取文件。纯 ASCII 正则也可能命中传统编码文本，例如使用 `\p{Han}` 时。
-- 仅在需要对新建/纯 ASCII 文件严格固定编码、指定单字节编码（`ISO-8859-1` + `force: true`）、跨编码迁移或开启 `transcodeBash` 时，才需要创建 `.pi-charset.json`。
+- 仅在需要对新建/纯 ASCII 文件严格固定编码、指定单字节编码（`ISO-8859-1` + `force: true`）、跨编码迁移或开启 `transcodeBash` 时，才需要创建 `.enpin.json`。
 
 ## 3. 配置字段参考
 
@@ -78,6 +78,8 @@ node tools/scan-encoding.mjs D:/path/to/project --init
 - 单字节编码（如 `ISO-8859-1`、`windows-1252`）对任意字节流都能回环，必须在 `override` 中显式设置 `"force": true` 才会生效。
 
 ### 3.2 写入目标编码决策表
+
+下表描述配置意图，不保证各后端的 `enpin_edit` 行为相同。为兼容各后端，请把 `force` 放在命中的 `overrides` 项里。既有文件的编码迁移请显式使用 `enpin_fix` 的 `convert`；参见 [MCP 编辑预览与编码规则](./MCP-AND-MULTI-AGENT.md)。
 
 | 磁盘文件状态 | 无转码意图（`writeEncoding == 读编码`） | 有转码意图（`writeEncoding != 读编码`） |
 |---|---|---|

@@ -22,8 +22,9 @@ import { createApplyPatchDefinition } from "./edit/apply-patch";
 import { formatHashlines } from "./edit/hashline";
 import { buildFileOutline, extractSymbolView, formatLineRanges, type LineRange } from "./read-view";
 import { NativeCharsetClient } from "./native-client";
+import { NapiCoreSession } from "./native-napi";
 import { normalizePathKey } from "./path-key";
-import { clearConfigCache, findNearestConfig, resolveLocale, shellRuleFor, CONFIG_FILENAME } from "./config";
+import { clearConfigCache, findNearestConfig, getRuntimeDefaults, resolveLocale, shellRuleFor, CONFIG_FILENAME } from "./config";
 import { clearClassifyCache, containsNul } from "./encoding/classify";
 import { detectSupportedImageMimeType } from "./encoding/mime";
 import { readPiShellSettings } from "./pi-settings";
@@ -90,9 +91,14 @@ function formatCharsetBadge(meta: ReadFileMeta | undefined): string | undefined 
 }
 
 export default function (pi: ExtensionAPI) {
+  const registerCommand: ExtensionAPI["registerCommand"] = (name, options) => {
+    pi.registerCommand(name, options);
+    pi.registerCommand(name.replace(/^enpin/, "charset"), options);
+  };
   const cwd = process.cwd();
 
   const scope = createReadScope();
+  const napiCore = new NapiCoreSession(cwd);
   const nativeClient = new NativeCharsetClient(cwd);
   const read = createReadToolDefinition(cwd);
   const readParams = Type.Object({
@@ -118,14 +124,6 @@ export default function (pi: ExtensionAPI) {
     prepareArguments: normalizeReadArgs as unknown as typeof read.prepareArguments,
     async execute(...args: Parameters<typeof read.execute>) {
       const epoch = scope.epoch;
-      let observed: { key: string; version: string } | undefined;
-      let fileMeta: ReadFileMeta | undefined;
-      const notes: string[] = [];
-      const readOps = makeReadOperations(
-        (key, version) => { observed = { key, version }; },
-        (note) => { if (notes.length < 6 && !notes.includes(note)) notes.push(note); },
-        (meta) => { fileMeta = meta; },
-      );
       const rawInput = normalizeReadArgs(args[1]) as {
         path?: string;
         offset?: number;
@@ -136,17 +134,181 @@ export default function (pi: ExtensionAPI) {
         hashlines?: boolean;
       } | undefined;
       const baseCwd = args[4]?.cwd || cwd;
+      const symbol = typeof rawInput?.symbol === "string" ? rawInput.symbol.trim() : "";
+
+      // Direct in-process Rust N-API fast path for plain text reads: single OS file open,
+      // in-Rust Pi-exact 2000-line/50KiB truncation (no multi-MiB FFI/JSON/Buffer copies),
+      // and zero extra fs.access/detectImageMimeType opens. Images, binary, non-integer
+      // ranges, and missing files fall through to Pi's read tool definition untouched.
+      const isSimpleRange =
+        (rawInput?.offset === undefined || (Number.isInteger(rawInput.offset) && rawInput.offset >= 0)) &&
+        (rawInput?.limit === undefined || (Number.isInteger(rawInput.limit) && rawInput.limit >= 0));
+      if (
+        typeof rawInput?.path === "string" &&
+        !symbol &&
+        rawInput.outline !== true &&
+        rawInput.ranges === undefined &&
+        isSimpleRange &&
+        napiCore.isAvailable()
+      ) {
+        if (args[2]?.aborted) throw new Error("Operation aborted");
+        let fastPath: string | null = null;
+        try {
+          fastPath = resolveEditPath(rawInput.path, baseCwd);
+        } catch {
+          fastPath = null;
+        }
+        if (fastPath) {
+          let napiRes: Awaited<ReturnType<NapiCoreSession["readPiFormatted"]>> = null;
+          let fallbackToPi = false;
+          const tryFastRead = (targetPath: string) =>
+            napiCore.readPiFormatted(
+              {
+                absPath: targetPath,
+                displayPath: rawInput.path,
+                offset: rawInput.offset,
+                limit: rawInput.limit,
+                hashlines: rawInput.hashlines ?? (getRuntimeDefaults()?.hashlines ? true : undefined),
+              },
+              args[2],
+            );
+          const isFallbackableReadErr = (m: string) =>
+            m.includes("[BINARY_FILE;") ||
+            m.includes("[UNSUPPORTED_FILE;") ||
+            m.includes("[UNKNOWN_ENCODING;") ||
+            m.includes("[AMBIGUOUS_ENCODING;");
+          try {
+            napiRes = await tryFastRead(fastPath);
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (isFallbackableReadErr(msg)) {
+              fallbackToPi = true;
+            } else if (msg.includes("[NOT_FOUND;")) {
+              const compat = await resolveReadPathCompat(rawInput.path, baseCwd);
+              if (compat !== fastPath) {
+                try {
+                  napiRes = await tryFastRead(compat);
+                } catch (err2) {
+                  const msg2 = err2 instanceof Error ? err2.message : String(err2);
+                  if (isFallbackableReadErr(msg2) || msg2.includes("[NOT_FOUND;")) {
+                    fallbackToPi = true;
+                  } else {
+                    throw err2;
+                  }
+                }
+              } else {
+                fallbackToPi = true;
+              }
+            } else {
+              throw err;
+            }
+          }
+          if (!fallbackToPi && napiRes) {
+            if (!args[2]?.aborted && scope.epoch === epoch && napiRes.version) {
+              scope.baselines.set(napiRes.key, napiRes.version);
+            }
+            const meta: ReadFileMeta = {
+              encoding: napiRes.encoding,
+              lineEnding: napiRes.eol as ReadFileMeta["lineEnding"],
+              bom: napiRes.bom,
+              kind:
+                napiRes.encoding === "UTF-8"
+                  ? napiRes.bom
+                    ? "utf8-bom"
+                    : "utf8"
+                  : napiRes.encoding === "UTF-16BE"
+                    ? "utf16be"
+                    : napiRes.encoding === "UTF-16LE"
+                      ? "utf16le"
+                      : "cjk",
+              transcoded: napiRes.transcoded,
+              bytesOnDisk: napiRes.bytesOnDisk,
+            };
+            const mixedNote = meta.lineEnding === "MIXED"
+              ? "\n[EOL: MIXED (CRLF+LF) — edits/writes refused until normalized via /enpin-normalize-eol]"
+              : "";
+            const content: AnyContentPart[] = mixedNote
+              ? [{ type: "text", text: napiRes.text }, { type: "text", text: mixedNote }]
+              : [{ type: "text", text: napiRes.text }];
+            const badge = formatCharsetBadge(meta);
+            let details: Record<string, unknown> | undefined;
+            if (napiRes.truncation || badge) {
+              details = {};
+              if (napiRes.truncation) details.truncation = napiRes.truncation;
+              if (badge) {
+                details.charset = { encoding: meta.encoding, lineEnding: meta.lineEnding, bom: meta.bom, badge };
+              }
+            }
+            return {
+              content,
+              details: details as typeof read.execute extends (...a: any[]) => Promise<infer R> ? R extends { details?: infer D } ? D : undefined : undefined,
+              structuredContent: toReadStructuredContent(content),
+            };
+          }
+        }
+      }
+
+      let observed: { key: string; version: string } | undefined;
+      let fileMeta: ReadFileMeta | undefined;
+      const notes: string[] = [];
+      const readOps = makeReadOperations(
+        (key, version) => { observed = { key, version }; },
+        (note) => { if (notes.length < 6 && !notes.includes(note)) notes.push(note); },
+        (meta) => { fileMeta = meta; },
+      );
       const absPath = typeof rawInput?.path === "string" ? await resolveReadPathCompat(rawInput.path, baseCwd) : null;
       const cfgHashlines = rawInput?.hashlines !== undefined
         ? rawInput.hashlines
         : (await findNearestConfig(absPath ? path.dirname(absPath) : baseCwd))?.config.hashlines === true;
-
-      const symbol = typeof rawInput?.symbol === "string" ? rawInput.symbol.trim() : "";
-      // Specialized text views use the native core when available. Pi still owns image and plain-read formatting.
+      // Specialized text views use the in-process Rust N-API core first (zero child-process IPC),
+      // falling back to the persistent Rust stdio client and then TypeScript.
       if (absPath && (symbol || rawInput?.outline === true || rawInput?.ranges !== undefined)) {
         if (args[2]?.aborted) throw new Error("Operation aborted");
+        if (napiCore.isAvailable()) {
+          let napiView: Awaited<ReturnType<NapiCoreSession["read"]>> = null;
+          try {
+            napiView = await napiCore.read(
+              {
+                absPath,
+                hashlines: cfgHashlines,
+                ...(symbol
+                  ? { symbol }
+                  : rawInput?.outline === true
+                    ? { outline: true, offset: rawInput.offset, limit: rawInput.limit }
+                    : { ranges: rawInput?.ranges }),
+              },
+              args[2],
+            );
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (!msg.includes("[BINARY_FILE;") && !msg.includes("[UNKNOWN_ENCODING;")) {
+              throw err;
+            }
+          }
+          if (napiView) {
+            if (!args[2]?.aborted && scope.epoch === epoch && napiView.version) {
+              scope.baselines.set(napiView.key, napiView.version);
+            }
+            const content = [{ type: "text" as const, text: napiView.text }];
+            const meta: ReadFileMeta = {
+              encoding: napiView.encoding,
+              lineEnding: napiView.eol as ReadFileMeta["lineEnding"],
+              bom: napiView.bom,
+              kind: napiView.encoding === "UTF-8" ? (napiView.bom ? "utf8-bom" : "utf8") : napiView.encoding === "UTF-16BE" ? "utf16be" : napiView.encoding === "UTF-16LE" ? "utf16le" : "cjk",
+              transcoded: napiView.transcoded,
+              bytesOnDisk: napiView.bytesOnDisk,
+            };
+            const badge = formatCharsetBadge(meta);
+            const charsetDetail = badge ? { charset: { encoding: meta.encoding, lineEnding: meta.lineEnding, bom: meta.bom, badge } } : undefined;
+            return {
+              content,
+              details: charsetDetail as typeof read.execute extends (...a: any[]) => Promise<infer R> ? R extends { details?: infer D } ? D : undefined : undefined,
+              structuredContent: toReadStructuredContent(content),
+            };
+          }
+        }
         const nativeRes = await nativeClient.callTool(
-          "charset_read",
+          "enpin_read",
           {
             cwd: baseCwd,
             path: absPath,
@@ -158,7 +320,7 @@ export default function (pi: ExtensionAPI) {
           args[2],
         );
         if (nativeRes?.isError && !["BINARY_FILE", "UNKNOWN_ENCODING"].includes(String(nativeRes.structuredContent?.code))) {
-          throw new Error(nativeRes.text || "Native charset_read view failed");
+          throw new Error(nativeRes.text || "Native enpin_read view failed");
         }
         if (nativeRes && !nativeRes.isError) {
           const ver = typeof nativeRes.structuredContent?.version === "string" ? nativeRes.structuredContent.version : null;
@@ -246,7 +408,44 @@ export default function (pi: ExtensionAPI) {
         }
       }
 
-      const call = createReadToolDefinition(baseCwd, { operations: readOps });
+      // Plain text reads warm the in-process Rust N-API cache + NTFS USN snapshot so subsequent
+      // edits validate against live kernel USN in ~55us, while delegating final truncation/image
+      // formatting to Pi's read tool definition.
+      const effectiveReadOps = absPath && napiCore.isAvailable()
+        ? {
+            ...readOps,
+            async readFile(targetPath: string): Promise<Buffer> {
+              try {
+                const res = await napiCore.read({ absPath: targetPath, fullText: true }, args[2]);
+                if (res) {
+                  observed = { key: res.key, version: res.version };
+                  fileMeta = {
+                    encoding: res.encoding,
+                    lineEnding: res.eol as ReadFileMeta["lineEnding"],
+                    bom: res.bom,
+                    kind: res.encoding === "UTF-8" ? (res.bom ? "utf8-bom" : "utf8") : res.encoding === "UTF-16BE" ? "utf16be" : res.encoding === "UTF-16LE" ? "utf16le" : "cjk",
+                    transcoded: res.transcoded,
+                    bytesOnDisk: res.bytesOnDisk,
+                  };
+                  return Buffer.from(res.text, "utf8");
+                }
+              } catch (err) {
+                const msg = err instanceof Error ? err.message : String(err);
+                if (
+                  !msg.includes("[BINARY_FILE;") &&
+                  !msg.includes("[UNSUPPORTED_FILE;") &&
+                  !msg.includes("[UNKNOWN_ENCODING;") &&
+                  !msg.includes("[AMBIGUOUS_ENCODING;")
+                ) {
+                  throw err;
+                }
+              }
+              return readOps.readFile(targetPath);
+            },
+          }
+        : readOps;
+
+      const call = createReadToolDefinition(baseCwd, { operations: effectiveReadOps });
       const callArgs = (rawInput !== undefined ? [args[0], rawInput, args[2], args[3], args[4]] : args) as Parameters<typeof read.execute>;
       const result = await call.execute(...callArgs);
       if (!args[2]?.aborted && scope.epoch === epoch && observed && result.content.some((part) => part.type === "text")) {
@@ -267,7 +466,7 @@ export default function (pi: ExtensionAPI) {
       }
       const suffix = notesToSuffix(notes);
       const mixedNote = fileMeta?.lineEnding === "MIXED"
-        ? "\n[EOL: MIXED (CRLF+LF) — edits/writes refused until normalized via /charset-normalize-eol]"
+        ? "\n[EOL: MIXED (CRLF+LF) — edits/writes refused until normalized via /enpin-normalize-eol]"
         : "";
       const finalSuffix = suffix + mixedNote;
       const finalContent = finalSuffix ? [...content, { type: "text" as const, text: finalSuffix }] : content;
@@ -320,6 +519,11 @@ export default function (pi: ExtensionAPI) {
       const call = createWriteToolDefinition(baseCwd, { operations: invocationOps });
       const callArgs = (normalized !== undefined ? [args[0], normalized, args[2], args[3], args[4]] : args) as Parameters<typeof writeDef.execute>;
       const result = await call.execute(...callArgs);
+      if (outcome?.changed && typeof normalized?.path === "string") {
+        try {
+          napiCore.invalidatePath(resolveEditPath(normalized.path, baseCwd));
+        } catch { /* non-fatal */ }
+      }
       if (!outcome) return result;
       const details = { ...(result.details && typeof result.details === "object" ? result.details : {}), charset: outcome };
       if (!outcome.applied && !outcome.changed) {
@@ -337,10 +541,10 @@ export default function (pi: ExtensionAPI) {
       };
     },
   });
-  pi.registerTool(createCharsetEditDefinition(cwd, scope));
+  pi.registerTool(createCharsetEditDefinition(cwd, scope, napiCore));
   pi.registerTool(createApplyPatchDefinition(cwd, scope));
 
-  pi.registerTool(createEncodingGrepDefinition(cwd, nativeClient));
+  pi.registerTool(createEncodingGrepDefinition(cwd, nativeClient, napiCore));
 
   let notePromise: Promise<string | null> | null = null;
   const noteOnce = () => {
@@ -354,6 +558,7 @@ export default function (pi: ExtensionAPI) {
     clearReadBaselines(scope);
     clearClassifyCache();
     _resetOsEncodingCache();
+    napiCore.clearSession();
     notePromise = null;
   };
 
@@ -367,32 +572,41 @@ export default function (pi: ExtensionAPI) {
     const isEn = resolveLocale(found?.config.locale) === "en";
     const cfgFile = found ? (found.configPath ?? path.join(found.configDir, CONFIG_FILENAME)) : null;
     const st = nativeClient.status();
-    const engineSummaryEn = st.engine === "rust-native"
-      ? `rust-native (grep and read symbol/outline/ranges via persistent child; plain read/write/edit/patch via ts; ${st.reason})`
-      : `node (${st.reason})`;
-    const engineSummaryZh = st.engine === "rust-native"
-      ? `rust-native（grep、read 的 symbol/outline/ranges 走常驻原生子进程；普通 read、write/edit/patch 走 ts；${st.reason}）`
-      : `node（${st.reason}）`;
+    const napiSt = napiCore.getStatus();
+    const engineSummaryEn = napiSt.engine === "rust-napi"
+      ? `rust-native (in-process N-API core for read, edit, grep, and undo; ${napiSt.reason})`
+      : st.engine === "rust-native"
+        ? st.running
+          ? `rust-native (grep and read symbol/outline/ranges via persistent child; plain read/write/edit/patch via ts; ${st.reason})`
+          : "rust-native configured (" + st.reason + ")"
+        : `node (${st.reason})`;
+    const engineSummaryZh = napiSt.engine === "rust-napi"
+      ? `rust-native（进程内原生 Rust N-API 核心统一接管 read、edit、grep 与撤销；${napiSt.reason}）`
+      : st.engine === "rust-native"
+        ? st.running
+          ? `rust-native（grep、read 的 symbol/outline/ranges 走常驻原生子进程；普通 read、write/edit/patch 走 ts；${st.reason}）`
+          : "rust-native 已配置（" + st.reason + "）"
+        : `node（${st.reason}）`;
     const lines = isEn
       ? [
-          `pi-charset v${PLUGIN_VERSION} (Pi ${VERSION})`,
+          `enpin v${PLUGIN_VERSION} (Pi ${VERSION})`,
           `Engine: ${engineSummaryEn}`,
           `cwd: ${baseCwd}`,
           cfgFile
             ? `Config: ${cfgFile}`
             : `Config: zero-config adaptive mode (no ${CONFIG_FILENAME}; deterministic byte classification + sibling inference)`,
           "Tools: read (outline, symbol, ranges, hashlines) / write / edit (edits, hashlines, patch, wholeFile) / apply_patch / grep (multi-encoding)",
-          "Commands: /charset-status | /charset-explain <path> | /charset-normalize-eol <path> --to crlf|lf | /charset-convert <path> --to <enc> | /charset-undo | /charset-scan | /charset-init",
+          "Commands: /enpin-status | /enpin-explain <path> | /enpin-normalize-eol <path> --to crlf|lf | /enpin-convert <path> --to <enc> | /enpin-undo | /enpin-scan | /enpin-init",
         ]
       : [
-          `pi-charset v${PLUGIN_VERSION}（Pi ${VERSION}）`,
+          `enpin v${PLUGIN_VERSION}（Pi ${VERSION}）`,
           `核心引擎: ${engineSummaryZh}`,
           `cwd: ${baseCwd}`,
           cfgFile
             ? `配置: ${cfgFile}`
             : `配置: 零配置自适应模式（未放置 ${CONFIG_FILENAME}，按文件字节与同目录上下文自动读写）`,
           "接管: read（支持 outline、symbol、ranges、hashlines）/ write / edit（Search/Replace、Hashline、Patch、Whole File）/ apply_patch / grep（多编码搜索）",
-          `命令: /charset-status | /charset-explain <路径> | /charset-normalize-eol <路径> --to crlf|lf | /charset-convert <路径> --to <编码> | /charset-undo | /charset-scan | /charset-init`,
+          `命令: /enpin-status | /enpin-explain <路径> | /enpin-normalize-eol <路径> --to crlf|lf | /enpin-convert <路径> --to <编码> | /enpin-undo | /enpin-scan | /enpin-init`,
         ];
     if (found?.config.transcodeBash && !registeredShellTools) {
       lines.push(
@@ -412,6 +626,15 @@ export default function (pi: ExtensionAPI) {
         ? "Note: if another extension registers the same file tools, Pi's extension load order applies (last registered wins)."
         : "说明: 若其它扩展注册了同名文件工具，以 Pi 的扩展加载顺序为准（后注册者生效）。",
     );
+    lines.push(
+      napiSt.engine === "rust-napi"
+        ? isEn
+          ? "Pi routes: read, exact edit, grep, and their /enpin-undo use the in-process Rust N-API core (with TypeScript fallback for write, hashlines/patch/wholeFile, apply_patch, and images)."
+          : "Pi 工具路由：read、精确 edit、grep 及其 /enpin-undo 走进程内原生 Rust N-API 核心（write、hashlines/patch/wholeFile、apply_patch 和图片走本地 TypeScript 或回退）。"
+        : isEn
+          ? "Pi routes: plain read, write, edit, apply_patch and /enpin-undo use local TypeScript. Only grep and read with symbol, outline or ranges can use Rust and may fall back. Engine status is not the last tool route."
+          : "Pi 工具路由：普通 read、write、edit、apply_patch 和 /enpin-undo 走本地 TypeScript。只有 grep 和带 symbol、outline 或 ranges 的 read 可走 Rust，并可能回退。核心引擎状态不代表上一次工具实际走的后端。",
+    );
     ctx.ui?.notify?.(lines.join("\n"), "info");
   };
 
@@ -422,7 +645,7 @@ export default function (pi: ExtensionAPI) {
     try { notifyResult(ctx, await fn()); } catch (e) { ctx.ui?.notify?.(e instanceof Error ? e.message : String(e), "warning"); }
   };
 
-  pi.registerCommand("charset", {
+  registerCommand("enpin", {
     description: "零门槛一键体检与修复（无参数体检 | fix [路径] 一键修混合换行 | setup 生成配置）",
     handler: async (args: string, ctx: any) => {
       const baseCwd = ctx?.cwd || cwd;
@@ -440,16 +663,16 @@ export default function (pi: ExtensionAPI) {
         return notifyResult(ctx, res);
       }
       if (sub === "status") return statusHandler("", ctx);
-      ctx.ui?.notify?.("用法: /charset [fix [路径] [--dry-run] | setup | status]", "info");
+      ctx.ui?.notify?.("用法: /enpin [fix [路径] [--dry-run] | setup | status]", "info");
     },
   });
 
-  pi.registerCommand("charset-status", {
+  registerCommand("enpin-status", {
     description: "编码扩展状态：插件与 Pi 版本、cwd、生效模式与接管范围",
     handler: statusHandler,
   });
 
-  pi.registerCommand("charset-init", {
+  registerCommand("enpin-init", {
     description: `生成 ${CONFIG_FILENAME} 配置脚手架（支持自动扫描或模板 ${PRESET_TEMPLATES.join("/")}）`,
     handler: async (args: string, ctx: any) => {
       const res = await runCharsetInit(ctx?.cwd || cwd, args);
@@ -458,7 +681,7 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
-  pi.registerCommand("charset-undo", {
+  registerCommand("enpin-undo", {
     description: "撤销本会话最近一次 write/edit 或整批 apply_patch（恢复写入前字节；文件其后有改动则拒绝）",
     handler: async (args: string, ctx: any) => {
       const baseCwd = ctx?.cwd || cwd;
@@ -469,7 +692,8 @@ export default function (pi: ExtensionAPI) {
         const text = journal.length
           ? journal.map((e) => {
               const tag = e.batchId !== undefined ? `[B${e.batchId}]`.padEnd(6) : "      ";
-              const beforeLabel = e.before ? `${e.before.length}B` : isEn ? "new" : "新建";
+              const beforeLen = e.before?.length ?? e.beforeBytes ?? null;
+              const beforeLabel = beforeLen !== null ? `${beforeLen}B` : isEn ? "new" : "新建";
               const afterLabel = e.afterBytes !== null ? `${e.afterBytes}B` : isEn ? "deleted" : "删除";
               return `${tag} #${e.id}  ${new Date(e.time).toLocaleTimeString()}  ${e.op.padEnd(6)}  ${path.relative(baseCwd, e.absPath) || e.absPath}  (${beforeLabel} → ${afterLabel})`;
             }).join("\n")
@@ -480,7 +704,7 @@ export default function (pi: ExtensionAPI) {
       if (/^--?h(elp)?$/.test(target)) {
         ctx.ui?.notify?.(
           isEn
-            ? "Usage: /charset-undo [list | b<batchId> | #<id> | <path>]\nReverts the latest session write (or whole apply_patch batch); refuses if modified externally."
+            ? "Usage: /enpin-undo [list | b<batchId> | #<id> | <path>]\nReverts the latest session write (or whole apply_patch batch); refuses if modified externally."
             : UNDO_USAGE,
           "info",
         );
@@ -490,11 +714,12 @@ export default function (pi: ExtensionAPI) {
       if (result.ok) {
         const items = result.entries ?? [{ entry: result.entry, action: result.action }];
         if (items.length > 1) {
-          const detail = items.map(({ entry: e, action }) =>
-            isEn
-              ? `  #${e.id} ${e.op}: ${action === "removed" ? "removed added file" : `restored ${e.before!.length}B`} ${path.relative(baseCwd, e.absPath) || e.absPath}`
-              : `  #${e.id} ${e.op}: ${action === "removed" ? "已删除新建文件" : `已恢复 ${e.before!.length}B`} ${path.relative(baseCwd, e.absPath) || e.absPath}`,
-          ).join("\n");
+          const detail = items.map(({ entry: e, action }) => {
+            const restoredLen = e.before?.length ?? e.beforeBytes ?? 0;
+            return isEn
+              ? `  #${e.id} ${e.op}: ${action === "removed" ? "removed added file" : `restored ${restoredLen}B`} ${path.relative(baseCwd, e.absPath) || e.absPath}`
+              : `  #${e.id} ${e.op}: ${action === "removed" ? "已删除新建文件" : `已恢复 ${restoredLen}B`} ${path.relative(baseCwd, e.absPath) || e.absPath}`;
+          }).join("\n");
           ctx.ui?.notify?.(
             isEn
               ? `Reverted batch${result.batchId !== undefined ? ` B${result.batchId}` : ""} (${items.length} items):\n${detail}`
@@ -503,17 +728,18 @@ export default function (pi: ExtensionAPI) {
           );
         } else {
           const e = result.entry;
+          const restoredLen = e.before?.length ?? e.beforeBytes ?? 0;
           ctx.ui?.notify?.(
             isEn
-              ? `Undid${result.batchId !== undefined ? ` [B${result.batchId}]` : ""} #${e.id} (${e.op}): ${result.action === "removed" ? "removed created file" : `restored ${e.before!.length}B`} ${path.relative(baseCwd, e.absPath) || e.absPath}`
-              : `已撤销${result.batchId !== undefined ? ` [B${result.batchId}]` : ""} #${e.id}（${e.op}）：${result.action === "removed" ? "已删除本扩展新建的文件" : `已恢复写入前的 ${e.before!.length} 字节`} ${path.relative(baseCwd, e.absPath) || e.absPath}`,
+              ? `Undid${result.batchId !== undefined ? ` [B${result.batchId}]` : ""} #${e.id} (${e.op}): ${result.action === "removed" ? "removed created file" : `restored ${restoredLen}B`} ${path.relative(baseCwd, e.absPath) || e.absPath}`
+              : `已撤销${result.batchId !== undefined ? ` [B${result.batchId}]` : ""} #${e.id}（${e.op}）：${result.action === "removed" ? "已删除本扩展新建的文件" : `已恢复写入前的 ${restoredLen} 字节`} ${path.relative(baseCwd, e.absPath) || e.absPath}`,
             "info",
           );
         }
       } else {
         ctx.ui?.notify?.(
           isEn
-            ? `${result.reason}\nUsage: /charset-undo [list | b<batchId> | #<id> | <path>]`
+            ? `${result.reason}\nUsage: /enpin-undo [list | b<batchId> | #<id> | <path>]`
             : `${result.reason}\n${UNDO_USAGE}`,
           "warning",
         );
@@ -521,26 +747,26 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
-  pi.registerCommand("charset-scan", {
+  registerCommand("enpin-scan", {
     description: "扫描当前工程目录的编码与行尾分布（支持 --damaged 排查历史乱码）",
     handler: async (args: string, ctx: any) => notifyResult(ctx, await runCharsetScan(ctx?.cwd || cwd, args)),
   });
 
-  pi.registerCommand("charset-explain", {
+  registerCommand("enpin-explain", {
     description: "解释指定文件的字节判定、命中规则、读写编码、BOM/EOL 与项目线索",
     handler: async (args: string, ctx: any) => {
       const baseCwd = ctx?.cwd || cwd;
       const toks = tokenizeCommandArgs(args);
       if (toks.length !== 1 || /^--?h(elp)?$/i.test(toks[0])) {
-        ctx.ui?.notify?.("用法: /charset-explain <文件路径>", "info");
+        ctx.ui?.notify?.("用法: /enpin-explain <文件路径>", "info");
         return;
       }
       notifyResult(ctx, await explainFileEncoding(resolveEditPath(toks[0], baseCwd), baseCwd));
     },
   });
 
-  pi.registerCommand("charset-normalize-eol", {
-    description: "安全统一混合换行文件（保持原编码与 BOM，可 /charset-undo）",
+  registerCommand("enpin-normalize-eol", {
+    description: "安全统一混合换行文件（保持原编码与 BOM，可 /enpin-undo）",
     handler: async (args: string, ctx: any) => {
       const baseCwd = ctx?.cwd || cwd;
       const toks = tokenizeCommandArgs(args);
@@ -553,13 +779,13 @@ export default function (pi: ExtensionAPI) {
           if (v === "CRLF" || v === "LF") to = v;
         } else if (!t.startsWith("-") && !filePath) filePath = t;
       }
-      if (!filePath || !to) return ctx.ui?.notify?.("用法: /charset-normalize-eol <文件路径> --to crlf|lf [--dry-run]", "warning");
+      if (!filePath || !to) return ctx.ui?.notify?.("用法: /enpin-normalize-eol <文件路径> --to crlf|lf [--dry-run]", "warning");
       await runSafe(ctx, () => normalizeFileLineEndings(resolveEditPath(filePath, baseCwd), to!, scope, dryRun));
     },
   });
 
-  pi.registerCommand("charset-convert", {
-    description: "受控转码（带闸门 1/2 预检与 /charset-undo，无需关闭 shellGuard 或手跑 iconv）",
+  registerCommand("enpin-convert", {
+    description: "受控转码（带闸门 1/2 预检与 /enpin-undo，无需关闭 shellGuard 或手跑 iconv）",
     handler: async (args: string, ctx: any) => {
       const baseCwd = ctx?.cwd || cwd;
       const toks = tokenizeCommandArgs(args);
@@ -573,7 +799,7 @@ export default function (pi: ExtensionAPI) {
         else if (!t.startsWith("-") && !filePath) filePath = t;
       }
       if (!filePath || !to) {
-        return ctx.ui?.notify?.("用法: /charset-convert <文件路径> --to <UTF-8|GB18030|GBK|UTF-16LE|...> [--bom|--no-bom] [--dry-run]", "warning");
+        return ctx.ui?.notify?.("用法: /enpin-convert <文件路径> --to <UTF-8|GB18030|GBK|UTF-16LE|...> [--bom|--no-bom] [--dry-run]", "warning");
       }
       await runSafe(ctx, () => convertFileEncoding(resolveEditPath(filePath, baseCwd), to, scope, { bom, dryRun }));
     },
@@ -604,6 +830,7 @@ export default function (pi: ExtensionAPI) {
     resetAllCaches();
   });
   pi.on("session_shutdown", async () => {
+    napiCore.destroy();
     await nativeClient.close();
   });
   pi.on("resources_discover", async (event) => {
@@ -656,8 +883,8 @@ export default function (pi: ExtensionAPI) {
           const isEn = resolveLocale((await findNearestConfig(ctx?.cwd || cwd))?.config.locale) === "en";
           ctx.ui?.notify?.(
             isEn
-              ? `[pi-charset] Detected garbled shell output (U+FFFD). Run /charset setup and enable "transcodeBash": true (then /reload) to auto-transcode compiler output.`
-              : `[pi-charset] 检测到终端输出含乱码（U+FFFD）。可执行 /charset setup 并在 .pi-charset.json 中设 "transcodeBash": true（然后 /reload）自动转码编译输出。`,
+              ? `[enpin] Detected garbled shell output (U+FFFD). Run /enpin setup and enable "transcodeBash": true (then /reload) to auto-transcode compiler output.`
+              : `[enpin] 检测到终端输出含乱码（U+FFFD）。可执行 /enpin setup 并在 .enpin.json 中设 "transcodeBash": true（然后 /reload）自动转码编译输出。`,
             "info",
           );
         }

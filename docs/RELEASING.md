@@ -6,10 +6,10 @@ English | [简体中文](./zh-CN/RELEASING.md)
 
 ## Versioning Policy
 
-`pi-charset` follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html):
+`enpin` follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html):
 - **Patch (`0.1.x`)**: Encoding edge-case fixes, platform compatibility fixes, performance improvements, and documentation updates.
 - **Minor (`0.x.0`)**: Backward-compatible configuration options, commands, or tool capabilities.
-- **Major (`x.0.0`)**: Breaking changes to `.pi-charset.json` schema, default gate behavior, or minimum supported Node/Pi versions.
+- **Major (`x.0.0`)**: Breaking changes to `.enpin.json` schema, default gate behavior, or minimum supported Node/Pi versions.
 
 ## Version Invariants
 
@@ -58,5 +58,7 @@ Pushing a `v*.*.*` tag triggers `.github/workflows/release.yml`:
 1. **Cross-Platform Verification (`verify`)**: Runs `npm ci`, `node tools/check-release.mjs --tag vX.Y.Z`, `npm run typecheck`, and `npm test` on Ubuntu and Windows.
 2. **GitHub Release (`github-release`)**: Extracts the matching section from `CHANGELOG.md`, builds the `.tgz` package via `npm pack`, and publishes a GitHub Release with the tarball attached.
 3. **Optional npm Registry Publish (`npm-publish`)**: Publishes with provenance via GitHub OIDC Trusted Publishing when `ENABLE_NPM_PUBLISH` is `true`.
+
+Keep `ENABLE_NPM_PUBLISH=false` during migration. Verify ownership of the `enpin` package and configure npm trusted publishing for `release.yml` in `ethan-blue/enpin` before enabling it. The old `pi-charset` publishing grant belongs to a different package.
 
 Tags with a SemVer prerelease suffix (such as `v0.1.5-rc.1`) are marked as prereleases on GitHub and use the `next` dist-tag on npm. Stable releases use `latest`.

@@ -1,16 +1,18 @@
 // Controlled encoding maintenance, rule inspection, and workspace health checks:
-// - /charset, /charset fix, /charset-explain, /charset-normalize-eol, /charset-convert
+// - /enpin, /enpin fix, /enpin-explain, /enpin-normalize-eol, /enpin-convert
 import { constants } from "node:fs";
 import { access, lstat, readdir, readFile, stat } from "node:fs/promises";
 import * as path from "node:path";
-import { detectProjectHints, detectProjectHintsAsync, findNearestConfig, resolveLocale, CONFIG_FILENAME, type ProjectHint, type ResolvedConfig } from "./config";
-import { classifyBuffer, describeVerdict, type Verdict } from "./encoding/classify";
+import { detectProjectHints, detectProjectHintsAsync, findNearestConfig, getRuntimeDefaults, resolveFileRule, resolveLocale, CONFIG_FILENAME, NARROW_CJK_ORDER, type ProjectHint, type ResolvedConfig } from "./config";
+import { classifyBuffer, describeVerdict, exactRoundTrip, type Verdict } from "./encoding/classify";
 import {
   canEncodeAll,
+  decodeTextBody,
   decodeToUtf8,
   encodeFromUtf8,
   formatUnmappableDetails,
   isSupportedEncoding,
+  isWellFormed,
   normalizeEncoding,
   unmappableDetails,
 } from "./encoding/converter";
@@ -42,8 +44,23 @@ export interface MaintenanceResult {
   readonly batchId?: number;
 }
 
-/** Produce a full `git check-ignore -v` style explanation of how pi-charset reads and writes `absPath`. */
-export async function explainFileEncoding(absPath: string, cwd: string): Promise<MaintenanceResult> {
+const MAX_ENCODING_DIAGNOSTIC_BYTES = 64 * 1024;
+const DUAL_UTF8_GBK_NOTE =
+  "  Encoding ambiguity (diagnostic only): UTF-8 and GBK both round-trip these bytes but decode to different text. Display remains UTF-8. Confirm the source encoding rule before a non-ASCII edit.";
+
+function hasUtf8GbkDiagnostic(raw: Buffer | null, plan: Awaited<ReturnType<typeof resolveReadPlan>>): boolean {
+  const defaults = getRuntimeDefaults();
+  if (!raw || raw.length === 0 || raw.length > MAX_ENCODING_DIAGNOSTIC_BYTES || !plan.rule.adaptive ||
+      defaults?.sourceEncoding || defaults?.writeEncoding || defaults?.preferSourceOverUtf8 ||
+      plan.verdict.kind !== "utf8" || plan.verdict.bom || detectSupportedImageMimeType(raw)) return false;
+  // Only the whole immutable snapshot may prove a second exact interpretation.
+  if (!exactRoundTrip(raw, "GBK")) return false;
+  const gbk = decodeToUtf8(raw, "GBK");
+  return !gbk.includes("\uFFFD") && gbk !== raw.toString("utf8");
+}
+
+/** Produce a full `git check-ignore -v` style explanation of how enpin reads and writes `absPath`. */
+export async function explainFileEncoding(absPath: string, cwd: string, checkUtf8GbkAmbiguity = false): Promise<MaintenanceResult> {
   const rel = path.relative(cwd, absPath) || absPath;
   const found = await findNearestConfig(path.dirname(absPath));
   let raw: Buffer | null = null;
@@ -68,17 +85,18 @@ export async function explainFileEncoding(absPath: string, cwd: string): Promise
   const hints = await detectProjectHintsAsync(found?.configDir ?? cwd);
 
   const lines = [
-    `[charset-explain] ${rel} (${statDesc})`,
+    `[enpin-explain] ${rel} (${statDesc})`,
     `  Config: ${found ? `${found.configPath ?? path.join(found.configDir, CONFIG_FILENAME)}${readPlan.rule.matchedPattern ? ` (override "${readPlan.rule.matchedPattern}")` : " (root rule)"}` : "zero-config adaptive mode"}`,
     `  Byte verdict: ${raw ? describeVerdict(readPlan.verdict) : "N/A (new file)"}`,
     `  Read encoding: ${readPlan.encoding}${readPlan.verdict.bom ? " (with BOM)" : ""}`,
     `  Write target: ${writePlan.encoding ?? "REJECTED"}${writePlan.addBom ? ` (BOM: ${writePlan.addBom})` : ""}`,
-    `  Line endings: ${eol}${eol === "MIXED" ? " (writes refused; run /charset-normalize-eol)" : ""}`,
+    `  Line endings: ${eol}${eol === "MIXED" ? " (writes refused; run /enpin-normalize-eol)" : ""}`,
     `  Gates: unmappable=${readPlan.rule.unmappable}, verifyWrite=${readPlan.rule.verifyWrite}, protectUtf8=${readPlan.rule.protectUtf8}, force=${readPlan.rule.force}`,
   ];
   if (readPlan.verdict.candidates.length > 1) {
-    lines.push(`  Candidates: ${readPlan.verdict.candidates.join(", ")}${readPlan.verdict.crossFamilyAmbiguous ? " (AMBIGUOUS — declare encoding in .pi-charset.json)" : ""}`);
+    lines.push(`  Candidates: ${readPlan.verdict.candidates.join(", ")}${readPlan.verdict.crossFamilyAmbiguous ? " (AMBIGUOUS — declare encoding in .enpin.json)" : ""}`);
   }
+  if (checkUtf8GbkAmbiguity && hasUtf8GbkDiagnostic(raw, readPlan)) lines.push(DUAL_UTF8_GBK_NOTE);
   if (writePlan.reject) lines.push(`  Write status: REJECTED — ${writePlan.reject}`);
   if (hints.length) {
     lines.push(`  Project hints: ${hints.map((h) => `${h.source}(${h.detail})`).join("; ")}`);
@@ -122,13 +140,30 @@ async function loadEditableTarget(absPath: string): Promise<{ raw: Buffer; encod
     throw new CharsetFault(`[GATE3_REJECTED; not_applied] Refused to modify ${plan.verdict.kind.toUpperCase()} file: ${absPath}`, {
       code: plan.verdict.kind === "binary" ? "BINARY_FILE" : "UNKNOWN_ENCODING",
       category: "policy", phase: "detect", outcome: "not_applied", retryable: false,
-      actionHint: "Inspect the file with charset_check before attempting conversion.", fileBytes: raw.length,
+      actionHint: "Inspect the file with enpin_check before attempting conversion.", fileBytes: raw.length,
     });
   }
-  const encoding = plan.verdict.kind === "ascii"
-    ? normalizeEncoding(plan.rule.writeEncoding || plan.rule.sourceEncoding)
-    : plan.verdict.encoding;
+  // Maintenance decodes the existing bytes, not the configured target for future writes.
+  // In particular, an ASCII verdict is single-byte UTF-8 even under a UTF-16 rule.
+  const encoding = plan.verdict.encoding;
   return { raw, encoding, bomLen: leadingBomLength(raw, encoding), rule: plan.rule, verdict: plan.verdict };
+}
+
+/** Reject bytes the source decoder cannot preserve before any maintenance plan is applied. */
+function decodeMaintenanceSource(absPath: string, body: Buffer, encoding: string): string {
+  const text = decodeTextBody(body, encoding);
+  // The character itself is valid text (for example EF BF BD in UTF-8).
+  // Only reject when the original source bytes cannot be proved round-trip safe.
+  const invalidUtf16 = (encoding === "UTF-16LE" || encoding === "UTF-16BE") &&
+    ((body.length & 1) !== 0 || !isWellFormed(text));
+  if (invalidUtf16 || (text.includes("\ufffd") && !encodeFromUtf8(text, encoding).equals(body))) {
+    throw new CharsetFault(`[UNKNOWN_ENCODING; not_applied] Cannot safely decode the original bytes of ${absPath} as ${encoding}.`, {
+      code: "UNKNOWN_ENCODING", category: "policy", phase: "decode", outcome: "not_applied", retryable: false,
+      applied: false, encoding,
+      actionHint: "Inspect the original bytes and verify the source encoding before normalizing or converting.",
+    });
+  }
+  return text;
 }
 
 async function commitMaintenanceWrite(
@@ -163,7 +198,7 @@ async function commitMaintenanceWrite(
 
 /**
  * Safely normalize line endings of `absPath` to CRLF or LF while preserving exact on-disk encoding and BOM.
- * Atomic replacement + Gate 2 verification + /charset-undo journaling (resolves MIXED_EOL without shell bypass).
+ * Atomic replacement + Gate 2 verification + /enpin-undo journaling (resolves MIXED_EOL without shell bypass).
  */
 export async function normalizeFileLineEndings(
   absPath: string,
@@ -183,10 +218,10 @@ export async function normalizeFileLineEndings(
       return { ok: true, changed: false, text: `No change needed: ${absPath} already uses ${currentEol} (${encoding}).` };
     }
     const bodyRaw = bomLen ? raw.subarray(bomLen) : raw;
-    const text = decodeToUtf8(bodyRaw, encoding);
+    const text = decodeMaintenanceSource(absPath, bodyRaw, encoding);
     const normalized = restoreLineEndings(text, style);
     const encodedBody = encoding === "UTF-8" ? Buffer.from(normalized, "utf8") : encodeFromUtf8(normalized, encoding);
-    if (decodeToUtf8(encodedBody, encoding) !== normalized) {
+    if (decodeTextBody(encodedBody, encoding) !== normalized) {
       throw new CharsetFault(`[GATE1_UNMAPPABLE; not_applied] Round-trip check failed for ${encoding} during EOL normalization.`, {
         code: "UNMAPPABLE", category: "policy", phase: "encode", outcome: "not_applied", retryable: false,
         actionHint: "Check unmappable characters or convert to UTF-8/GB18030 first.", encoding,
@@ -204,7 +239,7 @@ export async function normalizeFileLineEndings(
     return {
       ok: true,
       changed: true,
-      text: `Normalized ${absPath} line endings: ${currentEol} -> ${style} (${encoding}, ${raw.length}B -> ${out.length}B; /charset-undo available).`,
+      text: `Normalized ${absPath} line endings: ${currentEol} -> ${style} (${encoding}, ${raw.length}B -> ${out.length}B; /enpin-undo available).`,
     };
   }, { signal });
 }
@@ -226,7 +261,7 @@ async function collectWorkspaceFilesAsync(rootDir: string, acc: string[]): Promi
       if (e.isSymbolicLink()) continue;
       if (e.isDirectory()) {
         if (!HEALTH_SKIP_DIRS.has(e.name) && !e.name.startsWith(".")) stack.push(path.join(cur, e.name));
-      } else if (e.isFile() && e.name !== CONFIG_FILENAME) {
+      } else if (e.isFile() && e.name !== CONFIG_FILENAME && e.name !== ".pi-charset.json") {
         acc.push(path.join(cur, e.name));
       }
     }
@@ -237,6 +272,7 @@ async function forEachWorkspaceTextFileAsync(
   candidates: readonly string[],
   visit: (abs: string, buf: Buffer, verdict: Verdict) => void,
   signal?: AbortSignal,
+  classify?: (abs: string, buf: Buffer) => Promise<Verdict>,
 ): Promise<void> {
   let nextIdx = 0;
   const worker = async () => {
@@ -249,7 +285,7 @@ async function forEachWorkspaceTextFileAsync(
       let buf: Buffer;
       try { buf = await readFile(abs); } catch { continue; }
       if (detectSupportedImageMimeType(buf)) continue;
-      const v = classifyBuffer(buf, null, { exhaustive: false });
+      const v = classify ? await classify(abs, buf) : classifyBuffer(buf, null, { exhaustive: false });
       if (v.kind === "binary") continue;
       visit(abs, buf, v);
     }
@@ -258,7 +294,7 @@ async function forEachWorkspaceTextFileAsync(
   await Promise.all(Array.from({ length: workers }, () => worker()));
 }
 
-/** Foolproof one-command workspace health check (`/charset` with no arguments). */
+/** Foolproof one-command workspace health check (`/enpin` with no arguments). */
 export async function runQuickCharsetCheck(cwd: string, signal?: AbortSignal): Promise<MaintenanceResult> {
   const found = await findNearestConfig(cwd);
   const isEn = resolveLocale(found?.config.locale) === "en";
@@ -270,15 +306,31 @@ export async function runQuickCharsetCheck(cwd: string, signal?: AbortSignal): P
   const mixedFiles: string[] = [];
   const unknownFiles: string[] = [];
   let textFiles = 0;
+  // Resolve each directory once per report, but still select per-file overrides.
+  const rulesByDir = new Map<string, ReturnType<typeof findNearestConfig>>([
+    [path.resolve(cwd), Promise.resolve(found)],
+  ]);
+  const classifyForHealth = async (abs: string, buf: Buffer): Promise<Verdict> => {
+    const dir = path.dirname(abs);
+    let config = rulesByDir.get(dir);
+    if (!config) {
+      config = findNearestConfig(dir);
+      rulesByDir.set(dir, config);
+    }
+    const nearest = await config;
+    if (nearest) return classifyBuffer(buf, resolveFileRule(abs, nearest), { exhaustive: false });
+    // Same narrow-first candidate order as per-file zero-config adaptation.
+    return classifyBuffer(buf, null, { exhaustive: false, candidateOrder: NARROW_CJK_ORDER });
+  };
 
   await forEachWorkspaceTextFileAsync(files, (abs, buf, v) => {
     textFiles++;
     const label = v.kind === "ascii" ? "UTF-8/ASCII" : v.encoding;
     encCounts.set(label, (encCounts.get(label) ?? 0) + 1);
     const rel = path.relative(cwd, abs).replace(/\\/g, "/");
-    if (v.kind === "unknown") unknownFiles.push(rel);
+    if (v.kind === "unknown" || (v.kind === "config" && v.configReason === "force" && v.hasFffd)) unknownFiles.push(rel);
     else if (detectLineEndingKind(buf, v.encoding) === "MIXED") mixedFiles.push(rel);
-  }, signal);
+  }, signal, classifyForHealth);
 
   mixedFiles.sort();
   unknownFiles.sort();
@@ -296,11 +348,11 @@ export async function runQuickCharsetCheck(cwd: string, signal?: AbortSignal): P
   const preview = (list: string[]) => `${list.slice(0, 5).join(", ")}${list.length > 5 ? " ..." : ""}`;
   const lines: string[] = isEn
     ? [
-        `${healthy ? "OK" : "ATTENTION"}: pi-charset (${modeStr})`,
+        `${healthy ? "OK" : "ATTENTION"}: enpin (${modeStr})`,
         `  Scanned ${textFiles} text file(s): ${dist} | mixed-EOL: ${mixedFiles.length} | damaged/unknown: ${unknownFiles.length}`,
       ]
     : [
-        `${healthy ? "正常" : "需处理"}：pi-charset（${modeStr}）`,
+        `${healthy ? "正常" : "需处理"}：enpin（${modeStr}）`,
         `  已体检 ${textFiles} 个文本文件：${dist}｜混合换行：${mixedFiles.length}｜受损/未知：${unknownFiles.length}`,
       ];
   if (hints.length) {
@@ -310,13 +362,13 @@ export async function runQuickCharsetCheck(cwd: string, signal?: AbortSignal): P
         : `  已自动识别项目线索：${hints.map((h) => `${h.source}(${h.detail})`).join("；")}`,
     );
   }
-  if (mixedFiles.length) lines.push(isEn ? `  Mixed line endings: ${preview(mixedFiles)} -> run /charset fix` : `  混合换行文件：${preview(mixedFiles)} -> 输入 /charset fix 一键修复`);
-  if (unknownFiles.length) lines.push(isEn ? `  Damaged/unknown: ${preview(unknownFiles)} -> run /charset-scan --damaged` : `  受损/未知文件：${preview(unknownFiles)} -> 输入 /charset-scan --damaged 排查`);
-  if (healthy) lines.push(isEn ? `  Everything looks clean. Just edit normally; /charset-undo reverts any write.` : `  一切正常，直接读写编辑即可；随时可用 /charset-undo 撤回。`);
+  if (mixedFiles.length) lines.push(isEn ? `  Mixed line endings: ${preview(mixedFiles)} -> run /enpin fix` : `  混合换行文件：${preview(mixedFiles)} -> 输入 /enpin fix 一键修复`);
+  if (unknownFiles.length) lines.push(isEn ? `  Damaged/unknown: ${preview(unknownFiles)} -> run /enpin-scan --damaged` : `  受损/未知文件：${preview(unknownFiles)} -> 输入 /enpin-scan --damaged 排查`);
+  if (healthy) lines.push(isEn ? `  Everything looks clean. Just edit normally; /enpin-undo reverts any write.` : `  一切正常，直接读写编辑即可；随时可用 /enpin-undo 撤回。`);
   return { ok: healthy, text: lines.join("\n") };
 }
 
-/** Foolproof one-command auto-fix (`/charset fix [path]`): normalizes mixed EOLs to each file's majority style under one undo batch. */
+/** Foolproof one-command auto-fix (`/enpin fix [path]`): normalizes mixed EOLs to each file's majority style under one undo batch. */
 export async function autoFixMixedLineEndings(
   cwd: string,
   targetAbs: string | null,
@@ -392,14 +444,14 @@ export async function autoFixMixedLineEndings(
     completedCount: fixed.length,
     ...(batchId !== undefined ? { batchId } : {}),
     text: isEn
-      ? `Fixed ${fixed.length} mixed-EOL file(s) (original encoding & BOM preserved; /charset-undo reverts):\n  ${fixed.join("\n  ")}`
-      : `已一键修复 ${fixed.length} 个混合换行文件（原编码与 BOM 不变，可 /charset-undo 撤回）：\n  ${fixed.join("\n  ")}`,
+      ? `Fixed ${fixed.length} mixed-EOL file(s) (original encoding & BOM preserved; /enpin-undo reverts):\n  ${fixed.join("\n  ")}`
+      : `已一键修复 ${fixed.length} 个混合换行文件（原编码与 BOM 不变，可 /enpin-undo 撤回）：\n  ${fixed.join("\n  ")}`,
   };
 }
 
 /**
  * Controlled encoding conversion with Gate 1 unmappable pre-flight, BOM control, Gate 2 verification,
- * and /charset-undo journaling — removes any need to disable shellGuard or invoke `iconv`.
+ * and /enpin-undo journaling — removes any need to disable shellGuard or invoke `iconv`.
  */
 export async function convertFileEncoding(
   absPath: string,
@@ -431,16 +483,16 @@ export async function convertFileEncoding(
     const currentEol = detectLineEndingKind(raw, verdict.encoding);
     if (currentEol === "MIXED") {
       throw new CharsetFault(
-        `[MIXED_EOL; not_applied] Refused to convert ${absPath}: file has mixed CRLF/LF. Run /charset-normalize-eol first.`,
+        `[MIXED_EOL; not_applied] Refused to convert ${absPath}: file has mixed CRLF/LF. Run /enpin-normalize-eol first.`,
         {
           code: "MIXED_EOL", category: "policy", phase: "validate", outcome: "not_applied", retryable: false,
-          actionHint: "Normalize line endings via charset_fix(action='normalize_eol') before converting encoding.",
+          actionHint: "Normalize line endings via enpin_fix(action='normalize_eol') before converting encoding.",
           eol: "MIXED",
         },
       );
     }
     const bodyRaw = srcBomLen ? raw.subarray(srcBomLen) : raw;
-    const text = decodeToUtf8(bodyRaw, srcEncoding);
+    const text = decodeMaintenanceSource(absPath, bodyRaw, srcEncoding);
     if (!canEncodeAll(text, targetEncoding)) {
       const details = unmappableDetails(text, targetEncoding, 12);
       throw new CharsetFault(
@@ -463,7 +515,7 @@ export async function convertFileEncoding(
             : false;
     const targetBom = (wantBom ? bomBytesFor(targetEncoding) : null) ?? Buffer.alloc(0);
     const encodedBody = up === "UTF-8" ? Buffer.from(text, "utf8") : encodeFromUtf8(text, targetEncoding);
-    if (up !== "UTF-8" && decodeToUtf8(encodedBody, targetEncoding) !== text) {
+    if (up !== "UTF-8" && decodeTextBody(encodedBody, targetEncoding) !== text) {
       throw new CharsetFault(`[GATE1_UNMAPPABLE; not_applied] Lossless round-trip failed for target encoding ${targetEncoding}.`, {
         code: "UNMAPPABLE", category: "policy", phase: "encode", outcome: "not_applied", retryable: false,
         actionHint: `Convert to UTF-8 or GB18030 instead of ${targetEncoding}.`, encoding: targetEncoding,
@@ -484,7 +536,7 @@ export async function convertFileEncoding(
     return {
       ok: true,
       changed: true,
-      text: `Converted ${absPath}: ${srcEncoding}${srcBomLen ? "(BOM)" : ""} -> ${targetEncoding}${targetBom.length ? "(BOM)" : ""} (${raw.length}B -> ${out.length}B; /charset-undo available).`,
+      text: `Converted ${absPath}: ${srcEncoding}${srcBomLen ? "(BOM)" : ""} -> ${targetEncoding}${targetBom.length ? "(BOM)" : ""} (${raw.length}B -> ${out.length}B; /enpin-undo available).`,
     };
   }, { signal: opts?.signal });
 }

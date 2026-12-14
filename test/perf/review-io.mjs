@@ -12,7 +12,7 @@ import iconv from "iconv-lite";
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(scriptDir, "..", "..");
 const distDir = path.resolve(process.env.CHARSET_DIST || path.join(repoRoot, "dist"));
-const mcpBin = path.resolve(process.env.CHARSET_MCP_BIN || path.join(repoRoot, "tools", "pi-charset-mcp.mjs"));
+const mcpBin = path.resolve(process.env.CHARSET_MCP_BIN || path.join(repoRoot, "tools", "enpin-mcp.mjs"));
 
 const ops = await import(pathToFileURL(path.join(distDir, "operations.js")).href);
 const { createReadScope, makeReadOperations, writeFileDetailed } = ops;
@@ -42,7 +42,7 @@ function makeGbkPayload(targetBytes) {
   return line.repeat(repeat);
 }
 
-const workDir = mkdtempSync(path.join(tmpdir(), "pi-charset-bench-io-"));
+const workDir = mkdtempSync(path.join(tmpdir(), "enpin-bench-io-"));
 try {
   const f32k = path.join(workDir, "bench_32k.c");
   const f1m = path.join(workDir, "bench_1m.c");

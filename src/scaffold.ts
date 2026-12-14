@@ -1,4 +1,4 @@
-// Workspace encoding scanner and .pi-charset.json scaffolding helpers for /charset-init and /charset-scan commands.
+// Workspace encoding scanner and .enpin.json scaffolding helpers for /enpin-init and /enpin-scan commands.
 import { execFile } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
@@ -43,9 +43,9 @@ function isPresetTemplate(name: string): name is PresetTemplate {
 
 export function initUsageText(): string {
   return [
-    "用法: /charset-init [--dry-run] [--force] [模板名]",
-    "模式 1（默认扫描生成）: /charset-init [--dry-run] [--force]",
-    `模式 2（预设模板脚手架）: /charset-init <${PRESET_TEMPLATES.join("|")}> [--dry-run] [--force]`,
+    "用法: /enpin-init [--dry-run] [--force] [模板名]",
+    "模式 1（默认扫描生成）: /enpin-init [--dry-run] [--force]",
+    `模式 2（预设模板脚手架）: /enpin-init <${PRESET_TEMPLATES.join("|")}> [--dry-run] [--force]`,
   ].join("\n");
 }
 
@@ -91,7 +91,9 @@ export async function runCharsetInit(cwd: string, rawArgs = ""): Promise<Scaffol
     };
   }
 
-  const target = path.join(cwd, CONFIG_FILENAME);
+  const primary = path.join(cwd, CONFIG_FILENAME);
+  const legacy = path.join(cwd, ".pi-charset.json");
+  const target = !existsSync(primary) && existsSync(legacy) ? legacy : primary;
 
   if (template) {
     const srcPath = path.join(EXAMPLES_DIR, `${template}.jsonc`);
@@ -109,7 +111,7 @@ export async function runCharsetInit(cwd: string, rawArgs = ""): Promise<Scaffol
     if (existsSync(target) && !force) {
       return {
         ok: false,
-        text: `已存在 ${target}，未覆盖（如需覆盖请执行 /charset-init ${template} --force；仅预览请加 --dry-run）。`,
+        text: `已存在 ${target}，未覆盖（如需覆盖请执行 /enpin-init ${template} --force；仅预览请加 --dry-run）。`,
         wroteFile: false,
       };
     }
@@ -154,7 +156,7 @@ export async function runCharsetScan(cwd: string, rawArgs = ""): Promise<{ ok: b
     if (t === "--help" || t === "-h") {
       return {
         ok: true,
-        text: "用法: /charset-scan [--damaged] [--list-unknown] [--ext c,h,java] [--max-mb 50]",
+        text: "用法: /enpin-scan [--damaged] [--list-unknown] [--ext c,h,java] [--max-mb 50]",
       };
     }
     if (t === "--damaged" || t === "--list-unknown") {
@@ -171,7 +173,7 @@ export async function runCharsetScan(cwd: string, rawArgs = ""): Promise<{ ok: b
     }
     return {
       ok: false,
-      text: `不支持的参数 "${t}"。用法: /charset-scan [--damaged] [--list-unknown] [--ext c,h,java] [--max-mb 50]`,
+      text: `不支持的参数 "${t}"。用法: /enpin-scan [--damaged] [--list-unknown] [--ext c,h,java] [--max-mb 50]`,
     };
   }
 

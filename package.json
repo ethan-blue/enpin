@@ -1,19 +1,22 @@
 {
-  "name": "pi-charset",
-  "version": "0.2.5",
-  "description": "Encoding-aware read, write, edit, and grep extension for Pi",
+  "name": "enpin",
+  "version": "0.2.6",
+  "description": "Enpin: encoding-aware file tools for UTF-8 and legacy encodings via MCP and Pi",
   "type": "module",
   "license": "MIT",
   "author": "ethan-blue",
-  "homepage": "https://github.com/ethan-blue/pi-charset#readme",
+  "homepage": "https://github.com/ethan-blue/enpin#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/ethan-blue/pi-charset.git"
+    "url": "git+https://github.com/ethan-blue/enpin.git"
   },
   "bugs": {
-    "url": "https://github.com/ethan-blue/pi-charset/issues"
+    "url": "https://github.com/ethan-blue/enpin/issues"
   },
   "keywords": [
+    "enpin",
+    "mcp",
+    "mcp-server",
     "pi",
     "pi-package",
     "pi-extension",
@@ -34,8 +37,10 @@
     "node": ">=22.19.0"
   },
   "bin": {
-    "pi-charset": "tools/pi-charset-cli.mjs",
-    "pi-charset-mcp": "tools/pi-charset-mcp.mjs"
+    "pi-charset": "tools/enpin-cli.mjs",
+    "pi-charset-mcp": "tools/enpin-mcp.mjs",
+    "enpin": "tools/enpin-cli.mjs",
+    "enpin-mcp": "tools/enpin-mcp.mjs"
   },
   "files": [
     "bin",
@@ -43,7 +48,7 @@
     "src",
     "skills",
     "prompts",
-    "schema/pi-charset.schema.json",
+    "schema/enpin.schema.json",
     "README.md",
     "README.zh-CN.md",
     "CHANGELOG.md",
@@ -54,11 +59,11 @@
     "docs/**/*.md",
     "docs/zh-CN/editing-plan-architecture.png",
     "examples",
-    "tools/charset-core.mjs",
+    "tools/enpin-core.mjs",
     "tools/runtime.mjs",
     "tools/scan-encoding.mjs",
-    "tools/pi-charset-cli.mjs",
-    "tools/pi-charset-mcp.mjs"
+    "tools/enpin-cli.mjs",
+    "tools/enpin-mcp.mjs"
   ],
   "publishConfig": {
     "access": "public"
@@ -72,7 +77,7 @@
     "verify": "npm run build && npm run typecheck && npm run test && npm run check:release",
     "fixtures": "node test/fixtures/gen.ts",
     "scan": "node tools/scan-encoding.mjs",
-    "check:encoding": "node tools/pi-charset-cli.mjs check",
+    "check:encoding": "node tools/enpin-cli.mjs check",
     "version": "node tools/sync-version.mjs && git add src/version.ts README.md README.zh-CN.md",
     "prepublishOnly": "npm run verify"
   },
@@ -121,10 +126,13 @@
       "./src/index.ts"
     ],
     "skills": [
-      "./skills/charset-rules"
+      "./skills/enpin-rules"
     ],
     "prompts": [
-      "./prompts/charset-setup.md"
+      "./prompts/enpin-setup.md"
     ]
+  },
+  "optionalDependencies": {
+    "koffi": "3.5.0"
   }
 }

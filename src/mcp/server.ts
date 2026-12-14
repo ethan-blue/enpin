@@ -1,12 +1,12 @@
-// Same-core stdio MCP server (`pi-charset-mcp`) for Codex, Antigravity, Claude Code, Cursor, and other MCP clients.
-// Runs directly on pi-charset's Pi-independent core (deterministic classifier, Gate 1/2/3, SHA-1 baselines, request-level
+// Same-core stdio MCP server (`enpin-mcp`) for Codex, Antigravity, Claude Code, Cursor, and other MCP clients.
+// Runs directly on enpin's Pi-independent core (deterministic classifier, Gate 1/2/3, SHA-1 baselines, request-level
 // expectedVersion concurrency, atomic Windows retries, 4 edit modes, multi-file apply_patch, multi-encoding grep,
 // bounded outline/ranges/window views, controlled repair, and zero-side-effect dry-run undo).
 import { HeaderError, readFrames } from "./framing";
 import { validateToolArguments as validateToolArgumentsAgainstSchema } from "./validate";
 import { once } from "node:events";
 import * as path from "node:path";
-import { findNearestConfig, getRuntimeDefaults } from "../config";
+import { getRuntimeDefaults } from "../config";
 import { getIncidentRecorder, type IncidentRecorder } from "../diagnostics/incidents";
 import { containsNul } from "../encoding/classify";
 import { detectSupportedImageMimeType } from "../encoding/mime";
@@ -28,10 +28,13 @@ import {
 } from "../maintenance";
 import { drainEncodingNotes, notesToSuffix } from "../notify";
 import {
+  checkEditAbort,
   commitPlanLocked,
   createReadScope,
   makeReadOperations,
+  plannedEditVersion,
   prepareEditWithPlan,
+  previewPlanLocked,
   recordCallerBaseline,
   withPathLock,
   writeFileDetailed,
@@ -49,9 +52,9 @@ const MAX_BATCH_READ_PATHS = 16;
 const MAX_PENDING_REQUESTS = 64;
 const MAX_PENDING_BYTES = 32 * 1024 * 1024;
 const MAX_CONCURRENT_READS = 16;
-const READ_ONLY_TOOLS = new Set(["charset_read", "charset_grep", "charset_check"]);
+const READ_ONLY_TOOLS = new Set(["enpin_read", "enpin_grep", "enpin_check"]);
 const MCP_INSTRUCTIONS =
-  "Zero-config encoding-safe tools (no .pi-charset.json needed; preserves GBK/GB18030/Big5/Shift_JIS/EUC-KR/UTF-16/UTF-8, BOM, CRLF/LF). " +
+  "Zero-config encoding-safe tools (no .enpin.json needed; preserves GBK/GB18030/Big5/Shift_JIS/EUC-KR/UTF-16/UTF-8, BOM, CRLF/LF). " +
   "Use paths[]/outline/ranges to minimize tokens; pass version as expectedVersion + optional callerId.";
 
 class InputValidationError extends CharsetFault {
@@ -84,13 +87,13 @@ function mapClientName(raw: unknown): string {
 
 function toolToOperation(toolName: string): string {
   switch (toolName) {
-    case "charset_read": return "read";
-    case "charset_write": return "write";
-    case "charset_edit": return "edit";
-    case "charset_apply_patch": return "apply_patch";
-    case "charset_grep": return "grep";
-    case "charset_check": return "check";
-    case "charset_fix": return "fix";
+    case "enpin_read": return "read";
+    case "enpin_write": return "write";
+    case "enpin_edit": return "edit";
+    case "enpin_apply_patch": return "apply_patch";
+    case "enpin_grep": return "grep";
+    case "enpin_check": return "check";
+    case "enpin_fix": return "fix";
     default: return "unknown";
   }
 }
@@ -114,13 +117,30 @@ function faultFromCaught(err: unknown): FaultMetadata {
     phase: "unknown",
     outcome: "unknown",
     retryable: false,
-    actionHint: "Re-read the target file to verify on-disk state; run `pi-charset feedback list` to inspect sanitized local diagnostics.",
+    actionHint: "Re-read the target file to verify on-disk state; run `enpin feedback list` to inspect sanitized local diagnostics.",
   };
 }
 
 function coercePathArg(args: Record<string, unknown>): string | undefined {
   const raw = typeof args.path === "string" ? args.path : typeof args.file_path === "string" ? args.file_path : undefined;
   return raw && raw.trim() ? raw : undefined;
+}
+
+function validEditVersion(value: string | undefined): value is string {
+  return value !== undefined && value.length === 40 && /^[0-9a-f]{40}$/.test(value);
+}
+
+function assertExpectedEditPlan(expected: string | undefined, observed: string): void {
+  if (expected !== undefined && expected !== observed) {
+    throw new CharsetFault("[STALE_PLAN; not_applied] Planned bytes differ from expectedPlanVersion. Preview again and review the changed plan.", {
+      code: "STALE_PLAN",
+      category: "conflict",
+      phase: "validate",
+      outcome: "not_applied",
+      retryable: true,
+      actionHint: "Preview again and review the current plan before a separate edit request.",
+    });
+  }
 }
 
 function coerceOptionalBoolean(args: Record<string, unknown>, key: string): boolean | undefined {
@@ -212,9 +232,9 @@ const HASHLINE_ITEM_SCHEMA = {
 
 export const MCP_TOOLS = [
   {
-    name: "charset_read",
+    name: "enpin_read",
     description:
-      "Encoding-safe read (GBK/GB18030/CJK/UTF-16/UTF-8) returning SHA-1 version/readReceipt. Supports batch paths[], outline, ranges, offset/limit, hashlines.",
+      "Read mixed encodings with SHA-1 version/readReceipt.",
     annotations: {
       title: "Read File (Encoding-Safe)",
       readOnlyHint: true,
@@ -246,7 +266,7 @@ export const MCP_TOOLS = [
     },
   },
   {
-    name: "charset_write",
+    name: "enpin_write",
     description: "Gate-1/2/3 encoding-safe write (preserves encoding/BOM/EOL, atomic replace, expectedVersion/callerId guard, undo).",
     annotations: {
       title: "Write File (Encoding-Safe)",
@@ -270,8 +290,8 @@ export const MCP_TOOLS = [
     },
   },
   {
-    name: "charset_edit",
-    description: "Atomic encoding/BOM/EOL-preserving edit. Pass one of: edits, hashlines, patch, or wholeFile.",
+    name: "enpin_edit",
+    description: "Preserve encoding/BOM/EOL. Use edits, hashlines, patch or wholeFile.",
     annotations: {
       title: "Edit File (Encoding-Safe)",
       readOnlyHint: false,
@@ -299,13 +319,18 @@ export const MCP_TOOLS = [
         patch: { type: "string" },
         wholeFile: { type: "string" },
         expectedVersion: { type: "string" },
+        dryRun: { type: "boolean", description: "Preview primary file bytes only; no replacement, ADS check, or apply ticket." },
+        expectedPlanVersion: {
+          type: "string",
+          description: "Assert 40 lowercase SHA-1 hex digits for freshly planned primary bytes, with explicit expectedVersion. Not apply permission or a Windows stream check.",
+        },
         callerId: { type: "string" },
         cwd: { type: "string" },
       },
     },
   },
   {
-    name: "charset_apply_patch",
+    name: "enpin_apply_patch",
     description: "Preflighted multi-file patch (Codex/Aider/diff) with atomic replacement per file, version checks, and batch undo.",
     annotations: {
       title: "Apply Multi-File Patch (Encoding-Safe)",
@@ -327,8 +352,8 @@ export const MCP_TOOLS = [
     },
   },
   {
-    name: "charset_grep",
-    description: "Multi-encoding ripgrep (UTF-8/GBK/GB18030/CJK/UTF-16). Supports filesOnly and hashlines.",
+    name: "enpin_grep",
+    description: "Search UTF-8/GBK/CJK/UTF-16.",
     annotations: {
       title: "Search Files (Multi-Encoding)",
       readOnlyHint: true,
@@ -342,7 +367,7 @@ export const MCP_TOOLS = [
       additionalProperties: false,
       properties: {
         pattern: { type: "string" },
-        patterns: { type: "array", minItems: 1, maxItems: 16, items: { type: "string" }, description: "Search for any of these literals in one pass. Pass pattern or patterns." },
+        patterns: { type: "array", minItems: 1, maxItems: 16, items: { type: "string" }, description: "Literal union instead of pattern." },
         path: { type: "string" },
         file_path: { type: "string" },
         glob: { type: "string" },
@@ -352,7 +377,7 @@ export const MCP_TOOLS = [
         limit: { type: "number" },
         hashlines: { type: "boolean" },
         filesOnly: { type: "boolean" },
-        bypassIndex: { type: "boolean", description: "bypassIndex: skip the trigram index and scan disk directly. Cold first page on a large tree: true is faster; fetching several pages: leave false so later pages reuse the index." },
+        bypassIndex: { type: "boolean", description: "Scan disk directly. Leave false for repeated queries." },
         page: { type: "object", additionalProperties: false, description: "Pass {} for an ordered first page; pass nextCursor to resume.", properties: {
           afterPath: { type: "string" },
           afterLine: { type: "number" },
@@ -362,8 +387,8 @@ export const MCP_TOOLS = [
     },
   },
   {
-    name: "charset_check",
-    description: "Read-only diagnostics: pass path to explain file encoding/BOM/EOL; omit path for workspace health scan.",
+    name: "enpin_check",
+    description: "Read-only encoding/BOM/EOL (path) or workspace health (no path); returns engine and serverVersion.",
     annotations: {
       title: "Check Encoding & Health",
       readOnlyHint: true,
@@ -382,7 +407,7 @@ export const MCP_TOOLS = [
     },
   },
   {
-    name: "charset_fix",
+    name: "enpin_fix",
     description: "Gate-1/2 maintenance: normalize_eol, auto_fix_eol, convert, or undo (supports dryRun).",
     annotations: {
       title: "Fix Encoding / EOL / Undo",
@@ -402,7 +427,7 @@ export const MCP_TOOLS = [
         to: { type: "string" },
         bom: { type: "boolean" },
         dryRun: { type: "boolean" },
-        target: { type: "string" },
+        target: { type: "string", description: "Undo selector: file path, #<undoId> or batch:<batchId>. Omit to use path/file_path, then latest. Do not send a bare numeric ID." },
         cwd: { type: "string" },
       },
     },
@@ -477,7 +502,7 @@ export function createMcpDispatcher(
   async function callTool(name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<ToolCallOutcome> {
     const baseCwd = resolveCwd(args);
 
-    if (name === "charset_read") {
+    if (name === "enpin_read") {
       const pathArg = coercePathArg(args);
       const rawPaths = args.paths !== undefined ? coerceArrayArg<unknown>(args.paths, "paths", false) : undefined;
       if (pathArg && rawPaths !== undefined) {
@@ -539,15 +564,16 @@ export function createMcpDispatcher(
           recordCallerBaseline(scope, callerId, observed.key, observed.version);
         }
 
-        const cfgHashlines =
-          hashlinesOpt !== undefined
-            ? hashlinesOpt
-            : ((await findNearestConfig(path.dirname(absPath)))?.config.hashlines ?? getRuntimeDefaults()?.hashlines) === true;
+        const cfgHashlines = hashlinesOpt ?? (meta?.hashlines ?? getRuntimeDefaults()?.hashlines) === true;
         const decoded = buf.toString("utf8");
         const badge = formatBadge(meta);
-        const header = badge && !outlineArg && !symbolArg ? `[${badge}]\n` : "";
+        const badgeLine = badge && !outlineArg && !symbolArg ? `[${badge}]\n` : "";
+        // Antigravity may expose only MCP text to the model.
+        const header = observed && (activeClient === "agy" || activeClient.startsWith("antigravity-"))
+          ? `${badgeLine}[expectedVersion=${observed.version}]\n`
+          : badgeLine;
         const mixedNote = meta?.lineEnding === "MIXED"
-          ? "\n[EOL: MIXED (CRLF+LF) — edits/writes refused until normalized via charset_fix(action='normalize_eol')]"
+          ? "\n[EOL: MIXED (CRLF+LF) — edits/writes refused until normalized via enpin_fix(action='normalize_eol')]"
           : "";
         const suffix = notesToSuffix(notes) + mixedNote;
         const overheadBytes = Buffer.byteLength(header, "utf8") + Buffer.byteLength(suffix, "utf8");
@@ -735,7 +761,7 @@ export function createMcpDispatcher(
       };
     }
 
-    if (name === "charset_write") {
+    if (name === "enpin_write") {
       const pathArg = coercePathArg(args);
       if (!pathArg || typeof args.content !== "string") {
         return failTool(
@@ -759,7 +785,7 @@ export function createMcpDispatcher(
       };
     }
 
-    if (name === "charset_edit") {
+    if (name === "enpin_edit") {
       const pathArg = coercePathArg(args);
       if (!pathArg) {
         return failTool(
@@ -769,6 +795,15 @@ export function createMcpDispatcher(
         );
       }
       const expectedVersion = coerceOptionalString(args, "expectedVersion");
+      const expectedPlanVersion = coerceOptionalString(args, "expectedPlanVersion");
+      if (expectedPlanVersion !== undefined) {
+        if (!validEditVersion(expectedPlanVersion)) {
+          throw new InputValidationError("expectedPlanVersion must be 40 lowercase hexadecimal SHA-1 characters.");
+        }
+        if (!validEditVersion(expectedVersion)) {
+          throw new InputValidationError("expectedPlanVersion requires explicit expectedVersion as 40 lowercase hexadecimal SHA-1 characters.");
+        }
+      }
       const callerId = coerceOptionalString(args, "callerId");
       const presentModes = [
         args.edits !== undefined ? "edits" : null,
@@ -808,7 +843,28 @@ export function createMcpDispatcher(
             actionHint: "Retry the edit if it should still be applied.",
           });
         }
-        const prepared = await prepareEditWithPlan(absPath, planner, scope, expectedVersion, callerId);
+        const prepared = await prepareEditWithPlan(absPath, planner, scope, expectedVersion, callerId,
+          expectedPlanVersion !== undefined);
+        if (args.dryRun === true) {
+          const plan = await previewPlanLocked(prepared, scope, epoch, signal);
+          assertExpectedEditPlan(expectedPlanVersion, plan.plannedVersion);
+          const text = plan.changed ? `[dry-run] Planned a primary-byte edit for ${pathArg}. No changes were written.`
+            : `[dry-run] No primary-byte changes planned for ${pathArg}.`;
+          const versions = plan.changed ? "\nPreview versions (not permission to apply): " + JSON.stringify({
+            expectedVersion: plan.observedVersion, expectedPlanVersion: plan.plannedVersion,
+          }) : "";
+          return {
+            text: `${text} Additional Windows data streams were not checked. This is not permission to apply.` + versions,
+            structuredContent: {
+              ok: true, dryRun: true, applied: false, committed: false, verified: false,
+              approvesApply: false, windowsNamedDataStreamsChecked: false, path: absPath, plan,
+            },
+          };
+        }
+        if (expectedPlanVersion !== undefined) {
+          checkEditAbort(signal);
+          assertExpectedEditPlan(expectedPlanVersion, plannedEditVersion(prepared));
+        }
         const outcome = await commitPlanLocked(prepared, scope, epoch, signal);
         const suffix = notesToSuffix(drainEncodingNotes(absPath));
         if (!prepared.plan.changed) {
@@ -834,7 +890,7 @@ export function createMcpDispatcher(
       }, { signal });
     }
 
-    if (name === "charset_apply_patch") {
+    if (name === "enpin_apply_patch") {
       if (typeof args.patch !== "string" || !args.patch.trim()) {
         return failTool(
           "[INVALID_INPUT; not_applied] patch is required.",
@@ -861,7 +917,7 @@ export function createMcpDispatcher(
       };
     }
 
-    if (name === "charset_grep") {
+    if (name === "enpin_grep") {
       const literals = Array.isArray(args.patterns) ? args.patterns as string[] : undefined;
       const pattern = typeof args.pattern === "string" ? args.pattern : undefined;
       if (literals ? pattern !== undefined || literals.some((part) => !part) : !pattern) {
@@ -911,7 +967,7 @@ export function createMcpDispatcher(
       if (!res) {
         return failTool(
           "[GREP_UNAVAILABLE] ripgrep (rg) was not found or search path is invalid.",
-          { code: "SEARCH_ENGINE_FAILED", category: "compatibility", phase: "search", outcome: "not_applied", retryable: false, actionHint: "Run `pi-charset doctor` to verify ripgrep availability and search path." },
+          { code: "SEARCH_ENGINE_FAILED", category: "compatibility", phase: "search", outcome: "not_applied", retryable: false, actionHint: "Run `enpin doctor` to verify ripgrep availability and search path." },
           "grep",
         );
       }
@@ -921,7 +977,7 @@ export function createMcpDispatcher(
           res.text,
           isSyntax
             ? { code: "INVALID_INPUT", category: "input", phase: "search", outcome: "not_applied", retryable: false, actionHint: "Fix the regular expression or pass literal=true." }
-            : { code: "SEARCH_ENGINE_FAILED", category: "compatibility", phase: "search", outcome: "not_applied", retryable: true, actionHint: "Check search pattern and ripgrep status via `pi-charset doctor`." },
+            : { code: "SEARCH_ENGINE_FAILED", category: "compatibility", phase: "search", outcome: "not_applied", retryable: true, actionHint: "Check search pattern and ripgrep status via `enpin doctor`." },
           "grep",
         );
       }
@@ -938,25 +994,25 @@ export function createMcpDispatcher(
       };
     }
 
-    if (name === "charset_check") {
+    if (name === "enpin_check") {
       const pathArg = coercePathArg(args);
       if (pathArg) {
         const absPath = resolveEditPath(pathArg, baseCwd);
-        const res = await explainFileEncoding(absPath, baseCwd);
+        const res = await explainFileEncoding(absPath, baseCwd, true);
         return {
           text: res.text,
           ...(res.ok ? {} : { isError: true }),
-          structuredContent: { ok: res.ok, path: absPath },
+          structuredContent: { ok: res.ok, path: absPath, engine: "node", serverVersion: PLUGIN_VERSION },
         };
       }
       const res = await runQuickCharsetCheck(baseCwd, signal);
       return {
         text: res.text,
-        structuredContent: { ok: res.ok, workspace: baseCwd },
+        structuredContent: { ok: res.ok, workspace: baseCwd, engine: "node", serverVersion: PLUGIN_VERSION },
       };
     }
 
-    if (name === "charset_fix") {
+    if (name === "enpin_fix") {
       const action = coerceOptionalString(args, "action") ?? "";
       const dryRun = coerceOptionalBoolean(args, "dryRun") ?? false;
       const bom = coerceOptionalBoolean(args, "bom");
@@ -1033,7 +1089,7 @@ export function createMcpDispatcher(
         };
       }
       if (action === "undo") {
-        const target = targetArg && targetArg.trim() ? targetArg.trim() : undefined;
+        const target = targetArg?.trim() || pathArg;
         const res = await undoWrite(target, baseCwd, scope, { dryRun, signal });
         if (!res.ok) {
           const fault: FaultMetadata = res.fault ?? {
@@ -1121,7 +1177,11 @@ export function createMcpDispatcher(
         result: {
           protocolVersion,
           capabilities: { tools: {} },
-          serverInfo: { name: "pi-charset-mcp", version: PLUGIN_VERSION },
+          serverInfo: {
+            name: "enpin-mcp",
+            version: PLUGIN_VERSION,
+            ...(protocolVersion === "2025-06-18" ? { title: "Enpin" } : {}),
+          },
           instructions: MCP_INSTRUCTIONS,
         },
       };
@@ -1142,7 +1202,7 @@ export function createMcpDispatcher(
       return isNotification ? null : { jsonrpc: "2.0", id: id ?? null, result: { tools: MCP_TOOLS } };
     }
     if (req.method === "tools/call") {
-      const toolName = typeof req.params?.name === "string" ? req.params.name : "";
+      const toolName = typeof req.params?.name === "string" ? req.params.name.replace(/^charset_/, "enpin_") : "";
       if (!toolName) {
         return isNotification ? null : { jsonrpc: "2.0", id: id ?? null, error: { code: -32602, message: "Invalid params: tool name is required." } };
       }
@@ -1167,7 +1227,7 @@ export function createMcpDispatcher(
               result: {
                 content: [{ type: "text", text: res.text }],
                 ...(res.structuredContent ? {
-                  structuredContent: !res.isError && (toolName === "charset_read" || toolName === "charset_grep")
+                  structuredContent: !res.isError && (toolName === "enpin_read" || toolName === "enpin_grep")
                     ? { ...res.structuredContent, text: res.text }
                     : res.structuredContent,
                 } : {}),
@@ -1176,8 +1236,18 @@ export function createMcpDispatcher(
             };
       } catch (err) {
         const fault = faultFromCaught(err);
-        recordFault(fault, toolToOperation(toolName));
-        const msg = err instanceof EditError || err instanceof CharsetFault || err instanceof Error ? err.message : String(err);
+        const editPreview = toolName === "enpin_edit" &&
+          (rawArgs as Record<string, unknown> | undefined)?.dryRun === true;
+        // Preview cannot enter the write/journal path; it must not spool diagnostics either.
+        if (!editPreview) recordFault(fault, toolToOperation(toolName));
+        const previewInspectionFailed = editPreview && fault.outcome !== "not_applied";
+        const reportedFault: FaultMetadata = previewInspectionFailed
+          ? { ...fault, phase: "validate", outcome: "not_applied", applied: false, verified: false, committed: false,
+              actionHint: "Preview failed. No edit was attempted." }
+          : fault;
+        const msg = previewInspectionFailed
+          ? "[PREVIEW_FAILED; not_applied] Could not inspect the target for preview. No edit was attempted."
+          : err instanceof EditError || err instanceof CharsetFault || err instanceof Error ? err.message : String(err);
         return isNotification
           ? null
           : {
@@ -1185,7 +1255,7 @@ export function createMcpDispatcher(
               id: id ?? null,
               result: {
                 content: [{ type: "text", text: msg }],
-                structuredContent: toMcpErrorEnvelope(fault),
+                structuredContent: toMcpErrorEnvelope(reportedFault),
                 isError: true,
               },
             };
@@ -1217,7 +1287,7 @@ function classifyDispatchLane(parsed: unknown, defaultCwd: string): DispatchLane
   }
   if (method !== "tools/call") return { kind: "write_global" };
   const params = req.params as Record<string, unknown> | undefined;
-  const toolName = typeof params?.name === "string" ? params.name : "";
+  const toolName = typeof params?.name === "string" ? params.name.replace(/^charset_/, "enpin_") : "";
   const rawArgs = params?.arguments;
   const args = rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs) ? (rawArgs as Record<string, unknown>) : {};
   const cwdArg = typeof args.cwd === "string" && args.cwd.trim() ? path.resolve(defaultCwd, args.cwd) : defaultCwd;
@@ -1232,7 +1302,7 @@ function classifyDispatchLane(parsed: unknown, defaultCwd: string): DispatchLane
   };
 
   if (READ_ONLY_TOOLS.has(toolName)) {
-    if (toolName === "charset_read" && args.paths !== undefined) {
+    if (toolName === "enpin_read" && args.paths !== undefined) {
       let rawPaths: unknown = args.paths;
       if (typeof rawPaths === "string") {
         try { rawPaths = JSON.parse(rawPaths); } catch { rawPaths = undefined; }
@@ -1250,17 +1320,17 @@ function classifyDispatchLane(parsed: unknown, defaultCwd: string): DispatchLane
       }
       return { kind: "read_global" };
     }
-    if ((toolName === "charset_read" || toolName === "charset_check") && rawPath) {
+    if ((toolName === "enpin_read" || toolName === "enpin_check") && rawPath) {
       const k = tryKey(rawPath);
       if (k) return { kind: "read_paths", pathKeys: [k] };
     }
     return { kind: "read_global" };
   }
-  if (toolName === "charset_write" || toolName === "charset_edit") {
+  if (toolName === "enpin_write" || toolName === "enpin_edit") {
     const k = rawPath ? tryKey(rawPath) : null;
     if (k) return { kind: "write_paths", pathKeys: [k] };
   }
-  if (toolName === "charset_apply_patch" && typeof args.patch === "string" && args.patch.trim()) {
+  if (toolName === "enpin_apply_patch" && typeof args.patch === "string" && args.patch.trim()) {
     try {
       const ops = parseMultiFilePatch(args.patch);
       if (ops.length > 0) {
@@ -1280,7 +1350,7 @@ function classifyDispatchLane(parsed: unknown, defaultCwd: string): DispatchLane
       }
     } catch { /* malformed patch falls back safely to write_global */ }
   }
-  if (toolName === "charset_fix") {
+  if (toolName === "enpin_fix") {
     const action = typeof args.action === "string" ? args.action : "";
     if ((action === "normalize_eol" || action === "convert") && rawPath) {
       const k = tryKey(rawPath);
@@ -1563,7 +1633,7 @@ export function startMcpStdioServer(defaultCwd = process.cwd(), opts?: { client?
 
     const lane = classifyDispatchLane(parsed, defaultCwd);
 
-    // 1. Path-scoped read (single or batch `charset_read` / single-path `charset_check`):
+    // 1. Path-scoped read (single or batch `enpin_read` / single-path `enpin_check`):
     // runs concurrently with unrelated reads AND unrelated file writes; waits only for globalBarrier
     // and prior writes targeting the exact same file path(s).
     if (lane.kind === "read_paths") {
@@ -1615,7 +1685,7 @@ export function startMcpStdioServer(defaultCwd = process.cwd(), opts?: { client?
       return;
     }
 
-    // 2. Multi-file / workspace-wide read (`charset_grep`, `charset_read(paths)`, `charset_check()`):
+    // 2. Multi-file / workspace-wide read (`enpin_grep`, `enpin_read(paths)`, `enpin_check()`):
     // runs up to MAX_CONCURRENT_READS in parallel after prior mutations settle, never stalling unrelated reads.
     if (lane.kind === "read_global") {
       const waitGlobal = globalBarrier;
@@ -1645,7 +1715,7 @@ export function startMcpStdioServer(defaultCwd = process.cwd(), opts?: { client?
       return;
     }
 
-    // 3. Path-scoped mutation (`charset_edit`, `charset_write`, `charset_apply_patch`, single-file `charset_fix`):
+    // 3. Path-scoped mutation (`enpin_edit`, `enpin_write`, `enpin_apply_patch`, single-file `enpin_fix`):
     // serializes strictly against earlier reads/writes targeting overlapping paths (strict arrival-order DAG,
     // deadlock-free) while running in full parallel with reads and writes on all unrelated files!
     if (lane.kind === "write_paths") {
@@ -1687,7 +1757,7 @@ export function startMcpStdioServer(defaultCwd = process.cwd(), opts?: { client?
       return;
     }
 
-    // 4. Global mutation (`initialize`, malformed/unscoped `charset_apply_patch`, `auto_fix_eol`, `undo`):
+    // 4. Global mutation (`initialize`, malformed/unscoped `enpin_apply_patch`, `auto_fix_eol`, `undo`):
     // linearizes cleanly across the whole server without starving subsequent per-path concurrency.
     const waitForReads = [...allActiveReads];
     const waitForMutations = [...allActiveMutations];

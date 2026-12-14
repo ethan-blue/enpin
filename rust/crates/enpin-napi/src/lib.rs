@@ -1,0 +1,864 @@
+//! In-process Node-API v8 bridge exposing `enpin-core` directly inside `node.exe`
+//! (Pi extension & Node hosts) with ZERO external N-API crates and ZERO child-process IPC.
+//!
+//! Runs inside the signed host `node.exe` process:
+//! - Non-blocking `invokeAsync(sessionId, op, payloadJson) -> Promise<string>` executes on libuv
+//!   worker threads via `napi_create_async_work` (never stalls the JS event loop on large files).
+//! - Direct `invokeSync(sessionId, op, payloadJson) -> string` serves tiny control/state calls in ~5us.
+//! - Every path uses total `Result` error handling so `panic=abort` release builds never crash Node.
+
+#![allow(non_camel_case_types)]
+
+use parking_lot::Mutex;
+use enpin_core::edit::{
+    execute_apply_patch_with_receipt, execute_pi_exact_edit, execute_pi_exact_edit_try_fast,
+    execute_single_edit, ExactEdit, HashlineEditOp,
+};
+use enpin_core::encoding::LineEndingKind;
+use enpin_core::read_view::{
+    build_file_outline_from_symbols, extract_symbol_view_from_symbols, format_line_ranges,
+    format_pi_read_view, slice_lines_bounded,
+};
+use enpin_core::search::{SearchCursor, SearchEngine, SearchQuery};
+use enpin_core::store::CharsetStore;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::ffi::{c_char, c_void};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+
+const PKG_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+type napi_env = *mut c_void;
+type napi_value = *mut c_void;
+type napi_callback_info = *mut c_void;
+type napi_deferred = *mut c_void;
+type napi_async_work = *mut c_void;
+type napi_status = i32;
+
+const NAPI_OK: napi_status = 0;
+const NAPI_AUTO_LENGTH: usize = usize::MAX;
+
+type NapiCallback = unsafe extern "C" fn(napi_env, napi_callback_info) -> napi_value;
+type NapiAsyncExecute = unsafe extern "C" fn(napi_env, *mut c_void);
+type NapiAsyncComplete = unsafe extern "C" fn(napi_env, napi_status, *mut c_void);
+
+type NapiGetCbInfo = unsafe extern "C" fn(
+    napi_env, napi_callback_info, *mut usize, *mut napi_value, *mut napi_value, *mut *mut c_void,
+) -> napi_status;
+type NapiGetValueStringUtf8 = unsafe extern "C" fn(
+    napi_env, napi_value, *mut c_char, usize, *mut usize,
+) -> napi_status;
+type NapiGetValueDouble = unsafe extern "C" fn(napi_env, napi_value, *mut f64) -> napi_status;
+type NapiCreateStringUtf8 = unsafe extern "C" fn(
+    napi_env, *const c_char, usize, *mut napi_value,
+) -> napi_status;
+type NapiCreateDouble = unsafe extern "C" fn(napi_env, f64, *mut napi_value) -> napi_status;
+type NapiGetBoolean = unsafe extern "C" fn(napi_env, bool, *mut napi_value) -> napi_status;
+type NapiCreateFunction = unsafe extern "C" fn(
+    napi_env, *const c_char, usize, NapiCallback, *mut c_void, *mut napi_value,
+) -> napi_status;
+type NapiSetNamedProperty = unsafe extern "C" fn(
+    napi_env, napi_value, *const c_char, napi_value,
+) -> napi_status;
+type NapiCreatePromise = unsafe extern "C" fn(
+    napi_env, *mut napi_deferred, *mut napi_value,
+) -> napi_status;
+type NapiResolveDeferred = unsafe extern "C" fn(
+    napi_env, napi_deferred, napi_value,
+) -> napi_status;
+type NapiCreateAsyncWork = unsafe extern "C" fn(
+    napi_env, napi_value, napi_value, NapiAsyncExecute, NapiAsyncComplete, *mut c_void, *mut napi_async_work,
+) -> napi_status;
+type NapiQueueAsyncWork = unsafe extern "C" fn(napi_env, napi_async_work) -> napi_status;
+type NapiDeleteAsyncWork = unsafe extern "C" fn(napi_env, napi_async_work) -> napi_status;
+
+#[derive(Clone, Copy)]
+struct Api {
+    get_cb_info: NapiGetCbInfo,
+    get_str: NapiGetValueStringUtf8,
+    get_f64: NapiGetValueDouble,
+    create_str: NapiCreateStringUtf8,
+    create_f64: NapiCreateDouble,
+    get_bool: NapiGetBoolean,
+    create_fn: NapiCreateFunction,
+    set_prop: NapiSetNamedProperty,
+    create_promise: NapiCreatePromise,
+    resolve_deferred: NapiResolveDeferred,
+    create_async_work: NapiCreateAsyncWork,
+    queue_async_work: NapiQueueAsyncWork,
+    delete_async_work: NapiDeleteAsyncWork,
+}
+
+#[cfg(not(windows))]
+extern "C" {
+    fn napi_get_cb_info(e: napi_env, i: napi_callback_info, ac: *mut usize, av: *mut napi_value, t: *mut napi_value, d: *mut *mut c_void) -> napi_status;
+    fn napi_get_value_string_utf8(e: napi_env, v: napi_value, b: *mut c_char, bl: usize, r: *mut usize) -> napi_status;
+    fn napi_get_value_double(e: napi_env, v: napi_value, r: *mut f64) -> napi_status;
+    fn napi_create_string_utf8(e: napi_env, s: *const c_char, l: usize, r: *mut napi_value) -> napi_status;
+    fn napi_create_double(e: napi_env, v: f64, r: *mut napi_value) -> napi_status;
+    fn napi_get_boolean(e: napi_env, v: bool, r: *mut napi_value) -> napi_status;
+    fn napi_create_function(e: napi_env, n: *const c_char, l: usize, cb: NapiCallback, d: *mut c_void, r: *mut napi_value) -> napi_status;
+    fn napi_set_named_property(e: napi_env, o: napi_value, n: *const c_char, v: napi_value) -> napi_status;
+    fn napi_create_promise(e: napi_env, d: *mut napi_deferred, p: *mut napi_value) -> napi_status;
+    fn napi_resolve_deferred(e: napi_env, d: napi_deferred, v: napi_value) -> napi_status;
+    fn napi_create_async_work(e: napi_env, res: napi_value, name: napi_value, exec: NapiAsyncExecute, done: NapiAsyncComplete, data: *mut c_void, w: *mut napi_async_work) -> napi_status;
+    fn napi_queue_async_work(e: napi_env, w: napi_async_work) -> napi_status;
+    fn napi_delete_async_work(e: napi_env, w: napi_async_work) -> napi_status;
+}
+
+static API: OnceLock<Api> = OnceLock::new();
+
+impl Api {
+    #[cfg(not(windows))]
+    fn load() -> Option<Api> {
+        Some(Api {
+            get_cb_info: napi_get_cb_info,
+            get_str: napi_get_value_string_utf8,
+            get_f64: napi_get_value_double,
+            create_str: napi_create_string_utf8,
+            create_f64: napi_create_double,
+            get_bool: napi_get_boolean,
+            create_fn: napi_create_function,
+            set_prop: napi_set_named_property,
+            create_promise: napi_create_promise,
+            resolve_deferred: napi_resolve_deferred,
+            create_async_work: napi_create_async_work,
+            queue_async_work: napi_queue_async_work,
+            delete_async_work: napi_delete_async_work,
+        })
+    }
+
+    #[cfg(windows)]
+    fn load() -> Option<Api> {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetModuleHandleA(module_name: *const u8) -> *mut c_void;
+            fn GetProcAddress(module: *mut c_void, proc_name: *const u8) -> *mut c_void;
+        }
+        unsafe fn sym<T>(host: *mut c_void, name: &str) -> Option<T> {
+            let mut b = Vec::with_capacity(name.len() + 1);
+            b.extend_from_slice(name.as_bytes());
+            b.push(0);
+            let addr = GetProcAddress(host, b.as_ptr());
+            if addr.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute_copy::<*mut c_void, T>(&addr))
+            }
+        }
+        unsafe {
+            let host = GetModuleHandleA(std::ptr::null());
+            if host.is_null() {
+                return None;
+            }
+            Some(Api {
+                get_cb_info: sym(host, "napi_get_cb_info")?,
+                get_str: sym(host, "napi_get_value_string_utf8")?,
+                get_f64: sym(host, "napi_get_value_double")?,
+                create_str: sym(host, "napi_create_string_utf8")?,
+                create_f64: sym(host, "napi_create_double")?,
+                get_bool: sym(host, "napi_get_boolean")?,
+                create_fn: sym(host, "napi_create_function")?,
+                set_prop: sym(host, "napi_set_named_property")?,
+                create_promise: sym(host, "napi_create_promise")?,
+                resolve_deferred: sym(host, "napi_resolve_deferred")?,
+                create_async_work: sym(host, "napi_create_async_work")?,
+                queue_async_work: sym(host, "napi_queue_async_work")?,
+                delete_async_work: sym(host, "napi_delete_async_work")?,
+            })
+        }
+    }
+}
+
+struct NapiSession {
+    store: CharsetStore,
+    search: SearchEngine,
+}
+
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+static SESSIONS: OnceLock<Mutex<HashMap<u64, Arc<NapiSession>>>> = OnceLock::new();
+
+fn sessions() -> &'static Mutex<HashMap<u64, Arc<NapiSession>>> {
+    SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn get_session(id: u64) -> Option<Arc<NapiSession>> {
+    sessions().lock().get(&id).cloned()
+}
+
+unsafe fn read_js_string(api: &Api, env: napi_env, val: napi_value) -> Option<String> {
+    if val.is_null() {
+        return None;
+    }
+    let mut len = 0usize;
+    if (api.get_str)(env, val, std::ptr::null_mut(), 0, &mut len) != NAPI_OK {
+        return None;
+    }
+    let mut buf = vec![0u8; len + 1];
+    let mut copied = 0usize;
+    if (api.get_str)(env, val, buf.as_mut_ptr() as *mut c_char, buf.len(), &mut copied) != NAPI_OK {
+        return None;
+    }
+    buf.truncate(copied);
+    String::from_utf8(buf).ok()
+}
+
+unsafe fn read_js_u64(api: &Api, env: napi_env, val: napi_value) -> Option<u64> {
+    if val.is_null() {
+        return None;
+    }
+    let mut num = 0.0f64;
+    if (api.get_f64)(env, val, &mut num) != NAPI_OK || !num.is_finite() || num < 0.0 {
+        return None;
+    }
+    Some(num as u64)
+}
+
+unsafe fn make_js_string(api: &Api, env: napi_env, s: &str) -> napi_value {
+    let mut out = std::ptr::null_mut();
+    (api.create_str)(env, s.as_ptr() as *const c_char, s.len(), &mut out);
+    out
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PiReadReq {
+    abs_path: String,
+    display_path: Option<String>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+    ranges: Option<Vec<[usize; 2]>>,
+    outline: Option<bool>,
+    symbol: Option<String>,
+    hashlines: Option<bool>,
+    caller_id: Option<String>,
+    max_bytes: Option<usize>,
+    max_lines: Option<usize>,
+    full_text: Option<bool>,
+    pi_format: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PiEditReq {
+    abs_path: String,
+    display_path: Option<String>,
+    edits: Option<Vec<ExactEdit>>,
+    hashlines: Option<Vec<HashlineEditOp>>,
+    patch: Option<String>,
+    whole_file: Option<String>,
+    expected_version: Option<String>,
+    caller_id: Option<String>,
+    window_pad: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PiWriteReq {
+    abs_path: String,
+    content: String,
+    expected_version: Option<String>,
+    caller_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PiUndoReq {
+    target: Option<String>,
+    cwd: String,
+    dry_run: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PiApplyPatchReq {
+    cwd: String,
+    patch: String,
+    expected_versions: Option<HashMap<String, String>>,
+    caller_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PiGrepReq {
+    pattern: Option<String>,
+    patterns: Option<Vec<String>>,
+    path: Option<String>,
+    cwd: String,
+    glob: Option<String>,
+    ignore_case: Option<bool>,
+    literal: Option<bool>,
+    context: Option<usize>,
+    limit: Option<usize>,
+    files_only: Option<bool>,
+    hashlines: Option<bool>,
+    bypass_index: Option<bool>,
+    page: Option<SearchCursor>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PiBaselineReq {
+    key: String,
+    version: String,
+    caller_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PiPathReq {
+    abs_path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PiFixReq {
+    action: String,
+    abs_path: String,
+    to: Option<String>,
+    bom: Option<bool>,
+    dry_run: Option<bool>,
+}
+
+fn dispatch_op(session: &NapiSession, op: &str, payload: &str) -> Value {
+    // Keep unwinding inside Rust. A panic may occur after a mutation became visible.
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dispatch_inner(session, op, payload))) {
+        Ok(Ok(data)) => json!({ "ok": true, "data": data }),
+        Ok(Err(error)) => json!({ "ok": false, "error": error }),
+        Err(_) => json!({ "ok": false, "error": "[ENGINE_ERROR; uncertain] Native operation panicked. Re-read the target before retrying." }),
+    }
+}
+
+fn execute_pi_read(session: &NapiSession, req: &PiReadReq) -> Result<Value, String> {
+    let path = PathBuf::from(&req.abs_path);
+    let snap = session.store.read_snapshot(&path, req.caller_id.as_deref())?;
+    let max_bytes = req.max_bytes.unwrap_or(50 * 1024);
+    let hashlines = match req.hashlines {
+        Some(v) => v,
+        None if req.pi_format == Some(true) => session.store.hashlines_for(&path),
+        None => false,
+    };
+    if req.pi_format == Some(true) {
+        let max_lines = req.max_lines.unwrap_or(2000);
+        let display = req.display_path.as_deref().unwrap_or(&req.abs_path);
+        let formatted = format_pi_read_view(
+            &snap.text,
+            display,
+            req.offset,
+            req.limit,
+            hashlines,
+            max_lines,
+            max_bytes,
+        )?;
+        return Ok(json!({
+            "text": formatted.text,
+            "truncated": formatted.truncated,
+            "truncation": formatted.truncation,
+            "version": snap.sha1,
+            "key": snap.key,
+            "encoding": snap.encoding,
+            "kind": format!("{:?}", snap.verdict.kind).to_ascii_lowercase(),
+            "bom": snap.bom,
+            "eol": snap.eol.as_str(),
+            "bytesOnDisk": snap.raw.len(),
+            "transcoded": snap.encoding != "UTF-8",
+        }));
+    }
+    let enc_label: Option<String> = if snap.encoding == "UTF-8"
+        && !snap.bom
+        && matches!(snap.eol.as_str(), "LF" | "NONE")
+    {
+        None
+    } else {
+        let enc = if snap.bom {
+            format!("{} BOM", snap.encoding)
+        } else {
+            snap.encoding.clone()
+        };
+        Some(if snap.eol.as_str() == "NONE" {
+            enc
+        } else {
+            format!("{enc} · {}", snap.eol.as_str())
+        })
+    };
+    let (text, truncated) = if req.full_text == Some(true) {
+        (snap.text.as_ref().clone(), false)
+    } else if req.outline == Some(true) {
+        let syms = snap.symbols();
+        let total_lines = if snap.text.is_empty() {
+            0
+        } else {
+            snap.text.as_bytes().iter().filter(|&&b| b == b'\n').count()
+                + usize::from(!snap.text.ends_with('\n'))
+        };
+        let view = build_file_outline_from_symbols(
+            &snap.text,
+            total_lines,
+            &syms,
+            req.offset,
+            req.limit,
+            enc_label.as_deref(),
+            max_bytes,
+        );
+        (view.text, view.truncated)
+    } else if let Some(ref sym) = req.symbol {
+        let syms = snap.symbols();
+        let view = extract_symbol_view_from_symbols(
+            &snap.text,
+            &syms,
+            sym,
+            hashlines,
+            enc_label.as_deref(),
+            max_bytes,
+        );
+        (view.text, view.truncated)
+    } else if let Some(ref ranges) = req.ranges {
+        let pairs: Vec<(usize, usize)> = ranges.iter().map(|r| (r[0], r[1])).collect();
+        let view = format_line_ranges(&snap.text, &pairs, hashlines, max_bytes)?;
+        (view.text, view.truncated)
+    } else {
+        let offset = req.offset.unwrap_or(1);
+        let limit = req.limit.unwrap_or(2000);
+        let slice = slice_lines_bounded(&snap.text, offset, limit, hashlines, max_bytes);
+        (slice.text, slice.truncated)
+    };
+    Ok(json!({
+        "text": text,
+        "truncated": truncated,
+        "version": snap.sha1,
+        "key": snap.key,
+        "encoding": snap.encoding,
+        "kind": format!("{:?}", snap.verdict.kind).to_ascii_lowercase(),
+        "bom": snap.bom,
+        "eol": snap.eol.as_str(),
+        "bytesOnDisk": snap.raw.len(),
+        "transcoded": snap.encoding != "UTF-8",
+    }))
+}
+
+fn dispatch_inner(session: &NapiSession, op: &str, payload: &str) -> Result<Value, String> {
+    match op {
+        "pi_read_try_fast" => {
+            const SYNC_READ_MAX_BYTES: u64 = 64 * 1024;
+            let req: PiReadReq = serde_json::from_str(payload)
+                .map_err(|e| format!("[INVALID_INPUT; not_applied] Invalid pi_read_try_fast payload: {e}"))?;
+            let path = PathBuf::from(&req.abs_path);
+            if !CharsetStore::is_small_regular_for_sync_read(&path, SYNC_READ_MAX_BYTES) {
+                return Ok(json!({ "asyncRequired": true }));
+            }
+            execute_pi_read(session, &req)
+        }
+        "pi_read" => {
+            let req: PiReadReq = serde_json::from_str(payload)
+                .map_err(|e| format!("[INVALID_INPUT; not_applied] Invalid pi_read payload: {e}"))?;
+            execute_pi_read(session, &req)
+        }
+        "pi_edit_try_fast" => {
+            let req: PiEditReq = serde_json::from_str(payload)
+                .map_err(|e| format!("[INVALID_INPUT; not_applied] Invalid pi_edit_try_fast payload: {e}"))?;
+            let Some(ref edits) = req.edits else {
+                return Ok(json!({ "busy": true }));
+            };
+            if req.hashlines.is_some() || req.patch.is_some() || req.whole_file.is_some() {
+                return Ok(json!({ "busy": true }));
+            }
+            let path = PathBuf::from(&req.abs_path);
+            match execute_pi_exact_edit_try_fast(
+                &session.store,
+                &path,
+                req.display_path.as_deref(),
+                edits,
+                req.expected_version.as_deref(),
+                req.caller_id.as_deref(),
+                req.window_pad.unwrap_or(6),
+            )? {
+                Some(out) => serde_json::to_value(out).map_err(|e| e.to_string()),
+                None => Ok(json!({ "busy": true })),
+            }
+        }
+        "pi_edit" => {
+            let req: PiEditReq = serde_json::from_str(payload)
+                .map_err(|e| format!("[INVALID_INPUT; not_applied] Invalid pi_edit payload: {e}"))?;
+            let path = PathBuf::from(&req.abs_path);
+            if let Some(ref edits) = req.edits {
+                if req.hashlines.is_none() && req.patch.is_none() && req.whole_file.is_none() {
+                    let out = execute_pi_exact_edit(
+                        &session.store,
+                        &path,
+                        req.display_path.as_deref(),
+                        edits,
+                        req.expected_version.as_deref(),
+                        req.caller_id.as_deref(),
+                        req.window_pad.unwrap_or(6),
+                    )?;
+                    return serde_json::to_value(out).map_err(|e| e.to_string());
+                }
+            }
+            let out = execute_single_edit(
+                &session.store,
+                &path,
+                req.edits.as_deref(),
+                req.hashlines.as_deref(),
+                req.patch.as_deref(),
+                req.whole_file.as_deref(),
+                req.expected_version.as_deref(),
+                req.caller_id.as_deref(),
+            )?;
+            serde_json::to_value(out).map_err(|e| e.to_string())
+        }
+        "pi_write" => {
+            let req: PiWriteReq = serde_json::from_str(payload)
+                .map_err(|e| format!("[INVALID_INPUT; not_applied] Invalid pi_write payload: {e}"))?;
+            let out = session.store.write_file_safe(
+                &PathBuf::from(&req.abs_path),
+                &req.content,
+                req.expected_version.as_deref(),
+                req.caller_id.as_deref(),
+                None,
+                "write",
+            )?;
+            serde_json::to_value(out).map_err(|e| e.to_string())
+        }
+        "pi_undo" => {
+            let req: PiUndoReq = serde_json::from_str(payload)
+                .map_err(|e| format!("[INVALID_INPUT; not_applied] Invalid pi_undo payload: {e}"))?;
+            let before_meta: HashMap<u64, (Option<u64>, Option<usize>, Option<usize>)> = session
+                .store
+                .list_undo_summary()
+                .into_iter()
+                .map(|s| (s.id, (s.batch_id, s.before_bytes, s.after_bytes)))
+                .collect();
+            let items = session.store.undo_last(
+                req.target.as_deref(),
+                &PathBuf::from(&req.cwd),
+                req.dry_run.unwrap_or(false),
+            )?;
+            let enriched: Vec<Value> = items
+                .into_iter()
+                .map(|item| {
+                    let (batch_id, before_bytes, after_bytes) =
+                        before_meta.get(&item.id).copied().unwrap_or((None, None, None));
+                    let key = enpin_core::lock::normalize_path_key(&PathBuf::from(&item.path));
+                    let restored_version = if item.action == "restored" {
+                        session.store.lookup_baseline(&key, None)
+                    } else {
+                        None
+                    };
+                    json!({
+                        "id": item.id,
+                        "op": item.op,
+                        "action": item.action,
+                        "path": item.path,
+                        "key": key,
+                        "batchId": batch_id,
+                        "beforeBytes": before_bytes,
+                        "afterBytes": after_bytes,
+                        "restoredVersion": restored_version,
+                    })
+                })
+                .collect();
+            Ok(Value::Array(enriched))
+        }
+        "pi_journal_list" => {
+            let items = session.store.list_undo_summary();
+            serde_json::to_value(items).map_err(|e| e.to_string())
+        }
+        "pi_apply_patch" => {
+            let req: PiApplyPatchReq = serde_json::from_str(payload)
+                .map_err(|e| format!("[INVALID_INPUT; not_applied] Invalid pi_apply_patch payload: {e}"))?;
+            let res = execute_apply_patch_with_receipt(
+                &session.store,
+                &PathBuf::from(&req.cwd),
+                &req.patch,
+                req.expected_versions.as_ref(),
+                req.caller_id.as_deref(),
+            )
+            .map_err(|e| e.message)?;
+            serde_json::to_value(res).map_err(|e| e.to_string())
+        }
+        "pi_grep" => {
+            let req: PiGrepReq = serde_json::from_str(payload)
+                .map_err(|e| format!("[INVALID_INPUT; not_applied] Invalid pi_grep payload: {e}"))?;
+            let (pattern, literal) = if let Some(pats) = req.patterns {
+                let joined = pats
+                    .iter()
+                    .map(|p| {
+                        let mut esc = String::with_capacity(p.len() * 2);
+                        for ch in p.chars() {
+                            if "\\.+*?()|[]{}^$".contains(ch) {
+                                esc.push('\\');
+                            }
+                            esc.push(ch);
+                        }
+                        esc
+                    })
+                    .collect::<Vec<_>>()
+                    .join("|");
+                (joined, false)
+            } else {
+                (req.pattern.unwrap_or_default(), req.literal.unwrap_or(false))
+            };
+            let cwd = PathBuf::from(&req.cwd);
+            let target_path = req.path.map(|p| {
+                let pb = PathBuf::from(p);
+                if pb.is_absolute() { pb } else { cwd.join(pb) }
+            });
+            let query = SearchQuery {
+                pattern,
+                path: target_path,
+                glob: req.glob,
+                ignore_case: req.ignore_case.unwrap_or(false),
+                literal,
+                context: req.context.unwrap_or(0),
+                limit: req.limit,
+                files_only: req.files_only.unwrap_or(false),
+                hashlines: req.hashlines.unwrap_or(false),
+                page: req.page,
+                bypass_index: req.bypass_index.unwrap_or(false),
+                cancel: None,
+            };
+            let out = session.search.search_with_store(&cwd, &query, Some(&session.store))?;
+            Ok(json!({
+                "text": out.text,
+                "filesSearched": out.stats.candidates_checked.max(out.stats.indexed_files),
+                "matchCount": out.match_count,
+                "truncated": out.truncated,
+                "matchLimitReached": out.match_limit_reached,
+                "bytesLimitReached": out.bytes_limit_reached,
+                "usedIndex": out.stats.mode == "trigram_index" || out.stats.mode == "in_memory_parallel_regex",
+                "mode": out.stats.mode,
+                "nextCursor": out.next_cursor,
+            }))
+        }
+        "pi_fix" => {
+            let req: PiFixReq = serde_json::from_str(payload)
+                .map_err(|e| format!("[INVALID_INPUT; not_applied] Invalid pi_fix payload: {e}"))?;
+            let path = PathBuf::from(&req.abs_path);
+            let dry = req.dry_run.unwrap_or(false);
+            match req.action.as_str() {
+                "normalize_eol" => {
+                    let target = match req.to.as_deref().map(|s| s.to_ascii_uppercase()).as_deref() {
+                        Some("CRLF") => LineEndingKind::CRLF,
+                        Some("LF") => LineEndingKind::LF,
+                        _ => return Err("[INVALID_INPUT; not_applied] normalize_eol requires to='CRLF'|'LF'.".into()),
+                    };
+                    let (changed, message) = session.store.normalize_eol(&path, target, dry)?;
+                    Ok(json!({ "changed": changed, "message": message }))
+                }
+                "convert" => {
+                    let to = req.to.as_deref().ok_or("[INVALID_INPUT; not_applied] convert requires target encoding.")?;
+                    let (changed, message) = session.store.convert_encoding(&path, to, req.bom, dry)?;
+                    Ok(json!({ "changed": changed, "message": message }))
+                }
+                "auto_fix_eol" => {
+                    let out = session.store.auto_fix_mixed_eol(&path, dry).map_err(|e| e.message)?;
+                    let labels: Vec<String> = out.files.iter().map(|f| f.label()).collect();
+                    Ok(json!({ "files": labels, "batchId": out.batch_id }))
+                }
+                other => Err(format!("[INVALID_INPUT; not_applied] Unknown pi_fix action: {other}")),
+            }
+        }
+        "pi_record_baseline" => {
+            let req: PiBaselineReq = serde_json::from_str(payload)
+                .map_err(|e| format!("[INVALID_INPUT; not_applied] Invalid baseline payload: {e}"))?;
+            session.store.record_baseline(&req.key, &req.version, req.caller_id.as_deref());
+            Ok(json!({ "recorded": true }))
+        }
+        "pi_invalidate_path" => {
+            let req: PiPathReq = serde_json::from_str(payload)
+                .map_err(|e| format!("[INVALID_INPUT; not_applied] Invalid invalidate payload: {e}"))?;
+            session.store.invalidate_path(&PathBuf::from(&req.abs_path));
+            Ok(json!({ "invalidated": true }))
+        }
+        "pi_clear_session" => {
+            session.store.clear_session_state();
+            Ok(json!({ "cleared": true }))
+        }
+        "pi_clear_journal" => {
+            session.store.clear_undo_journal();
+            Ok(json!({ "cleared": true }))
+        }
+        other => Err(format!("[INVALID_INPUT; not_applied] Unknown N-API op: {other}")),
+    }
+}
+
+unsafe extern "C" fn js_version(env: napi_env, _info: napi_callback_info) -> napi_value {
+    let Some(api) = API.get() else { return std::ptr::null_mut(); };
+    make_js_string(api, env, PKG_VERSION)
+}
+
+unsafe extern "C" fn js_create_session(env: napi_env, _info: napi_callback_info) -> napi_value {
+    let Some(api) = API.get() else { return std::ptr::null_mut(); };
+    let id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
+    let session = Arc::new(NapiSession {
+        store: CharsetStore::new(),
+        search: SearchEngine::default(),
+    });
+    sessions().lock().insert(id, session);
+    let mut out = std::ptr::null_mut();
+    (api.create_f64)(env, id as f64, &mut out);
+    out
+}
+
+unsafe extern "C" fn js_destroy_session(env: napi_env, info: napi_callback_info) -> napi_value {
+    let Some(api) = API.get() else { return std::ptr::null_mut(); };
+    let mut argc = 1usize;
+    let mut argv = [std::ptr::null_mut(); 1];
+    (api.get_cb_info)(env, info, &mut argc, argv.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut());
+    let removed = read_js_u64(api, env, argv[0])
+        .and_then(|id| sessions().lock().remove(&id))
+        .is_some();
+    let mut out = std::ptr::null_mut();
+    (api.get_bool)(env, removed, &mut out);
+    out
+}
+
+unsafe extern "C" fn js_clear_session(env: napi_env, info: napi_callback_info) -> napi_value {
+    let Some(api) = API.get() else { return std::ptr::null_mut(); };
+    let mut argc = 1usize;
+    let mut argv = [std::ptr::null_mut(); 1];
+    (api.get_cb_info)(env, info, &mut argc, argv.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut());
+    let cleared = read_js_u64(api, env, argv[0])
+        .and_then(get_session)
+        .map(|s| {
+            s.store.clear_session_state();
+            true
+        })
+        .unwrap_or(false);
+    let mut out = std::ptr::null_mut();
+    (api.get_bool)(env, cleared, &mut out);
+    out
+}
+
+unsafe extern "C" fn js_invoke_sync(env: napi_env, info: napi_callback_info) -> napi_value {
+    let Some(api) = API.get() else { return std::ptr::null_mut(); };
+    let mut argc = 3usize;
+    let mut argv = [std::ptr::null_mut(); 3];
+    (api.get_cb_info)(env, info, &mut argc, argv.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut());
+    let resp = match (
+        read_js_u64(api, env, argv[0]).and_then(get_session),
+        read_js_string(api, env, argv[1]),
+        read_js_string(api, env, argv[2]),
+    ) {
+        (Some(session), Some(op), Some(payload)) => dispatch_op(&session, &op, &payload),
+        (None, _, _) => json!({ "ok": false, "error": "[INVALID_INPUT; not_applied] Unknown N-API sessionId." }),
+        _ => json!({ "ok": false, "error": "[INVALID_INPUT; not_applied] invokeSync requires (sessionId, op, payloadJson)." }),
+    };
+    let text = resp.to_string();
+    make_js_string(api, env, &text)
+}
+
+struct AsyncJob {
+    session: Option<Arc<NapiSession>>,
+    op: String,
+    payload: String,
+    deferred: napi_deferred,
+    work: napi_async_work,
+    result_json: String,
+}
+
+unsafe extern "C" fn async_execute(_env: napi_env, data: *mut c_void) {
+    let job = &mut *(data as *mut AsyncJob);
+    let resp = match &job.session {
+        Some(session) => dispatch_op(session, &job.op, &job.payload),
+        None => json!({ "ok": false, "error": "[INVALID_INPUT; not_applied] Unknown N-API sessionId." }),
+    };
+    job.result_json = resp.to_string();
+}
+
+unsafe extern "C" fn async_complete(env: napi_env, status: napi_status, data: *mut c_void) {
+    let job = Box::from_raw(data as *mut AsyncJob);
+    if let Some(api) = API.get() {
+        let response = if status == NAPI_OK && !job.result_json.is_empty() {
+            &job.result_json
+        } else {
+            r#"{"ok":false,"error":"[ENGINE_ERROR; uncertain] Native worker did not return an outcome."}"#
+        };
+        let js_val = make_js_string(api, env, response);
+        (api.resolve_deferred)(env, job.deferred, js_val);
+        if !job.work.is_null() {
+            (api.delete_async_work)(env, job.work);
+        }
+    }
+}
+
+unsafe extern "C" fn js_invoke_async(env: napi_env, info: napi_callback_info) -> napi_value {
+    let Some(api) = API.get() else { return std::ptr::null_mut(); };
+    let mut argc = 3usize;
+    let mut argv = [std::ptr::null_mut(); 3];
+    (api.get_cb_info)(env, info, &mut argc, argv.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut());
+
+    let mut deferred = std::ptr::null_mut();
+    let mut promise = std::ptr::null_mut();
+    if (api.create_promise)(env, &mut deferred, &mut promise) != NAPI_OK {
+        return std::ptr::null_mut();
+    }
+
+    let session = read_js_u64(api, env, argv[0]).and_then(get_session);
+    let op = read_js_string(api, env, argv[1]).unwrap_or_default();
+    let payload = read_js_string(api, env, argv[2]).unwrap_or_default();
+
+    let job = Box::into_raw(Box::new(AsyncJob {
+        session,
+        op,
+        payload,
+        deferred,
+        work: std::ptr::null_mut(),
+        result_json: String::new(),
+    }));
+    let resource_name = make_js_string(api, env, "enpin_napi_work");
+    let mut work = std::ptr::null_mut();
+    if (api.create_async_work)(
+        env,
+        std::ptr::null_mut(),
+        resource_name,
+        async_execute,
+        async_complete,
+        job as *mut c_void,
+        &mut work,
+    ) != NAPI_OK
+    {
+        let job = Box::from_raw(job);
+        let err_str = make_js_string(api, env, r#"{"ok":false,"error":"[ENGINE_ERROR; not_applied] Failed to schedule N-API async work."}"#);
+        (api.resolve_deferred)(env, job.deferred, err_str);
+        return promise;
+    }
+    (*job).work = work;
+    if (api.queue_async_work)(env, work) != NAPI_OK {
+        let job = Box::from_raw(job);
+        (api.delete_async_work)(env, work);
+        let err_str = make_js_string(api, env, r#"{"ok":false,"error":"[ENGINE_ERROR; not_applied] Failed to queue N-API async work."}"#);
+        (api.resolve_deferred)(env, job.deferred, err_str);
+        return promise;
+    }
+    promise
+}
+
+#[no_mangle]
+pub extern "C" fn node_api_module_get_api_version_v1() -> i32 {
+    8
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_register_module_v1(env: napi_env, exports: napi_value) -> napi_value {
+    let Some(api) = Api::load() else { return exports; };
+    let _ = API.set(api);
+    let bindings: [(&[u8], NapiCallback); 6] = [
+        (b"version\0", js_version),
+        (b"createSession\0", js_create_session),
+        (b"destroySession\0", js_destroy_session),
+        (b"clearSession\0", js_clear_session),
+        (b"invokeSync\0", js_invoke_sync),
+        (b"invokeAsync\0", js_invoke_async),
+    ];
+    for (name, cb) in bindings {
+        let mut func = std::ptr::null_mut();
+        if (api.create_fn)(env, name.as_ptr() as *const c_char, NAPI_AUTO_LENGTH, cb, std::ptr::null_mut(), &mut func) == NAPI_OK {
+            (api.set_prop)(env, exports, name.as_ptr() as *const c_char, func);
+        }
+    }
+    exports
+}

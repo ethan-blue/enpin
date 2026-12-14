@@ -1,4 +1,4 @@
-// Reproducible performance & multi-encoding agent evaluation harness (opt-in: PI_CHARSET_BENCH=1).
+// Reproducible performance & multi-encoding agent evaluation harness (opt-in: ENPIN_BENCH=1).
 // Measures:
 // 1. Cold vs nanosecond-stamped cached read throughput on 1 MiB & 4 MiB GBK files.
 // 2. Fast-codec ASCII & DBCS encode/decode/EOL speedup vs naive iconv-lite baselines.
@@ -21,9 +21,9 @@ import { buildFileOutline, formatLineRanges } from "../../src/read-view";
 import { detectShellEncodingHazard } from "../../src/shell-guard";
 import { ENCODING_NOTE } from "../../src/sysnote";
 
-const runBench = process.env.PI_CHARSET_BENCH === "1";
+const runBench = process.env.ENPIN_BENCH === "1";
 
-describe.skipIf(!runBench)("pi-charset v0.1.5 Performance & Multi-Encoding Eval Suite", () => {
+describe.skipIf(!runBench)("enpin v0.1.5 Performance & Multi-Encoding Eval Suite", () => {
   it("measures cached read speedup, fast-codec/EOL speedups, and multi-encoding agent token & safety eval", async () => {
     const dir = mkdtempSync(join(tmpdir(), "charset-eval-"));
     try {
@@ -33,7 +33,7 @@ describe.skipIf(!runBench)("pi-charset v0.1.5 Performance & Multi-Encoding Eval 
       clearReadBaselines();
 
       // 1. Cached read speedup on 2 MiB GBK file (cold vs nanosecond-stamped decoded-read cache)
-      writeFileSync(join(dir, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK" }));
+      writeFileSync(join(dir, ".enpin.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK" }));
       const block = "// 电机PID控制参数计算与温度保护阈值处理\r\nint compute_pid(int target, int actual) { return (target - actual) * 2; }\r\n";
       const bigText = block.repeat(20_000); // ~2.2 MiB
       const bigGbk = iconv.encode(bigText, "GBK");
@@ -176,13 +176,13 @@ describe.skipIf(!runBench)("pi-charset v0.1.5 Performance & Multi-Encoding Eval 
 
       console.log(
         [
-          "\n=== pi-charset Benchmark & Eval Report ===",
+          "\n=== enpin Benchmark & Eval Report ===",
           `1. 2.2 MiB GBK read: naive iconv=${naiveReadMs.toFixed(2)}ms | cold=${coldMs.toFixed(2)}ms | cached=${warmMs.toFixed(3)}ms (${readSpeedup.toFixed(0)}x faster)`,
           `2. 1.8 MiB ASCII-in-GBK encode: iconv=${icvEncMs.toFixed(2)}ms | fastEncodeDbcs=${fastEncMs.toFixed(3)}ms (${asciiEncSpeedup.toFixed(0)}x faster)`,
           `3. 1.4 MiB UTF-16LE EOL detect: iconv=${utf16NaiveMs.toFixed(2)}ms | raw scan=${utf16FastMs.toFixed(3)}ms (${utf16EolSpeedup.toFixed(1)}x faster)`,
           `4. 1.8 MiB CRLF no-op restore: regex=${eolNaiveMs.toFixed(2)}ms | fast check=${eolFastMs.toFixed(3)}ms (${eolNoopSpeedup.toFixed(1)}x faster)`,
           `5. 2,000-line GBK C nav+slice token reduction: ${tokenSavings.toFixed(1)}x smaller than full read`,
-          `6. Per-turn schema budget: Native Pi (4 tools)=${nativeChars} chars | pi-charset (5 tools + note)=${charsetTotalChars} chars (${charsetChars} + ${ENCODING_NOTE.length}, -${(((nativeChars - charsetTotalChars) / nativeChars) * 100).toFixed(1)}%)`,
+          `6. Per-turn schema budget: Native Pi (4 tools)=${nativeChars} chars | enpin (5 tools + note)=${charsetTotalChars} chars (${charsetChars} + ${ENCODING_NOTE.length}, -${(((nativeChars - charsetTotalChars) / nativeChars) * 100).toFixed(1)}%)`,
           `7. View & hint microbench: formatHashlines(100k)=${hash100kMs.toFixed(2)}ms | formatLineRanges(100k)=${ranges100kMs.toFixed(2)}ms | outline(2k)=${outline2kMs.toFixed(2)}ms | projectHints cold=${hintColdMs.toFixed(3)}ms warm=${hintWarmMs.toFixed(4)}ms`,
           `8. Multi-encoding preservation & shellGuard accuracy: preservedGbk=${preservedGbk}, guardClean=${guardClean}`,
         ].join("\n"),

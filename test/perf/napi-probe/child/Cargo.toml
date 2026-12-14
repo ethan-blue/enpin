@@ -1,0 +1,12 @@
+[package]
+name = "enpin-napi-probe-child"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "enpin-napi-probe-child"
+path = "src/main.rs"
+
+[dependencies]
+enpin-napi-probe-shared = { path = "../shared" }

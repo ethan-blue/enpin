@@ -73,17 +73,17 @@ describe("shellGuard hazard detection", () => {
 });
 
 describe("shellGuard evaluation & Pi tool_call hook", () => {
-  it("blocks python -c file write by default when .pi-charset.json applies, honors warn/off, and auto-protects zero-config GBK trees", async () => {
+  it("blocks python -c file write by default when .enpin.json applies, honors warn/off, and auto-protects zero-config GBK trees", async () => {
     const gbkFile = join(dir, "motor.c");
     writeFileSync(gbkFile, iconv.encode("/* 电机控制 */\r\nint speed = 10;\r\n", "GBK"));
 
-    // 1. Zero-config GBK directory: blocks automatically without .pi-charset.json!
+    // 1. Zero-config GBK directory: blocks automatically without .enpin.json!
     const zc = await evaluateShellGuard(`python -c "open('motor.c', 'w').write('x')"`, dir);
     expect(zc.action).toBe("block");
     expect(zc.rule).toBe("python-inline-write");
 
-    // 2. Explicit .pi-charset.json modes: block (default) / warn / off
-    const cfg = join(dir, ".pi-charset.json");
+    // 2. Explicit .enpin.json modes: block (default) / warn / off
+    const cfg = join(dir, ".enpin.json");
     writeFileSync(cfg, JSON.stringify({ sourceEncoding: "GBK" }));
     clearConfigCache();
     expect((await evaluateShellGuard("sed -i 's/10/20/' motor.c", dir)).action).toBe("block");
@@ -107,7 +107,7 @@ describe("shellGuard evaluation & Pi tool_call hook", () => {
   });
 
   it("wires Pi's tool_call event to return { block: true, reason } before bash/powershell executes", async () => {
-    writeFileSync(join(dir, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GBK" }));
+    writeFileSync(join(dir, ".enpin.json"), JSON.stringify({ sourceEncoding: "GBK" }));
     process.chdir(dir);
     const handlers = new Map<string, (ev: unknown, ctx: unknown) => Promise<unknown>>();
     register({
@@ -187,7 +187,7 @@ describe("tools/scan-encoding.mjs v0.1.5 parity", () => {
         iconv.encode("// システム起動処理とテストプログラムの初期化\r\nint main() { return 0; }\r\n", "Shift_JIS"),
       );
       execFileSync(process.execPath, [SCANNER, jpDir, "--init"], { encoding: "utf8" });
-      const cfg = JSON.parse(stripJsonComments(readFileSync(join(jpDir, ".pi-charset.json"), "utf8")));
+      const cfg = JSON.parse(stripJsonComments(readFileSync(join(jpDir, ".enpin.json"), "utf8")));
       expect(cfg.sourceEncoding).toBe("Shift_JIS");
     } finally {
       rmSync(jpDir, { recursive: true, force: true });

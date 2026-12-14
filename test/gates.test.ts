@@ -179,7 +179,7 @@ describe("闸门 2：写后回读自校验（保留现场，不回滚）", () =>
     writeFileSync(p, gbkBytes("class A{}\r\n"));
     await makeWriteOperations().writeFile(p, "class A{ /* 中文 */ }\r\n");
     expect(readFileSync(p).equals(gbkBytes("class A{ /* 中文 */ }\r\n"))).toBe(true);
-    const leftovers = readdirSync(root).filter((f) => f.includes(".pi-charset.tmp"));
+    const leftovers = readdirSync(root).filter((f) => f.includes(".enpin.tmp"));
     expect(leftovers).toEqual([]);
   });
 });

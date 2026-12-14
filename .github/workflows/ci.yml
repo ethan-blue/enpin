@@ -65,16 +65,18 @@ jobs:
           PI_HOST_VERSION: ${{ matrix.piHost || '1.8.0' }}
 
   # Native core on every push and pull request: unit tests, then the candidate package gate so the
-  # Node/Rust differentials run with PI_CHARSET_REQUIRE_RUST=1 against both backends from the tarball.
+  # Node/Rust differentials run with ENPIN_REQUIRE_RUST=1 against both backends from the tarball.
   native:
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: windows-latest
-            artifact: rust/target/release/pi-charset-mcp.exe
+            artifact: rust/target/release/enpin-mcp.exe
+            napiArtifact: rust/target/release/enpin_napi.dll
           - os: ubuntu-latest
-            artifact: rust/target/release/pi-charset-mcp
+            artifact: rust/target/release/enpin-mcp
+            napiArtifact: rust/target/release/libenpin_napi.so
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
@@ -95,10 +97,10 @@ jobs:
 
       - run: npm ci
       - run: npm run build
-      - name: Native unit tests and release binary
+      - name: Native workspace unit tests and release binaries (MCP + N-API)
         working-directory: rust
         run: |
-          cargo test --release
-          cargo build --release --bin pi-charset-mcp
-      - name: Candidate package gate
-        run: node tools/candidate-gate.mjs --artifact "${{ matrix.artifact }}"
+          cargo test --release --workspace
+          cargo build --release --workspace
+      - name: Candidate package gate (MCP + N-API)
+        run: node tools/candidate-gate.mjs --artifact "${{ matrix.artifact }}" --napi-artifact "${{ matrix.napiArtifact }}"

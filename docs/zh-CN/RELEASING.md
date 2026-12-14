@@ -6,10 +6,10 @@
 
 ## 版本号策略
 
-`pi-charset` 遵循[语义化版本（SemVer）](https://semver.org/lang/zh-CN/)：
+`enpin` 遵循[语义化版本（SemVer）](https://semver.org/lang/zh-CN/)：
 - **修订号（Patch，`0.1.x`）**：编码边界问题修复、跨平台兼容修复、性能优化与文档修正。
 - **次版本号（Minor，`0.x.0`）**：向下兼容的新配置项、新命令或工具能力增强。
-- **主版本号（Major，`x.0.0`）**：`.pi-charset.json` 结构不兼容变更、默认门禁策略变更，或最低支持的 Node / Pi 宿主版本上调。
+- **主版本号（Major，`x.0.0`）**：`.enpin.json` 结构不兼容变更、默认门禁策略变更，或最低支持的 Node / Pi 宿主版本上调。
 
 ## 发版一致性门禁
 
@@ -59,5 +59,7 @@ git push origin main --follow-tags
 1. **跨平台验证（`verify`）**：在 Ubuntu 与 Windows 上执行 `npm ci`、`node tools/check-release.mjs --tag vX.Y.Z`、`npm run typecheck` 与 `npm test`。
 2. **创建 GitHub Release（`github-release`）**：从 `CHANGELOG.md` 自动提取对应版本的发布说明，执行 `npm pack` 生成 `.tgz` 归档包，并创建附带安装包产物的 GitHub Release。
 3. **可选 npm 官方源发布（`npm-publish`）**：当 `ENABLE_NPM_PUBLISH` 为 `true` 时，通过 GitHub OIDC Trusted Publishing 发布并附带来源证明。
+
+迁移期间保持 `ENABLE_NPM_PUBLISH=false`。在 npm 确认 `enpin` 包的所有权并为 `ethan-blue/enpin` 仓库的 `release.yml` 配置可信发布后，再启用自动发布。不要沿用 `pi-charset` 的包授权。
 
 含 SemVer 预发布后缀的标签（例如 `v0.1.5-rc.1`）在 GitHub 标记为预发布，在 npm 使用 `next` 分发标签。稳定版本使用 `latest`。

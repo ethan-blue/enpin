@@ -1,7 +1,7 @@
 // Brutal multi-encoding adversarial & protocol hardening test matrix:
 // 1. 9-encoding round-trip edit + dry-run undo + bit-exact undo over real stdio MCP (GBK, GB18030 4-byte, Big5, Shift_JIS, EUC-KR, UTF-16LE/BE BOM, UTF-8 BOM/plain).
 // 2. Single atomic multi-file apply_patch across 5 distinct encodings simultaneously + batch undo.
-// 3. Zero-orphan-directory invariant on rejected charset_write (Gate 1 / NUL / expectedVersion).
+// 3. Zero-orphan-directory invariant on rejected enpin_write (Gate 1 / NUL / expectedVersion).
 // 4. Concurrent MCP read-only burst + Readers-Writer write-after-read barrier + multi-header Content-Type/Content-Length framing.
 // 5. Codex missing default_tools_approval_mode detection & doctor --fix automatic upgrade.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -14,7 +14,7 @@ import iconv from "iconv-lite";
 import { inspectClients, repairDegradedRegistrations } from "../src/setup/adapters";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const MCP_BIN = path.join(REPO_ROOT, "tools", "pi-charset-mcp.mjs");
+const MCP_BIN = path.join(REPO_ROOT, "tools", "enpin-mcp.mjs");
 
 class FramedMcpClient {
   private readonly proc;
@@ -118,7 +118,7 @@ describe("Brutal multi-encoding adversarial & protocol hardening matrix", () => 
   let dir: string;
 
   beforeEach(() => {
-    dir = mkdtempSync(path.join(tmpdir(), "pi-charset-adv-"));
+    dir = mkdtempSync(path.join(tmpdir(), "enpin-adv-"));
   });
 
   afterEach(() => {
@@ -236,14 +236,14 @@ describe("Brutal multi-encoding adversarial & protocol hardening matrix", () => 
 
       for (const c of cases) {
         const readRes = await client.request("tools/call", {
-          name: "charset_read",
+          name: "enpin_read",
           arguments: { path: c.file },
         });
         expect(readRes.result.isError).toBeUndefined();
         expect(readRes.result.structuredContent.encoding).toBe(c.encoding);
 
         const editRes = await client.request("tools/call", {
-          name: "charset_edit",
+          name: "enpin_edit",
           arguments: {
             path: c.file,
             edits: [{ oldText: c.oldText, newText: c.newText }],
@@ -258,7 +258,7 @@ describe("Brutal multi-encoding adversarial & protocol hardening matrix", () => 
 
         // Dry-run undo leaves edited bytes untouched.
         const dryUndo = await client.request("tools/call", {
-          name: "charset_fix",
+          name: "enpin_fix",
           arguments: { action: "undo", dryRun: true, target: c.file },
         });
         expect(dryUndo.result.isError).toBeUndefined();
@@ -266,7 +266,7 @@ describe("Brutal multi-encoding adversarial & protocol hardening matrix", () => 
 
         // Real undo restores exact original bytes bit-for-bit.
         const realUndo = await client.request("tools/call", {
-          name: "charset_fix",
+          name: "enpin_fix",
           arguments: { action: "undo", target: c.file },
         });
         expect(realUndo.result.isError).toBeUndefined();
@@ -322,7 +322,7 @@ describe("Brutal multi-encoding adversarial & protocol hardening matrix", () => 
     try {
       await client.request("initialize", { protocolVersion: "2025-03-26", capabilities: {} });
       const applyRes = await client.request("tools/call", {
-        name: "charset_apply_patch",
+        name: "enpin_apply_patch",
         arguments: { patch },
       });
       expect(applyRes.result.isError).toBeUndefined();
@@ -338,7 +338,7 @@ describe("Brutal multi-encoding adversarial & protocol hardening matrix", () => 
 
       // Single batch undo reverts all 5 files bit-for-bit.
       const undoRes = await client.request("tools/call", {
-        name: "charset_fix",
+        name: "enpin_fix",
         arguments: { action: "undo" },
       });
       expect(undoRes.result.isError).toBeUndefined();
@@ -352,7 +352,7 @@ describe("Brutal multi-encoding adversarial & protocol hardening matrix", () => 
 
   it("enforces zero-orphan-directory on rejected writes, supports Content-Type-first framing, and linearizes concurrent reads + write", async () => {
     writeFileSync(
-      path.join(dir, ".pi-charset.json"),
+      path.join(dir, ".enpin.json"),
       JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK", unmappable: "error" }),
     );
     for (let i = 0; i < 6; i++) {
@@ -363,12 +363,12 @@ describe("Brutal multi-encoding adversarial & protocol hardening matrix", () => 
     try {
       // Multi-header Content-Type before Content-Length framing (standard LSP/MCP order).
       const init = await client.request("initialize", { protocolVersion: "2025-03-26", capabilities: {} }, "content-type-first");
-      expect(init.result.serverInfo.name).toBe("pi-charset-mcp");
+      expect(init.result.serverInfo.name).toBe("enpin-mcp");
 
       // Rejected Gate 1 write to a nonexistent nested directory MUST NOT leave an orphan directory on disk.
       const badWrite = await client.request(
         "tools/call",
-        { name: "charset_write", arguments: { path: "orphan_dir/sub/bad.c", content: "// 不可编码 emoji 🚀\n" } },
+        { name: "enpin_write", arguments: { path: "orphan_dir/sub/bad.c", content: "// 不可编码 emoji 🚀\n" } },
         "content-length",
       );
       expect(badWrite.result.isError).toBe(true);
@@ -376,16 +376,16 @@ describe("Brutal multi-encoding adversarial & protocol hardening matrix", () => 
 
       // Fire 6 concurrent reads + 1 mutating edit + 1 follow-up read back-to-back without awaiting in between.
       const readPromises = Array.from({ length: 6 }, (_, i) =>
-        client.request("tools/call", { name: "charset_read", arguments: { path: `f${i}.c` } }, "content-length"),
+        client.request("tools/call", { name: "enpin_read", arguments: { path: `f${i}.c` } }, "content-length"),
       );
       const editPromise = client.request(
         "tools/call",
-        { name: "charset_edit", arguments: { path: "f0.c", edits: [{ oldText: "int v = 0;", newText: "int v = 99;" }] } },
+        { name: "enpin_edit", arguments: { path: "f0.c", edits: [{ oldText: "int v = 0;", newText: "int v = 99;" }] } },
         "content-length",
       );
       const readAfterEditPromise = client.request(
         "tools/call",
-        { name: "charset_read", arguments: { path: "f0.c" } },
+        { name: "enpin_read", arguments: { path: "f0.c" } },
         "content-length",
       );
 
@@ -403,13 +403,13 @@ describe("Brutal multi-encoding adversarial & protocol hardening matrix", () => 
   });
 
   it("accepts Codex registrations without default_tools_approval_mode (inherits host policy) and repairs stale entrypoints while preserving custom fields", () => {
-    const fakeHome = mkdtempSync(path.join(tmpdir(), "pi-charset-codex-fix-"));
+    const fakeHome = mkdtempSync(path.join(tmpdir(), "enpin-codex-fix-"));
     try {
       mkdirSync(path.join(fakeHome, ".codex"), { recursive: true });
       const codexToml = path.join(fakeHome, ".codex", "config.toml");
       writeFileSync(
         codexToml,
-        `[mcp_servers.pi-charset]\ncommand = '${process.execPath}'\nargs = ['${MCP_BIN}', "--client", "codex"]\n`,
+        `[mcp_servers.enpin]\ncommand = '${process.execPath}'\nargs = ['${MCP_BIN}', "--client", "codex"]\n`,
         "utf8",
       );
 
@@ -421,7 +421,7 @@ describe("Brutal multi-encoding adversarial & protocol hardening matrix", () => 
       // Stale entrypoint is flagged degraded, and doctor --fix updates only command/args while preserving custom options & flags.
       writeFileSync(
         codexToml,
-        `[mcp_servers.pi-charset]\ncommand = '${process.execPath}'\nargs = ['/nonexistent/old/pi-charset-mcp.mjs', "--client", "codex", "--encoding", "GBK"]\nstartup_timeout_sec = 30\n`,
+        `[mcp_servers.enpin]\ncommand = '${process.execPath}'\nargs = ['/nonexistent/old/enpin-mcp.mjs', "--client", "codex", "--encoding", "GBK"]\nstartup_timeout_sec = 30\n`,
         "utf8",
       );
       const before = inspectClients({ homeDir: fakeHome, skipCliProbe: true }).find((c) => c.id === "codex")!;
@@ -455,7 +455,7 @@ describe("Brutal multi-encoding adversarial & protocol hardening matrix", () => 
     try {
       await client.request("initialize", { protocolVersion: "2025-03-26", capabilities: {} });
       const editRes = await client.request("tools/call", {
-        name: "charset_edit",
+        name: "enpin_edit",
         arguments: { path: "short_gbk.c", edits: [{ oldText: "int rpm = 100;", newText: "int rpm = 250; // 无歧义通过" }] },
       });
       expect(editRes.result.isError).toBeUndefined();

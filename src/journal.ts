@@ -3,18 +3,33 @@
 // optional auto-commit is a separate, opt-in step that commits only the file this extension wrote.
 import { execFile } from "node:child_process";
 import { constants } from "node:fs";
+import { requirePlainStreams } from "./windows-streams";
 import { access, lstat, mkdir, readFile, realpath, unlink } from "node:fs/promises";
 import * as path from "node:path";
 import type { FileIdentity, ReadScope } from "./operations";
 import { createHash } from "node:crypto";
 import type { ResolvedConfig } from "./config";
-import type { FaultMetadata } from "./faults";
+import { CharsetFault, type FaultMetadata } from "./faults";
 
 export type JournalOp = "write" | "edit" | "add" | "delete";
 
+export interface ExternalUndoDelegate {
+  readonly undoId: number;
+  readonly beforeBytes: number | null;
+  undo(dryRun: boolean, signal?: AbortSignal): Promise<{
+    ok: true;
+    action: "restored" | "removed";
+    restoredVersion?: string | null;
+  } | {
+    ok: false;
+    reason: string;
+  }>;
+  clearJournal?: () => void;
+}
+
 export interface JournalEntry {
   readonly id: number;
-  /** Shared batch identifier for multi-file apply_patch commits so one /charset-undo reverts the entire patch. */
+  /** Shared batch identifier for multi-file apply_patch commits so one /enpin-undo reverts the entire patch. */
   readonly batchId?: number;
   readonly op: JournalOp;
   readonly absPath: string;
@@ -22,6 +37,8 @@ export interface JournalEntry {
   readonly key: string;
   /** Bytes before the write; null when the write created the file, so undo removes it again. */
   readonly before: Buffer | null;
+  /** Byte length before the write (available even for lightweight N-API backed entries). */
+  readonly beforeBytes?: number | null;
   /** SHA-1 of bytes after the write; null when the operation deleted the file. */
   readonly afterSha1: string | null;
   /** Byte length after the write; null when deleted. Avoids pinning a second full buffer in heap. */
@@ -29,6 +46,8 @@ export interface JournalEntry {
   /** Recorded dev/ino identity immediately after writing/creating the file (null when deleted). */
   afterIdentity?: FileIdentity | null;
   readonly time: number;
+  /** Optional native N-API undo delegate so undo runs in Rust without duplicating file bytes in JS heap. */
+  readonly external?: ExternalUndoDelegate;
 }
 
 const MAX_ENTRIES = 64;
@@ -77,21 +96,34 @@ function evictOldest(): void {
   removeEntryAt(0);
 }
 
-/** Record a verified write/edit/add/delete so /charset-undo can restore the previous state. */
+/** Record a verified write/edit/add/delete so /enpin-undo can restore the previous state. */
 export async function recordWrite(
   absPath: string,
   before: Buffer | null,
   after: Buffer | null,
   op: JournalOp,
   batchId?: number,
+  expectedAfterIdentity?: FileIdentity | null,
 ): Promise<JournalEntry> {
   const { canonicalKey } = await import("./operations");
   let afterIdentity: FileIdentity | null = null;
   if (after !== null) {
     try {
       const st = await lstat(absPath, { bigint: true });
-      if (st.isFile() && !st.isSymbolicLink()) afterIdentity = { dev: st.dev, ino: st.ino };
-    } catch { /* non-fatal if stat unavailable */ }
+      if (st.isFile() && !st.isSymbolicLink() && (expectedAfterIdentity === undefined || st.nlink === 1n)) {
+        afterIdentity = { dev: st.dev, ino: st.ino };
+      }
+    } catch { /* non-fatal only when no post-rename identity was requested */ }
+  }
+  if (expectedAfterIdentity !== undefined &&
+      (!expectedAfterIdentity || !afterIdentity ||
+       BigInt(expectedAfterIdentity.dev) !== BigInt(afterIdentity.dev) ||
+       BigInt(expectedAfterIdentity.ino) !== BigInt(afterIdentity.ino))) {
+    throw new CharsetFault("[VERIFY_FAILED; unknown] Replacement already ran, but the live target identity could not be verified. No undo entry was recorded.", {
+      code: "WRITE_VERIFY_FAILED", category: "engine", phase: "verify", outcome: "uncertain",
+      retryable: false, applied: false, verified: false, committed: false,
+      actionHint: "Re-read and inspect the live target. Do not retry blindly; this edit has no undo entry.",
+    });
   }
   const entry: JournalEntry = {
     id: nextId++,
@@ -114,11 +146,50 @@ export async function recordWrite(
   return entry;
 }
 
+/** Record a lightweight journal entry backed by the in-process Rust N-API undo store (zero JS buffer copy). */
+export function recordExternalWrite(params: {
+  absPath: string;
+  key: string;
+  op: JournalOp;
+  afterSha1: string | null;
+  afterBytes: number | null;
+  beforeBytes: number | null;
+  batchId?: number;
+  external: ExternalUndoDelegate;
+}): JournalEntry {
+  const entry: JournalEntry = {
+    id: nextId++,
+    ...(params.batchId !== undefined ? { batchId: params.batchId } : {}),
+    op: params.op,
+    absPath: params.absPath,
+    key: params.key,
+    before: null,
+    beforeBytes: params.beforeBytes,
+    afterSha1: params.afterSha1,
+    afterBytes: params.afterBytes,
+    afterIdentity: null,
+    time: Date.now(),
+    external: params.external,
+  };
+  entries.push(entry);
+  while (entries.length > MAX_ENTRIES || (entries.length > 1 && journalBytes > MAX_JOURNAL_BYTES)) {
+    evictOldest();
+  }
+  return entry;
+}
+
 export function journalEntries(): readonly JournalEntry[] {
   return entries.slice().reverse();
 }
 
 export function clearJournal(): void {
+  const seen = new Set<() => void>();
+  for (const e of entries) {
+    if (e.external?.clearJournal && !seen.has(e.external.clearJournal)) {
+      seen.add(e.external.clearJournal);
+      try { e.external.clearJournal(); } catch { /* non-fatal */ }
+    }
+  }
   entries.length = 0;
   journalBytes = 0;
 }
@@ -158,11 +229,13 @@ function findNewest(predicate: (entry: JournalEntry) => boolean): JournalEntry |
   return undefined;
 }
 
+type UndoSnapshot = { bytes: Buffer | null; identity: FileIdentity | null };
+
 async function verifyEntriesForUndo(
   targets: readonly JournalEntry[],
-): Promise<{ ok: true; snapshots: Map<number, Buffer | null> } | { ok: false; entry: JournalEntry; reason: string }> {
+): Promise<{ ok: true; snapshots: Map<number, UndoSnapshot> } | { ok: false; entry: JournalEntry; reason: string }> {
   const targetIds = new Set(targets.map((e) => e.id));
-  const snapshots = new Map<number, Buffer | null>();
+  const snapshots = new Map<number, UndoSnapshot>();
 
   for (const entry of targets) {
     const idx = entries.indexOf(entry);
@@ -193,7 +266,7 @@ async function verifyEntriesForUndo(
       if (lst !== null) {
         return { ok: false, entry, reason: `文件在删除后已被重新创建，未撤销：${entry.absPath}` };
       }
-      snapshots.set(entry.id, null);
+      snapshots.set(entry.id, { bytes: null, identity: null });
       continue;
     }
 
@@ -230,7 +303,12 @@ async function verifyEntriesForUndo(
     if (sha1(current) !== entry.afterSha1) {
       return { ok: false, entry, reason: `文件在写入后又有了修改（可能含未保存的工作），未撤销：${entry.absPath}` };
     }
-    snapshots.set(entry.id, current);
+    try {
+      requirePlainStreams(entry.absPath);
+    } catch (error) {
+      return { ok: false, entry, reason: (error as Error).message };
+    }
+    snapshots.set(entry.id, { bytes: current, identity: { dev: lst.dev, ino: lst.ino } });
   }
 
   return { ok: true, snapshots };
@@ -282,10 +360,69 @@ async function executeUndoEntries(
       },
     };
   }
+  if (targets.length === 1 && targets[0].external && !io) {
+    const entry = targets[0];
+    const external = targets[0].external;
+    const idx = entries.indexOf(entry);
+    if (idx === -1) {
+      return {
+        ok: false,
+        ...(dryRun ? { dryRun: true } : {}),
+        entry,
+        reason: `写入记录 #${entry.id} 已不存在，未撤销：${entry.absPath}`,
+      };
+    }
+    for (let j = idx + 1; j < entries.length; j++) {
+      if (entries[j].key === entry.key) {
+        return {
+          ok: false,
+          ...(dryRun ? { dryRun: true } : {}),
+          entry,
+          reason: `文件在 #${entry.id} 之后已有更新的写入记录 #${entries[j].id}，请先撤销更新的修改：${entry.absPath}`,
+        };
+      }
+    }
+    const extRes = await external.undo(dryRun, signal);
+    if (!extRes.ok) {
+      return {
+        ok: false,
+        ...(dryRun ? { dryRun: true } : {}),
+        entry,
+        reason: extRes.reason,
+        fault: {
+          code: "CONFLICT",
+          category: "conflict",
+          phase: "rollback",
+          outcome: "not_applied",
+          retryable: false,
+          applied: false,
+          actionHint: "Inspect the file and session journal before retrying undo.",
+        },
+      };
+    }
+    if (!dryRun) {
+      const liveIdx = entries.indexOf(entry);
+      if (liveIdx !== -1) removeEntryAt(liveIdx);
+      if (extRes.action === "removed") {
+        scope.baselines.delete(entry.key);
+      } else if (extRes.restoredVersion) {
+        scope.baselines.set(entry.key, extRes.restoredVersion);
+      } else {
+        scope.baselines.delete(entry.key);
+      }
+    }
+    return {
+      ok: true,
+      ...(dryRun ? { dryRun: true } : {}),
+      entry,
+      action: extRes.action,
+      entries: [{ entry, action: extRes.action }],
+      ...(batchId !== undefined ? { batchId } : {}),
+    };
+  }
   // Lazy imports keep operations.ts free of a cycle back into this module.
   const ops = await import("./operations");
   const { assertSafeRegularFileForDelete, invalidatePathCaches, rememberObserved, withPathLocks } = ops;
-  const doReplace = io?.atomicReplace ?? ops.atomicReplace;
   const doUnlink = io?.unlink ?? unlink;
   const doMkdir = io?.mkdir ?? mkdir;
   const doReadFile = io?.readFile ?? readFile;
@@ -369,7 +506,8 @@ async function executeUndoEntries(
           },
         };
       }
-      const current = check.snapshots.get(entry.id) ?? null;
+      const { bytes: current, identity } = check.snapshots.get(entry.id)!;
+      let identityConflict = false;
       try {
         if (entry.before === null) {
           // Last-moment regular-file identity & exact-byte check immediately before unlinking created file.
@@ -379,8 +517,20 @@ async function executeUndoEntries(
           await doUnlink(entry.absPath);
         } else {
           await doMkdir(path.dirname(entry.absPath), { recursive: true });
-          // The replacement is compared against the bytes we just read, so a concurrent writer wins over the undo.
-          await doReplace(entry.absPath, entry.before, current);
+          // Byte comparison alone cannot detect a different file with identical contents.
+          // Revalidate the original preflight identity in the last pre-rename guard,
+          // including native retries; restoring a deletion still expects an absent path.
+          const guard = identity ? async () => {
+            const latest = await lstat(entry.absPath, { bigint: true }).catch(() => null);
+            if (!latest?.isFile() || latest.isSymbolicLink() || latest.nlink !== 1n ||
+                (latest.mode & 0o222n) === 0n ||
+                latest.dev !== BigInt(identity.dev) || latest.ino !== BigInt(identity.ino)) {
+              identityConflict = true;
+              throw new Error(`Target identity or file type changed before undo: ${entry.absPath}`);
+            }
+          } : undefined;
+          if (io?.atomicReplace) await io.atomicReplace(entry.absPath, entry.before, current);
+          else await ops.atomicReplace(entry.absPath, entry.before, current, guard);
         }
       } catch (error) {
         invalidatePathCaches(entry.absPath);
@@ -390,10 +540,12 @@ async function executeUndoEntries(
           entry,
           ...(batchId !== undefined ? { batchId } : {}),
           ...(done.length > 0 ? { entries: done } : {}),
-          reason: `恢复失败${partial}，磁盘状态未确认，请手动检查：${(error as Error).message}`,
+          reason: identityConflict
+            ? `[CONFLICT] Undo did not replace this target: ${(error as Error).message}${partial}`
+            : `恢复失败${partial}，磁盘状态未确认，请手动检查：${(error as Error).message}`,
           fault: {
-            code: "ROLLBACK_FAILED",
-            category: "io",
+            code: identityConflict ? "CONFLICT" : "ROLLBACK_FAILED",
+            category: identityConflict ? "conflict" : "io",
             phase: "rollback",
             outcome: done.length > 0 ? "uncertain" : "not_applied",
             retryable: false,
@@ -407,7 +559,11 @@ async function executeUndoEntries(
         };
       }
       const after = entry.before === null ? null : await doReadFile(entry.absPath).catch(() => null);
-      if (entry.before !== null && (!after || !after.equals(entry.before))) {
+      const absent = entry.before === null && await lstat(entry.absPath).then(
+        () => false,
+        (error: NodeJS.ErrnoException) => error.code === "ENOENT",
+      );
+      if (entry.before === null ? !absent : !after || !after.equals(entry.before)) {
         invalidatePathCaches(entry.absPath);
         const partial = done.length > 0 ? `（已撤销 ${done.map((d) => path.basename(d.entry.absPath)).join(", ")}）` : "";
         return {
@@ -765,8 +921,8 @@ export async function autoCommitBatch(
       // `--literal-pathspecs` prevents glob expansion on filenames containing `[` `]` `*` `?`.
       await git(topLevel, ["--literal-pathspecs", "add", "-A", "--", ...relatives]);
       const subject = relatives.length === 1
-        ? `pi-charset: ${op} ${relatives[0]}`
-        : `pi-charset: ${op} ${relatives.length} files (${relatives.slice(0, 3).join(", ")}${relatives.length > 3 ? ", ..." : ""})`;
+        ? `enpin: ${op} ${relatives[0]}`
+        : `enpin: ${op} ${relatives.length} files (${relatives.slice(0, 3).join(", ")}${relatives.length > 3 ? ", ..." : ""})`;
       try {
         await git(topLevel, ["--literal-pathspecs", "commit", "-q", "-m", subject, "--", ...relatives]);
         return { committed: true };
@@ -792,6 +948,6 @@ export async function autoCommit(
   return autoCommitBatch([absPath], rule, op, notify);
 }
 
-export const UNDO_USAGE = `用法: /charset-undo [list | b<批次号> | #<序号> | <路径>]
+export const UNDO_USAGE = `用法: /enpin-undo [list | b<批次号> | #<序号> | <路径>]
 不带参数撤销本会话最近一次写入（若为 apply_patch 批次则整批原子撤销）。
 文件在写入后若有新改动或已被删除，拒绝撤销且不修改磁盘。只记录本扩展在本会话中的 write / edit / apply_patch。`;

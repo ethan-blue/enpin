@@ -15,7 +15,7 @@ This is a senior-engineer pass over the whole approach, written after the audit 
 
 ## 2. Where the design cost more than it should
 
-The audit found one pattern behind most of the waste: **the classifier always computed the exhaustive candidate list, and every consumer paid for it, although only `/charset-init` ever reads the list.** `grep` needed the verdict; `read`, `write` and `edit` needed the narrowest candidate; nobody needed all seven round-trips.
+The audit found one pattern behind most of the waste: **the classifier always computed the exhaustive candidate list, and every consumer paid for it, although only `/enpin-init` ever reads the list.** `grep` needed the verdict; `read`, `write` and `edit` needed the narrowest candidate; nobody needed all seven round-trips.
 
 That pattern also hid two real bugs. Classifying the same bytes a second time "under the inferred rule" turned an `unknown` verdict into `config/undecidable`, so the UNKNOWN notice never fired in zero-config mode and `write` was allowed to overwrite undecodable bytes as UTF-8. The fix was to reuse the first verdict instead of recomputing under a preference — the bug disappeared with the waste.
 
@@ -32,7 +32,7 @@ Two more costs had never been measured: the sibling scan ran on every read of an
 
 Ranked by expected value, not by ease.
 
-1. **Split the verdict into "identifiable" and "exhaustive".** `exhaustive` is currently an option on a shared cache entry, which works but needs a `limited` flag to stay correct. A dedicated `candidatesFor(bytes)` query used only by `/charset-init`, with the shared cache holding only the narrow-candidate verdict, would remove the flag and the subtlety.
+1. **Split the verdict into "identifiable" and "exhaustive".** `exhaustive` is currently an option on a shared cache entry, which works but needs a `limited` flag to stay correct. A dedicated `candidatesFor(bytes)` query used only by `/enpin-init`, with the shared cache holding only the narrow-candidate verdict, would remove the flag and the subtlety.
 2. **Lenient read, strict write.** A GBK file that uses one of the duplicate byte sequences fails the round-trip and is `unknown` today: it cannot be read, searched or edited. Displaying it with the narrowest candidate that decodes without U+FFFD is always correct for the reader, while `write` and `edit` can keep demanding the exact round-trip. Measure how often real corpora hit this before building it; the model evaluation corpus did not.
 3. **Use ripgrep's `--context` when the pass encoding matches the file.** Context lines would come straight from rg for the common case, and only mismatched-pass hits would need our own decode. The dense-context output format and the limit cutoff make this fiddlier than it looks, which is why it is not done.
 4. **Window the display diff around the planned ranges.** At 10 MiB the host's Myers diff is the largest phase in every codec. The plan already knows the changed ranges; a diff built from them would be exact and linear. This is host-side behavior shared with the native `edit`, so it is an upstream contribution as much as a local one.
@@ -45,7 +45,7 @@ Ranked by expected value, not by ease.
 
 ## 4. Borrowing from Aider
 
-Aider's reliability model, read from its source at `5dc9490`, is lean in the right way: an edit applies only when its search block matches exactly, every applied change is committed to git, and `/undo` undoes only commits Aider itself made in the session, after checking that the files are not dirty since, that they existed before, and that nothing was pushed. The extension now mirrors that contract without owning the user's git: a session journal records the bytes before every verified write, `/charset-undo` restores them only while the file is unchanged since (so newer work is never clobbered), and the optional `autoCommit` stages and commits only the file the extension wrote, exactly as Aider does with `git commit -- <files>`. What was not borrowed: committing by default (the host owns its own git workflow) and the lint-and-revert loop (out of scope for an encoding extension).
+Aider's reliability model, read from its source at `5dc9490`, is lean in the right way: an edit applies only when its search block matches exactly, every applied change is committed to git, and `/undo` undoes only commits Aider itself made in the session, after checking that the files are not dirty since, that they existed before, and that nothing was pushed. The extension now mirrors that contract without owning the user's git: a session journal records the bytes before every verified write, `/enpin-undo` restores them only while the file is unchanged since (so newer work is never clobbered), and the optional `autoCommit` stages and commits only the file the extension wrote, exactly as Aider does with `git commit -- <files>`. What was not borrowed: committing by default (the host owns its own git workflow) and the lint-and-revert loop (out of scope for an encoding extension).
 
 ## 5. What I would not change
 

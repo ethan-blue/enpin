@@ -1,6 +1,6 @@
 // Pure UTF-8 repository configuration: preserves UTF-16 BOM, blocks binary writes, and verifies writes on read-back.
 {
-  "$schema": "https://raw.githubusercontent.com/ethan-blue/pi-charset/main/schema/pi-charset.schema.json",
+  "$schema": "https://raw.githubusercontent.com/ethan-blue/enpin/main/schema/enpin.schema.json",
   "sourceEncoding": "UTF-8",
   "writeEncoding": "UTF-8"
 }

@@ -688,6 +688,31 @@ export function planHunks(before: string, hunks: readonly PatchHunk[]): PlannedT
   return { before, after, ranges, changed: after !== before };
 }
 
+/** Inspect only the leading standard file headers, never hunk text or ordinary path labels. */
+function requireExistingStandardPatch(lines: readonly string[]): void {
+  let i = 0;
+  while (i < lines.length && lines[i].trim() === "") i++;
+  const git = lines[i]?.startsWith("diff --git ") ?? false;
+  if (git) i++;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (git && (line.startsWith("rename from ") || line.startsWith("rename to "))) {
+      throw new EditError("INVALID_INPUT", "Single-file edit does not support a Git rename; use the batch apply_patch tool.");
+    }
+    if (line.trim() === "" || line.startsWith("index ") ||
+        (git && /^(?:old mode |new mode |new file mode |deleted file mode |similarity index |dissimilarity index )/.test(line))) {
+      i++;
+      continue;
+    }
+    break;
+  }
+  const oldHeader = lines[i], newHeader = lines[i + 1];
+  if (oldHeader?.startsWith("--- ") && newHeader?.startsWith("+++ ") &&
+      [oldHeader, newHeader].some((line) => line.slice(4).split("\t", 1)[0] === "/dev/null")) {
+    throw new EditError("INVALID_INPUT", "Single-file edit does not support a /dev/null create/delete header; use the batch apply_patch tool.");
+  }
+}
+
 /**
  * Plan a single-file patch string in any of the three formats:
  * Aider SEARCH/REPLACE blocks, Codex single-file patch, or standard unified diff / bare hunks.
@@ -717,6 +742,7 @@ export function planPatchEdits(before: string, patchText: string): PlannedText {
   // 3. Standard unified diff or bare `@@` hunks
   const lines = unwrapped.split("\n");
   if (lines[lines.length - 1] === "") lines.pop();
+  requireExistingStandardPatch(lines);
   const { hunks } = parseHunkLines(lines, 0, () => false);
   if (hunks.length === 0) {
     throw new EditError("INVALID_INPUT", "Patch contains no hunks.");

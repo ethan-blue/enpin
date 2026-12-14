@@ -1,4 +1,4 @@
-// Configuration loader, validator, and zero-config sibling inference (.pi-charset.json).
+// Configuration loader, validator, and zero-config sibling inference (.enpin.json).
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { access, readdir, readFile, stat } from "node:fs/promises";
 import * as os from "node:os";
@@ -17,16 +17,24 @@ import { classifyBuffer, decideFamilyFromBuffers, DEFAULT_AUTO_CANDIDATES, exact
 import { fileStampKey, sameFileStamp, stampFromStat, type FileStamp } from "./encoding/file-stamp";
 import { detectLineEndingKind, type LineEndingStyle } from "./encoding/line-endings";
 
-export const CONFIG_FILENAME = ".pi-charset.json";
+export const CONFIG_FILENAME = ".enpin.json";
 
 function resolveConfigPathSync(dir: string): { path: string; stamp: FileStamp } | null {
-  const p = path.join(dir, CONFIG_FILENAME);
-  try { return { path: p, stamp: stampFromStat(statSync(p, { bigint: true })) }; } catch { return null; }
+  for (const name of [CONFIG_FILENAME, ".pi-charset.json"]) {
+    const p = path.join(dir, name);
+    try { return { path: p, stamp: stampFromStat(statSync(p, { bigint: true })) }; }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") return null; }
+  }
+  return null;
 }
 
 async function resolveConfigPath(dir: string): Promise<{ path: string; stamp: FileStamp } | null> {
-  const p = path.join(dir, CONFIG_FILENAME);
-  try { return { path: p, stamp: stampFromStat(await stat(p, { bigint: true })) }; } catch { return null; }
+  for (const name of [CONFIG_FILENAME, ".pi-charset.json"]) {
+    const p = path.join(dir, name);
+    try { return { path: p, stamp: stampFromStat(await stat(p, { bigint: true })) }; }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") return null; }
+  }
+  return null;
 }
 
 export type ReadStrategy = "auto" | "config";
@@ -34,11 +42,13 @@ export type UnmappableStrategy = "error" | "escape" | "drop-to-gb18030";
 export type NewFileLineEnding = "CRLF" | "LF";
 export type ShellGuardMode = "block" | "warn" | "off";
 export type LocaleMode = "auto" | "en" | "zh-CN";
+/** Write durability tier: "strict" (default; sync before rename) or "write-through" (direct-to-storage writes). */
+export type DurabilityMode = "strict" | "write-through";
 
-/** Resolve active diagnostic/UI locale ("en" or "zh-CN"). Defaults to "zh-CN" unless configured or PI_CHARSET_LOCALE=en. */
+/** Resolve active diagnostic/UI locale ("en" or "zh-CN"). Defaults to "zh-CN" unless configured or ENPIN_LOCALE=en. */
 export function resolveLocale(locale?: LocaleMode): "en" | "zh-CN" {
   if (locale === "en" || locale === "zh-CN") return locale;
-  const env = (process.env.PI_CHARSET_LOCALE ?? "").trim().toLowerCase();
+  const env = ((process.env.ENPIN_LOCALE ?? process.env.PI_CHARSET_LOCALE) ?? "").trim().toLowerCase();
   if (env === "en" || env.startsWith("en-") || env.startsWith("en_")) return "en";
   if (env === "zh" || env.startsWith("zh-") || env.startsWith("zh_")) return "zh-CN";
   return "zh-CN";
@@ -49,6 +59,28 @@ function normalizeNewFileLineEnding(raw: unknown, where: string, warnings: strin
   if (raw === "CRLF" || raw === "LF") return raw;
   warnings.push(`${where}: newFileLineEnding 只接受 "CRLF"/"LF"，收到 ${JSON.stringify(raw)}，已忽略`);
   return undefined;
+}
+
+const DURABILITY_WRITE_THROUGH_LABELS = new Set(["write-through", "write_through", "normal", "balanced"]);
+const DURABILITY_STRICT_LABELS = new Set(["strict", "fsync", "sync_all"]);
+
+/**
+ * Canonicalize a durability tier exactly like the Rust core: trim + lowercase, accept the documented
+ * aliases, and drop anything else with a warning (null counts as unset, mirroring serde `Option`).
+ */
+function normalizeDurability(raw: unknown, where: string, warnings: string[]): DurabilityMode | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const label = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  if (DURABILITY_STRICT_LABELS.has(label)) return "strict";
+  if (DURABILITY_WRITE_THROUGH_LABELS.has(label)) return "write-through";
+  warnings.push(`${where}: durability 只接受 "strict"/"write-through"，收到 ${JSON.stringify(raw)}，已忽略`);
+  return undefined;
+}
+
+/** Process-wide default tier from ENPIN_DURABILITY; only write-through aliases downgrade, anything else keeps "strict". */
+export function durabilityFromEnv(): DurabilityMode {
+  const raw = ((process.env.ENPIN_DURABILITY ?? process.env.PI_CHARSET_DURABILITY) ?? "").trim().toLowerCase();
+  return DURABILITY_WRITE_THROUGH_LABELS.has(raw) ? "write-through" : "strict";
 }
 
 export interface OverrideRule {
@@ -65,6 +97,8 @@ export interface OverrideRule {
   preferSourceOverUtf8?: boolean;
   verifyWrite?: boolean;
   newFileLineEnding?: NewFileLineEnding;
+  /** Per-path durability tier; falls back to the root `durability` when unset. */
+  durability?: DurabilityMode;
 }
 
 export interface EncodingConfig {
@@ -90,6 +124,8 @@ export interface EncodingConfig {
   /** Message locale for commands and write-gate diagnostics: "auto" | "en" | "zh-CN". */
   locale?: LocaleMode;
   newFileLineEnding?: NewFileLineEnding;
+  /** Write durability tier; unset keeps the backend default ("strict" unless ENPIN_DURABILITY downgrades it). */
+  durability?: DurabilityMode;
   overrides?: OverrideRule[];
 }
 
@@ -123,6 +159,8 @@ export interface ResolvedConfig {
   autoCandidates: string[];
   force: boolean;
   newFileLineEnding: NewFileLineEnding | null;
+  /** Effective durability tier; null when unconfigured, so consumers apply the strict default (see durabilityFromEnv). */
+  durability: DurabilityMode | null;
   matchedPattern: string | null;
   warnings: string[];
   /** Opt-in Aider-style auto-commit after verified writes; see src/journal.ts. */
@@ -131,7 +169,7 @@ export interface ResolvedConfig {
   hashlines?: boolean;
   /** Resolved message locale for diagnostics. */
   locale?: LocaleMode;
-  /** True when synthesized by zero-config adaptive inference without a .pi-charset.json file. */
+  /** True when synthesized by zero-config adaptive inference without a .enpin.json file. */
   adaptive?: boolean;
 }
 
@@ -204,8 +242,8 @@ export interface RuntimeConfigDefaults {
 let runtimeDefaults: RuntimeConfigDefaults | null = null;
 
 /**
- * Configure process-level defaults (used by `pi-charset-mcp` CLI flags and `PI_CHARSET_*` env vars)
- * so users can run or pin encoding policies with zero `.pi-charset.json` files on disk.
+ * Configure process-level defaults (used by `enpin-mcp` CLI flags and `ENPIN_*` env vars)
+ * so users can run or pin encoding policies with zero `.enpin.json` files on disk.
  */
 export function setRuntimeDefaults(defaults: RuntimeConfigDefaults | null): void {
   if (!defaults || Object.values(defaults).every((v) => v === undefined)) {
@@ -513,7 +551,7 @@ export async function detectProjectHintsAsync(dir: string): Promise<ProjectHint[
 
 /**
  * Zero-config fallback: inspect existing project declaration files in `dir` and up to 3 parent directories
- * so users never need to duplicate existing team encoding/EOL settings into .pi-charset.json.
+ * so users never need to duplicate existing team encoding/EOL settings into .enpin.json.
  */
 function inferFromProjectFiles(dir: string): { encoding: string; eol: NewFileLineEnding | null } | null {
   let cur = path.resolve(dir);
@@ -705,6 +743,7 @@ function makeAdaptiveRule(dir: string, encoding: string, newFileLineEnding: NewF
     hashlines: rd?.hashlines ?? false,
     locale: rd?.locale,
     newFileLineEnding: newFileLineEnding ?? rd?.newFileLineEnding ?? null,
+    durability: null,
     matchedPattern: null,
     warnings: [],
     adaptive: true,
@@ -723,7 +762,7 @@ function adaptiveRuleFromBytes(dir: string, raw: Buffer | null | undefined): Res
 }
 
 /**
- * Synthesize a self-adaptive ResolvedConfig when no .pi-charset.json file is present:
+ * Synthesize a self-adaptive ResolvedConfig when no .enpin.json file is present:
  * - Existing non-ASCII files use their own byte-classified encoding.
  * - New files and pure-ASCII files inherit the dominant encoding and line ending of sibling files in the same directory (defaulting to UTF-8).
  */
@@ -811,7 +850,7 @@ export function findNearestConfigSync(startDir: string): FoundConfig | null {
 }
 
 /** Strip // line comments and /* *\/ block comments from JSONC while preserving string literals. */
-export function stripJsonComments(src: string): string {
+export function stripJsonComments(src: string, strict = false): string {
   let out = "";
   let inStr = false;
   let quote = "";
@@ -842,6 +881,7 @@ export function stripJsonComments(src: string): string {
     if (c === "/" && n === "*") {
       i += 2;
       while (i < src.length && !(src[i] === "*" && src[i + 1] === "/")) i++;
+      if (strict && i === src.length) throw new SyntaxError("Unterminated JSON block comment");
       i++;
       continue;
     }
@@ -872,6 +912,15 @@ export function normalizeBashMode(raw: unknown, where: string, warnings: string[
   }
   warnings.push(`${where}: transcodeBash 只接受 false/"auto"/编码名，收到 ${JSON.stringify(raw)}，按 false 处理`);
   return false;
+}
+
+/** Parse a configuration from snapshot bytes, without consulting or updating the live config cache. */
+export function parseConfigText(text: string, where: string): { config: EncodingConfig; warnings: string[] } {
+  const parsed: unknown = JSON.parse(stripJsonComments(text, true));
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new TypeError("Expected a JSON object");
+  }
+  return validateConfig(parsed as Record<string, unknown>, where);
 }
 
 function validateConfig(parsed: Record<string, unknown>, where: string): { config: EncodingConfig; warnings: string[] } {
@@ -945,10 +994,13 @@ function validateConfig(parsed: Record<string, unknown>, where: string): { confi
   merged.shellGuard = checkEnum("shellGuard", parsed.shellGuard, ["block", "warn", "off"] as const, DEFAULTS.shellGuard);
   merged.locale = parsed.locale === undefined ? undefined : checkEnum("locale", parsed.locale, ["auto", "en", "zh-CN"] as const, "auto");
   merged.newFileLineEnding = normalizeNewFileLineEnding(parsed.newFileLineEnding, where, warnings);
+  merged.durability = normalizeDurability(parsed.durability, where, warnings);
   merged.bashFileDump = checkBool("bashFileDump", parsed.bashFileDump, DEFAULTS.bashFileDump);
   if (merged.overrides) {
     merged.overrides = merged.overrides.map((r) => {
       const rule: OverrideRule = { ...r };
+      // Normalize before the missing-encoding bail-out so a kept rule never carries a raw tier label.
+      rule.durability = normalizeDurability(r.durability, `${where}: override "${r.pattern}"`, warnings);
       const label = r.encoding;
       if (!label) {
         warnings.push(`${where}: override "${r.pattern}" 缺少 encoding，已忽略`);
@@ -1111,6 +1163,7 @@ export function resolveFileRule(absFilePath: string, found: FoundConfig): Resolv
     force,
     matchedPattern: rule?.pattern ?? null,
     newFileLineEnding: rule?.newFileLineEnding ?? config.newFileLineEnding ?? null,
+    durability: rule?.durability ?? config.durability ?? null,
     autoCommit: config.autoCommit === true,
     hashlines: config.hashlines === true,
     locale: config.locale,

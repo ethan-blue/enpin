@@ -49,7 +49,7 @@ function run(args: string[]) {
   }
 }
 function readCfg(dir: string) {
-  const f = path.join(dir, ".pi-charset.json");
+  const f = path.join(dir, ".enpin.json");
   expect(existsSync(f)).toBe(true);
   return JSON.parse(stripJsonComments(readFileSync(f, "utf-8")));
 }
@@ -64,7 +64,7 @@ describe("scan-encoding --init", () => {
     const cfg = readCfg(d);
     expect(cfg.sourceEncoding).toBe("GBK");
     expect(cfg.writeEncoding).toBe("GBK");
-    const head = readFileSync(path.join(d, ".pi-charset.json"), "utf-8");
+    const head = readFileSync(path.join(d, ".enpin.json"), "utf-8");
     expect(head).toContain("最窄");
     expect(head).toContain("sourceEncoding = GBK");
   });
@@ -123,7 +123,7 @@ describe("scan-encoding --init", () => {
     for (let n = 0; n < 4; n++) w(`src/T${n}.java`, gbk(`/** 中文${n} 。*/ class T${n}{}`), d);
     expect(init(d).code).toBe(0);
     const mine = '{ "sourceEncoding": "Big5", "writeEncoding": "Big5" }\n';
-    const cfgPath = path.join(d, ".pi-charset.json");
+    const cfgPath = path.join(d, ".enpin.json");
     writeFileSync(cfgPath, mine, "utf-8");
 
     const again = init(d);
@@ -184,14 +184,14 @@ describe("scan-encoding --init", () => {
     expect(typo.code).toBe(2);
     expect(typo.stdout).toContain("缺少前缀");
     expect(typo.stdout).toContain("--init");
-    expect(existsSync(path.join(d, ".pi-charset.json"))).toBe(false);
+    expect(existsSync(path.join(d, ".enpin.json"))).toBe(false);
     const bogus = run([d, "--int"]);
     expect(bogus.code).toBe(2);
     expect(bogus.stdout).toContain("未知参数");
     expect(run([d, "--init", "--out", path.join(d, "r.csv")]).code).toBe(0);
   });
 
-  it("10. --damaged 输出已损坏文件列表且排除 .pi-charset.json 自身", () => {
+  it("10. --damaged 输出已损坏文件列表且排除 .enpin.json 自身", () => {
     const d = mkdtemp("damaged-");
     for (let n = 0; n < 3; n++) w(`src/X${n}.java`, gbk(`/** 中文${n} 。*/ class X${n}{}`), d);
     w("src/Broken.java", Buffer.from("/** 损坏注释 \uFFFD\uFFFD */ class Broken{}", "utf-8"), d);
@@ -200,7 +200,7 @@ describe("scan-encoding --init", () => {
     expect(r.code).toBe(0);
     expect(r.stdout).toContain("已经被毁的文件");
     expect(r.stdout).toContain("src/Broken.java");
-    expect(r.stdout).not.toContain(".pi-charset.json");
+    expect(r.stdout).not.toContain(".enpin.json");
     expect(r.stdout).not.toContain("行尾风格");
     expect(r.stdout).not.toContain("--------");
   });

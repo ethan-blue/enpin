@@ -20,15 +20,15 @@ import {
   runSetup,
 } from "../src/setup/adapters";
 
-const CLI_BIN = path.resolve(process.cwd(), "tools", "pi-charset-cli.mjs");
-const MCP_ENTRY = path.resolve(process.cwd(), "tools", "pi-charset-mcp.mjs");
+const CLI_BIN = path.resolve(process.cwd(), "tools", "enpin-cli.mjs");
+const MCP_ENTRY = path.resolve(process.cwd(), "tools", "enpin-mcp.mjs");
 
 describe("Installer & host adapter hardening matrix", () => {
   let dir: string;
   let stateDir: string;
 
   beforeEach(() => {
-    dir = mkdtempSync(path.join(tmpdir(), "pi-charset-setup-review-"));
+    dir = mkdtempSync(path.join(tmpdir(), "enpin-setup-review-"));
     stateDir = path.join(dir, ".state");
   });
 
@@ -45,13 +45,13 @@ describe("Installer & host adapter hardening matrix", () => {
 
       const existingPiEntry: Record<string, unknown> = {
         command: process.execPath,
-        args: ["/old/stale/pi-charset-mcp.mjs", "--client", "agy"],
+        args: ["/old/stale/enpin-mcp.mjs", "--client", "agy"],
       };
       if (mask & 1) existingPiEntry.env = { CUSTOM_VAR: `val-${mask}` };
       if (mask & 2) existingPiEntry.cwd = "/custom/work";
       if (mask & 4) existingPiEntry.timeout = 45000;
       if (mask & 8) existingPiEntry.disabled = false;
-      if (mask & 16) existingPiEntry.alwaysAllow = ["charset_read"];
+      if (mask & 16) existingPiEntry.alwaysAllow = ["enpin_read"];
       if (mask & 32) (existingPiEntry.args as string[]).push("--encoding", "GBK", "--hashlines");
 
       const initialDoc = {
@@ -59,7 +59,7 @@ describe("Installer & host adapter hardening matrix", () => {
         extraRoot: { nested: mask },
         mcpServers: {
           other: { command: "python", args: ["a.py"], env: { X: "1" } },
-          "pi-charset": existingPiEntry,
+          "enpin": existingPiEntry,
         },
       };
       writeFileSync(cfgPath, JSON.stringify(initialDoc, null, 2), "utf8");
@@ -72,14 +72,14 @@ describe("Installer & host adapter hardening matrix", () => {
       expect(after.theme).toBe("dark");
       expect(after.extraRoot).toEqual({ nested: mask });
       expect(after.mcpServers.other).toEqual(initialDoc.mcpServers.other);
-      const entry = after.mcpServers["pi-charset"];
+      const entry = after.mcpServers["enpin"];
       expect(entry.command).toBe(process.execPath);
       expect(entry.args[0]).toBe(MCP_ENTRY);
       if (mask & 1) expect(entry.env).toEqual({ CUSTOM_VAR: `val-${mask}` });
       if (mask & 2) expect(entry.cwd).toBe("/custom/work");
       if (mask & 4) expect(entry.timeout).toBe(45000);
       if (mask & 8) expect(entry.disabled).toBe(false);
-      if (mask & 16) expect(entry.alwaysAllow).toEqual(["charset_read"]);
+      if (mask & 16) expect(entry.alwaysAllow).toEqual(["enpin_read"]);
       if (mask & 32) {
         expect(entry.args).toContain("--encoding");
         expect(entry.args).toContain("GBK");
@@ -91,7 +91,7 @@ describe("Installer & host adapter hardening matrix", () => {
       expect(rb.ok).toBe(true);
       expect(rb.results[0].action).toBe("rolled_back");
       const restored = JSON.parse(readFileSync(cfgPath, "utf8"));
-      expect(restored.mcpServers["pi-charset"]).toEqual(existingPiEntry);
+      expect(restored.mcpServers["enpin"]).toEqual(existingPiEntry);
     }
   });
 
@@ -101,7 +101,7 @@ describe("Installer & host adapter hardening matrix", () => {
     const cfgPath = path.join(cfgDir, "mcp_config.json");
 
     // 1. Remote URL entry
-    const remoteDoc = JSON.stringify({ mcpServers: { "pi-charset": { url: "https://example.com/mcp" } } }, null, 2);
+    const remoteDoc = JSON.stringify({ mcpServers: { "enpin": { url: "https://example.com/mcp" } } }, null, 2);
     writeFileSync(cfgPath, remoteDoc, "utf8");
     const r1 = runSetup({ clients: ["agy"], homeDir: dir, stateDir, mcpEntryPath: MCP_ENTRY, skipSmokeTest: true });
     expect(r1.ok).toBe(false);
@@ -109,7 +109,7 @@ describe("Installer & host adapter hardening matrix", () => {
     expect(readFileSync(cfgPath, "utf8")).toBe(remoteDoc);
 
     // 2. Non-object entry
-    const badEntry = JSON.stringify({ mcpServers: { "pi-charset": "broken" } }, null, 2);
+    const badEntry = JSON.stringify({ mcpServers: { "enpin": "broken" } }, null, 2);
     writeFileSync(cfgPath, badEntry, "utf8");
     const r2 = runSetup({ clients: ["agy"], homeDir: dir, stateDir, mcpEntryPath: MCP_ENTRY, skipSmokeTest: true });
     expect(r2.ok).toBe(false);
@@ -121,24 +121,24 @@ describe("Installer & host adapter hardening matrix", () => {
     mkdirSync(codexDir, { recursive: true });
     const tomlPath = path.join(codexDir, "config.toml");
 
-    // 1. Fake `[mcp_servers.pi-charset]` inside a triple-quoted string MUST NOT be touched!
+    // 1. Fake `[mcp_servers.enpin]` inside a triple-quoted string MUST NOT be touched!
     const withFake = [
       'prompt_note = """',
-      '[mcp_servers.pi-charset]',
+      '[mcp_servers.enpin]',
       'command = "fake"',
       '"""',
       '',
-      '[mcp_servers."pi-charset"]',
+      '[mcp_servers."enpin"]',
       `command = '${process.execPath}'`,
       'args = [',
-      `  '/stale/old/pi-charset-mcp.mjs',`,
+      `  '/stale/old/enpin-mcp.mjs',`,
       '  "--client", "codex",',
       '  "--encoding", "GB18030",',
       ']',
       'startup_timeout_sec = 45',
       'default_tools_approval_mode = "prompt"',
       '',
-      '[mcp_servers.pi-charset.env]',
+      '[mcp_servers.enpin.env]',
       'MY_FLAG = "keep-me"',
       '',
     ].join("\r\n");
@@ -148,7 +148,7 @@ describe("Installer & host adapter hardening matrix", () => {
     expect(repaired).toHaveLength(1);
     expect(repaired[0].action).toBe("updated");
     const after = readFileSync(tomlPath, "utf8");
-    expect(after).toContain('prompt_note = """\r\n[mcp_servers.pi-charset]\r\ncommand = "fake"\r\n"""');
+    expect(after).toContain('prompt_note = """\r\n[mcp_servers.enpin]\r\ncommand = "fake"\r\n"""');
     expect(after).toContain("startup_timeout_sec = 45");
     expect(after).toContain('default_tools_approval_mode = "prompt"');
     expect(after).toContain('MY_FLAG = "keep-me"');
@@ -164,10 +164,10 @@ describe("Installer & host adapter hardening matrix", () => {
 
     // 3. Refuse duplicate tables, dotted keys, inline tables, and remote URL tables without modifying disk.
     const unsafeConfigs = [
-      '[mcp_servers.pi-charset]\ncommand = "node"\nargs = []\n\n[mcp_servers."pi-charset"]\ncommand = "node"\nargs = []\n',
-      'mcp_servers.pi-charset.command = "node"\n',
-      '[mcp_servers]\npi-charset = { command = "node", args = [] }\n',
-      '[mcp_servers.pi-charset]\nurl = "https://example.com/mcp"\n',
+      '[mcp_servers.enpin]\ncommand = "node"\nargs = []\n\n[mcp_servers."enpin"]\ncommand = "node"\nargs = []\n',
+      'mcp_servers.enpin.command = "node"\n',
+      '[mcp_servers]\nenpin = { command = "node", args = [] }\n',
+      '[mcp_servers.enpin]\nurl = "https://example.com/mcp"\n',
     ];
     for (const raw of unsafeConfigs) {
       writeFileSync(tomlPath, raw, "utf8");
@@ -178,7 +178,7 @@ describe("Installer & host adapter hardening matrix", () => {
     }
   });
 
-  it("refuses JSON rollback when the pi-charset entry was modified externally after setup", () => {
+  it("refuses JSON rollback when the enpin entry was modified externally after setup", () => {
     const cfgDir = path.join(dir, ".cursor");
     mkdirSync(cfgDir, { recursive: true });
     const cfgPath = path.join(cfgDir, "mcp.json");
@@ -189,13 +189,13 @@ describe("Installer & host adapter hardening matrix", () => {
 
     // User edits the entry manually after setup.
     const edited = JSON.parse(readFileSync(cfgPath, "utf8"));
-    edited.mcpServers["pi-charset"].timeout = 99999;
+    edited.mcpServers["enpin"].timeout = 99999;
     writeFileSync(cfgPath, JSON.stringify(edited, null, 2), "utf8");
 
     const rb = runSetup({ clients: ["cursor"], homeDir: dir, stateDir, rollback: true });
     expect(rb.ok).toBe(false);
     expect(rb.results[0].action).toBe("failed");
-    expect(JSON.parse(readFileSync(cfgPath, "utf8")).mcpServers["pi-charset"].timeout).toBe(99999);
+    expect(JSON.parse(readFileSync(cfgPath, "utf8")).mcpServers["enpin"].timeout).toBe(99999);
   });
 
   it("respects CODEX_HOME when no explicit homeDir is given, and isolates when explicit homeDir is passed", () => {
@@ -259,7 +259,7 @@ describe("Installer & host adapter hardening matrix", () => {
     expect(readFileSync(codexAgents, "utf8")).not.toContain(HOST_RULES_START);
     expect(existsSync(geminiMd)).toBe(false);
 
-    const env = { ...process.env, PI_CHARSET_HOME: dir, PI_CHARSET_DIAGNOSTICS_DIR: path.join(dir, "diag") };
+    const env = { ...process.env, ENPIN_HOME: dir, ENPIN_DIAGNOSTICS_DIR: path.join(dir, "diag") };
     const docMissing = spawnSync(process.execPath, [CLI_BIN, "doctor", dir, "--json"], {
       cwd: dir,
       env,
@@ -331,7 +331,7 @@ describe("Installer & host adapter hardening matrix", () => {
     expect(docJson.protectionLayers.hostRulesMissingClients).toEqual([]);
     expect(docJson.hostRules.filter((r: { status: string }) => r.status === "installed").length).toBeGreaterThanOrEqual(4);
 
-    // 5. Uninstall removes ONLY managed rule blocks, preserving user rules and removing pi-charset-created empty files.
+    // 5. Uninstall removes ONLY managed rule blocks, preserving user rules and removing enpin-created empty files.
     const uninst = runSetup({
       clients: ["codex", "claude", "agy"],
       homeDir: dir,

@@ -1,4 +1,4 @@
-# Configuration Guide (`.pi-charset.json`)
+# Configuration Guide (`.enpin.json`)
 
 English | [简体中文](./zh-CN/CONFIG-GUIDE.md)
 
@@ -8,15 +8,15 @@ English | [简体中文](./zh-CN/CONFIG-GUIDE.md)
 
 ## 1. Quick Initialization & Scaffolding
 
-Inside a Pi session, scaffold `.pi-charset.json` directly without looking up package paths (updates take effect immediately without restarting Pi):
+Inside a Pi session, scaffold `.enpin.json` directly without looking up package paths (updates take effect immediately without restarting Pi):
 
 ```text
-/charset-scan                        # Read-only encoding & line-ending profile
-/charset-scan --damaged              # Inspect files containing U+FFFD or mojibake
-/charset-init --dry-run              # Preview auto-inferred rules without writing disk
-/charset-init                        # Generate .pi-charset.json from project declarations & bytes
-/charset-init embedded-c             # Or scaffold from preset: embedded-c | legacy-java-web | mixed-repo | all-utf8
-/charset-setup                       # Guided prompt template: audit + preview before writing
+/enpin-scan                        # Read-only encoding & line-ending profile
+/enpin-scan --damaged              # Inspect files containing U+FFFD or mojibake
+/enpin-init --dry-run              # Preview auto-inferred rules without writing disk
+/enpin-init                        # Generate .enpin.json from project declarations & bytes
+/enpin-init embedded-c             # Or scaffold from preset: embedded-c | legacy-java-web | mixed-repo | all-utf8
+/enpin-setup                       # Guided prompt template: audit + preview before writing
 ```
 
 Or run the standalone scanner from a terminal:
@@ -26,7 +26,7 @@ Or run the standalone scanner from a terminal:
 node tools/scan-encoding.mjs D:/path/to/project
 node tools/scan-encoding.mjs D:/path/to/project --out report.csv
 
-# 2. Generate .pi-charset.json from project declarations and byte analysis
+# 2. Generate .enpin.json from project declarations and byte analysis
 node tools/scan-encoding.mjs D:/path/to/project --init --dry-run
 node tools/scan-encoding.mjs D:/path/to/project --init
 ```
@@ -35,15 +35,15 @@ node tools/scan-encoding.mjs D:/path/to/project --init
 1. **Project Declarations**: Reads Eclipse `.settings/org.eclipse.core.resources.prefs`, IDEA `.idea/encodings.xml`, Maven `pom.xml`, Gradle `build.gradle`, `.editorconfig`, and `.gitattributes`. Path-level declarations that conflict with more than 50% of non-ASCII files in their scope are skipped and documented in header comments.
 2. **Unique Byte Candidates**: If no project declaration exists, counts files that round-trip under a single candidate encoding.
 3. **Narrowest Covering Encoding**: When all CJK files are ambiguous across multiple candidates, selects the first encoding in `GBK -> Big5 -> Shift_JIS -> EUC-KR -> EUC-JP -> GB18030` that losslessly covers every observed file.
-4. **Overwrite Protection**: Exits with code `1` if `.pi-charset.json` already exists; pass `--force` to overwrite.
+4. **Overwrite Protection**: Exits with code `1` if `.enpin.json` already exists; pass `--force` to overwrite.
 
 ## 2. Zero-Config Self-Adaptive Behavior (Default)
 
-When no `.pi-charset.json` is present up the directory tree, `pi-charset` operates in **zero-config self-adaptive mode**:
+When no `.enpin.json` is present up the directory tree, `enpin` operates in **zero-config self-adaptive mode**:
 - **Existing Files**: `read`, `write`, and `edit` classify each file by its bytes. Existing `GBK`, `GB18030`, `Big5`, `UTF-16`, and `UTF-8` files are decoded to UTF-8 on read and written back in their original encoding, line-ending style (`CRLF` or `LF`), and BOM, with all three write safety gates active.
-- **New & Pure-ASCII Files**: `pi-charset` scans up to 16 sibling files in the same directory (prioritizing the same file extension group such as `.c`/`.h`) and inherits the dominant encoding and line ending (defaulting to `UTF-8` if no CJK siblings exist).
+- **New & Pure-ASCII Files**: `enpin` scans up to 16 sibling files in the same directory (prioritizing the same file extension group such as `.c`/`.h`) and inherits the dominant encoding and line ending (defaulting to `UTF-8` if no CJK siblings exist).
 - **Multi-Encoding `grep`**: The first pass searches UTF-8 and detects UTF-16 by BOM. Zero-config searches add a GB18030 pass for regex and non-ASCII literals, then deduplicate by `file:line`. Hits on pure-ASCII lines need no classification or file access. ASCII-only regexes can also match legacy text, for example when using `\p{Han}`.
-- `.pi-charset.json` is only needed when you want to override defaults (e.g., strict GBK enforcement for new/ASCII files, single-byte `ISO-8859-1` with `force: true`, explicit encoding migration, or enabling `transcodeBash`).
+- `.enpin.json` is only needed when you want to override defaults (e.g., strict GBK enforcement for new/ASCII files, single-byte `ISO-8859-1` with `force: true`, explicit encoding migration, or enabling `transcodeBash`).
 
 ## 3. Configuration Reference
 
@@ -72,12 +72,14 @@ Keep `verifyWrite: true` for normal use. Verification adds an in-memory conversi
 
 ### 3.1 `overrides` Matching & Specificity
 
-- Bare patterns without `/` (e.g., `*.properties`) match basenames at any depth (`matchBase: true`); patterns containing `/` (e.g., `src/**/*.c`) match relative to the directory containing `.pi-charset.json`.
+- Bare patterns without `/` (e.g., `*.properties`) match basenames at any depth (`matchBase: true`); patterns containing `/` (e.g., `src/**/*.c`) match relative to the directory containing `.enpin.json`.
 - When multiple rules match a file, the rule with the highest segment specificity wins: literal segment `+10`, wildcard segment `+5`, `*` `+2`, `**` `+1`. Ties break by array order.
 - If an override specifies `encoding` without `writeEncoding` and the root config has no migration intent (`writeEncoding == sourceEncoding`), new and pure-ASCII files in that override scope default to `override.encoding`.
 - Single-byte encodings (`ISO-8859-1`, `windows-1252`) round-trip arbitrary bytes and require `"force": true` in the override rule.
 
 ### 3.2 Write Target Resolution Matrix
+
+The table below describes configuration intent, not identical behavior across `enpin_edit` backends. For portable configuration, set `force` on a matching `overrides` entry. Use explicit `enpin_fix` conversion for deliberate migration of an existing file; see [MCP edit previews and encoding policies](./MCP-AND-MULTI-AGENT.md).
 
 | On-Disk File State | No Transcode Intent (`writeEncoding == readEncoding`) | Explicit Transcode Intent (`writeEncoding != readEncoding`) |
 |---|---|---|

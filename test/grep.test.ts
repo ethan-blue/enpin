@@ -1,9 +1,9 @@
-import { describe, it, expect, beforeEach } from "vitest";
-import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
+import { describe, it, expect, beforeEach, vi } from "vitest";
+import { copyFileSync, existsSync, mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, isAbsolute, join } from "node:path";
 import iconv from "iconv-lite";
-import { searchFiles, buildEncodingPasses, findRg } from "../src/grep";
+import { searchFiles, buildEncodingPasses, findRg, resetRgCache } from "../src/grep";
 import { clearConfigCache, type FoundConfig } from "../src/config";
 
 let root: string;
@@ -19,8 +19,44 @@ describe("findRg", () => {
   });
 });
 
+it.skipIf(process.platform !== "win32")("recovers from an unlaunchable preferred rg without changing search outcomes", async () => {
+  const normal = findRg();
+  const valid = normal && isAbsolute(normal) ? normal
+    : (process.env.PATH ?? "").split(delimiter)
+      .map((dir) => dir.replace(/^"(.*)"$/, "$1"))
+      .filter((dir) => isAbsolute(dir))
+      .map((dir) => join(dir, "rg.exe"))
+      .find((bin) => existsSync(bin));
+  if (!valid) throw new Error("Windows rg regression requires a normal rg binary on PATH or in the Pi tool cache");
+
+  const home = join(root, "home");
+  const preferred = join(home, ".pi", "agent", "bin");
+  const fallback = join(root, "path");
+  const src = join(root, "src");
+  mkdirSync(preferred, { recursive: true });
+  mkdirSync(fallback);
+  mkdirSync(src);
+  writeFileSync(join(preferred, "rg.exe"), "ordinary non-executable text");
+  copyFileSync(valid, join(fallback, "rg.exe"));
+  writeFileSync(join(src, "motor.c"), "int NEEDLE = 7;\n");
+
+  vi.stubEnv("USERPROFILE", home);
+  vi.stubEnv("HOME", home);
+  vi.stubEnv("PATH", fallback + delimiter + (process.env.PATH ?? ""));
+  resetRgCache();
+  try {
+    const search = (pattern: string, literal: boolean) => searchFiles(root, { path: "src", pattern, literal });
+    expect(await search("NEEDLE", true)).toMatchObject({ status: "ok", text: "motor.c:1: int NEEDLE = 7;" });
+    expect(await search("NO_SUCH_SYMBOL", true)).toMatchObject({ status: "ok", text: "No matches found" });
+    expect(await search("(", false)).toMatchObject({ status: "failed", error: expect.stringContaining("regex parse error") });
+  } finally {
+    vi.unstubAllEnvs();
+    resetRgCache();
+  }
+});
+
 const cfg = (o: Record<string, unknown> = { sourceEncoding: "UTF-8" }) =>
-  writeFileSync(join(root, ".pi-charset.json"), JSON.stringify(o));
+  writeFileSync(join(root, ".enpin.json"), JSON.stringify(o));
 
 describe("searchFiles 多编码搜索", () => {
   it.each([true, false])("finds BOM-marked UTF-16 in the automatic pass (literal=%s)", async (literal) => {

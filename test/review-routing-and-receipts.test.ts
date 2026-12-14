@@ -3,7 +3,7 @@
 //    0xC2 0xA9 dual-valid bytes, pure-ASCII/empty files in GBK/CRLF repos, BOM/CRLF/mixed EOL, binary/ambiguous,
 //    and unmappable GBK characters never silently becoming '?').
 // 2. Shared-MCP multi-agent per-caller read receipts (`callerId` + `readReceipt`) and multi-file `expectedVersions`
-//    (including "absent") on `charset_apply_patch`.
+//    (including "absent") on `enpin_apply_patch`.
 // 3. CLI `check` fail-closed behavior (`READ_FAILED` / `unchecked: true`), `doctor` AGY `.agents` shadowing +
 //    three-layer `protectionLayers`, and read-only `hook-config` templates.
 import { execFileSync } from "node:child_process";
@@ -18,7 +18,7 @@ import { createMcpDispatcher, MCP_TOOLS } from "../src/mcp/server";
 import { createReadScope, writeFileDetailed } from "../src/operations";
 import { evaluateEncodingRoute } from "../src/routing";
 
-const CLI = path.resolve("tools/pi-charset-cli.mjs");
+const CLI = path.resolve("tools/enpin-cli.mjs");
 const tempDirs: string[] = [];
 
 function makeTempDir(prefix: string): string {
@@ -41,6 +41,7 @@ function makeRule(overrides: Partial<ResolvedConfig> = {}): ResolvedConfig {
     autoCandidates: [...DEFAULT_AUTO_CANDIDATES],
     force: false,
     newFileLineEnding: null,
+    durability: null,
     matchedPattern: null,
     warnings: [],
     ...overrides,
@@ -160,8 +161,8 @@ describe("Three-state encoding route evaluator & routing counterexamples", () =>
   });
 
   it("rejects unmappable characters in GBK writes without substituting '?' or mutating disk", async () => {
-    const dir = makeTempDir("pi-charset-unmappable-");
-    writeFileSync(path.join(dir, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GBK" }), "utf8");
+    const dir = makeTempDir("enpin-unmappable-");
+    writeFileSync(path.join(dir, ".enpin.json"), JSON.stringify({ sourceEncoding: "GBK" }), "utf8");
     const target = path.join(dir, "msg.c");
     const initial = iconv.encode("// 原始中文\r\n", "GBK");
     writeFileSync(target, initial);
@@ -175,15 +176,15 @@ describe("Three-state encoding route evaluator & routing counterexamples", () =>
 
 describe("Shared-MCP per-caller read receipts & multi-file expectedVersions", () => {
   it("isolates per-caller read receipts on a shared MCP dispatcher even when expectedVersion is omitted", async () => {
-    const dir = makeTempDir("pi-charset-multi-caller-");
-    writeFileSync(path.join(dir, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GBK" }), "utf8");
+    const dir = makeTempDir("enpin-multi-caller-");
+    writeFileSync(path.join(dir, ".enpin.json"), JSON.stringify({ sourceEncoding: "GBK" }), "utf8");
     const file = path.join(dir, "shared.c");
     writeFileSync(file, iconv.encode("// 初始版本\r\nint x = 1;\r\n", "GBK"));
 
     const dispatcher = createMcpDispatcher(dir);
 
     // Agent A reads v1 with callerId="agent-a" and receives a structured readReceipt.
-    const readA = await callMcp(dispatcher, "charset_read", { path: "shared.c", callerId: "agent-a" }, 1);
+    const readA = await callMcp(dispatcher, "enpin_read", { path: "shared.c", callerId: "agent-a" }, 1);
     expect(readA.isError).toBeFalsy();
     const v1 = readA.structuredContent?.version as string;
     expect(v1).toMatch(/^[a-f0-9]{40}$/);
@@ -194,30 +195,30 @@ describe("Shared-MCP per-caller read receipts & multi-file expectedVersions", ()
     });
 
     // Agent B reads v1 and writes v2 using callerId="agent-b".
-    const readB = await callMcp(dispatcher, "charset_read", { path: "shared.c", callerId: "agent-b" }, 2);
+    const readB = await callMcp(dispatcher, "enpin_read", { path: "shared.c", callerId: "agent-b" }, 2);
     expect(readB.isError).toBeFalsy();
     const writeB = await callMcp(
       dispatcher,
-      "charset_write",
+      "enpin_write",
       { path: "shared.c", content: "// 代理B修改\r\nint x = 2;\r\n", callerId: "agent-b" },
       3,
     );
     expect(writeB.isError).toBeFalsy();
 
-    // Agent A attempts charset_write WITHOUT expectedVersion (only callerId="agent-a") -> MUST be rejected!
+    // Agent A attempts enpin_write WITHOUT expectedVersion (only callerId="agent-a") -> MUST be rejected!
     const writeA = await callMcp(
       dispatcher,
-      "charset_write",
+      "enpin_write",
       { path: "shared.c", content: "// 代理A覆盖\r\nint x = 99;\r\n", callerId: "agent-a" },
       4,
     );
     expect(writeA.isError).toBe(true);
     expect(errorCodeOf(writeA)).toBe("STALE_VERSION");
 
-    // Agent A attempts charset_edit WITHOUT expectedVersion (only callerId="agent-a") -> MUST also be rejected!
+    // Agent A attempts enpin_edit WITHOUT expectedVersion (only callerId="agent-a") -> MUST also be rejected!
     const editA = await callMcp(
       dispatcher,
-      "charset_edit",
+      "enpin_edit",
       { path: "shared.c", edits: [{ oldText: "int x = 2;", newText: "int x = 100;" }], callerId: "agent-a" },
       5,
     );
@@ -230,7 +231,7 @@ describe("Shared-MCP per-caller read receipts & multi-file expectedVersions", ()
     // Agent B's own chained write still succeeds because B's own receipt advanced to v2.
     const writeB2 = await callMcp(
       dispatcher,
-      "charset_write",
+      "enpin_write",
       { path: "shared.c", content: "// 代理B二次修改\r\nint x = 3;\r\n", callerId: "agent-b" },
       6,
     );
@@ -238,17 +239,17 @@ describe("Shared-MCP per-caller read receipts & multi-file expectedVersions", ()
     expect(iconv.decode(readFileSync(file), "GBK")).toBe("// 代理B二次修改\r\nint x = 3;\r\n");
   });
 
-  it("enforces per-file expectedVersions (including 'absent') and callerId atomically in charset_apply_patch", async () => {
-    const dir = makeTempDir("pi-charset-patch-versions-");
-    writeFileSync(path.join(dir, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GBK" }), "utf8");
+  it("enforces per-file expectedVersions (including 'absent') and callerId atomically in enpin_apply_patch", async () => {
+    const dir = makeTempDir("enpin-patch-versions-");
+    writeFileSync(path.join(dir, ".enpin.json"), JSON.stringify({ sourceEncoding: "GBK" }), "utf8");
     const fileA = path.join(dir, "a.c");
     const fileB = path.join(dir, "b.c");
     writeFileSync(fileA, iconv.encode("// 文件A\r\nint a = 1;\r\n", "GBK"));
     writeFileSync(fileB, iconv.encode("// 文件B\r\nint b = 1;\r\n", "GBK"));
 
     const dispatcher = createMcpDispatcher(dir);
-    const rA = await callMcp(dispatcher, "charset_read", { path: "a.c", callerId: "agent-a" }, 1);
-    const rB = await callMcp(dispatcher, "charset_read", { path: "b.c", callerId: "agent-a" }, 2);
+    const rA = await callMcp(dispatcher, "enpin_read", { path: "a.c", callerId: "agent-a" }, 1);
+    const rB = await callMcp(dispatcher, "enpin_read", { path: "b.c", callerId: "agent-a" }, 2);
     const vA = rA.structuredContent?.version as string;
     const vB = rB.structuredContent?.version as string;
 
@@ -271,7 +272,7 @@ describe("Shared-MCP per-caller read receipts & multi-file expectedVersions", ()
     // 1. Stale version on b.c must reject the ENTIRE multi-file patch (0 files mutated, c.c not created).
     const staleRes = await callMcp(
       dispatcher,
-      "charset_apply_patch",
+      "enpin_apply_patch",
       {
         patch,
         expectedVersions: {
@@ -290,13 +291,13 @@ describe("Shared-MCP per-caller read receipts & multi-file expectedVersions", ()
     // 2. Agent B edits a.c -> Agent A's apply_patch with callerId="agent-a" (even without expectedVersions) fails preflight cleanly.
     await callMcp(
       dispatcher,
-      "charset_edit",
+      "enpin_edit",
       { path: "a.c", edits: [{ oldText: "int a = 1;", newText: "int a = 2;" }], callerId: "agent-b" },
       4,
     );
     const callerConflict = await callMcp(
       dispatcher,
-      "charset_apply_patch",
+      "enpin_apply_patch",
       { patch, callerId: "agent-a" },
       5,
     );
@@ -304,12 +305,12 @@ describe("Shared-MCP per-caller read receipts & multi-file expectedVersions", ()
     expect(iconv.decode(readFileSync(fileB), "GBK")).toContain("int b = 1;");
 
     // 3. Re-read a.c, pass exact expectedVersions + "absent" for c.c -> succeeds atomically!
-    const rA2 = await callMcp(dispatcher, "charset_read", { path: "a.c", callerId: "agent-a" }, 6);
+    const rA2 = await callMcp(dispatcher, "enpin_read", { path: "a.c", callerId: "agent-a" }, 6);
     const vA2 = rA2.structuredContent?.version as string;
     const patch2 = patch.replace("-int a = 1;", "-int a = 2;");
     const okRes = await callMcp(
       dispatcher,
-      "charset_apply_patch",
+      "enpin_apply_patch",
       {
         patch: patch2,
         callerId: "agent-a",
@@ -329,7 +330,7 @@ describe("Shared-MCP per-caller read receipts & multi-file expectedVersions", ()
     // 4. Attempting to add an already-existing file with expectedVersions["c.c"] = "absent" returns STALE_VERSION/STALE_READ conflict.
     const addExisting = await callMcp(
       dispatcher,
-      "charset_apply_patch",
+      "enpin_apply_patch",
       {
         patch: "*** Begin Patch\n*** Add File: c.c\n+int dup = 1;\n*** End Patch",
         expectedVersions: { "c.c": "absent" },
@@ -342,18 +343,18 @@ describe("Shared-MCP per-caller read receipts & multi-file expectedVersions", ()
 
   it("keeps all 7 MCP tools discoverable, compacts upfront schema size, and keeps alwaysLoad on the 3 core tools", () => {
     expect(MCP_TOOLS.map((t) => t.name)).toEqual([
-      "charset_read",
-      "charset_write",
-      "charset_edit",
-      "charset_apply_patch",
-      "charset_grep",
-      "charset_check",
-      "charset_fix",
+      "enpin_read",
+      "enpin_write",
+      "enpin_edit",
+      "enpin_apply_patch",
+      "enpin_grep",
+      "enpin_check",
+      "enpin_fix",
     ]);
     const alwaysLoad = MCP_TOOLS.filter((t) => (t as { _meta?: Record<string, unknown> })._meta?.["antigravity/alwaysLoad"] === true).map(
       (t) => t.name,
     );
-    expect(alwaysLoad).toEqual(["charset_read", "charset_edit", "charset_grep"]);
+    expect(alwaysLoad).toEqual(["enpin_read", "enpin_edit", "enpin_grep"]);
     // Compact JSON stayed strictly below the v0.1.12 baseline (8,448 B) even after adding callerId & expectedVersions.
     expect(Buffer.byteLength(JSON.stringify(MCP_TOOLS), "utf8")).toBeLessThan(8000);
   });
@@ -361,7 +362,7 @@ describe("Shared-MCP per-caller read receipts & multi-file expectedVersions", ()
 
 describe("CLI check fail-closed, doctor .agents shadowing & protectionLayers, and hook-config", () => {
   it("fails closed with READ_FAILED (unchecked: true) and exit code 1 when a target path cannot be read", () => {
-    const dir = makeTempDir("pi-charset-check-unreadable-");
+    const dir = makeTempDir("enpin-check-unreadable-");
     const res = runCli(["check", "does-not-exist.c", "--json"], dir);
     expect(res.status).toBe(1);
     const parsed = JSON.parse(res.stdout) as {
@@ -373,11 +374,11 @@ describe("CLI check fail-closed, doctor .agents shadowing & protectionLayers, an
   });
 
   it("detects AGY project-level .agents/mcp_config.json shadowing and reports honest protectionLayers in doctor --json", () => {
-    const dir = makeTempDir("pi-charset-doctor-shadow-");
+    const dir = makeTempDir("enpin-doctor-shadow-");
     mkdirSync(path.join(dir, ".agents"), { recursive: true });
     writeFileSync(
       path.join(dir, ".agents", "mcp_config.json"),
-      JSON.stringify({ mcpServers: { "pi-charset": { command: "node", args: ["stale.mjs"] } } }),
+      JSON.stringify({ mcpServers: { "enpin": { command: "node", args: ["stale.mjs"] } } }),
       "utf8",
     );
 
@@ -401,7 +402,7 @@ describe("CLI check fail-closed, doctor .agents shadowing & protectionLayers, an
   });
 
   it("emits read-only host hook reference templates for codex, claude, and agy without mutating disk", () => {
-    const dir = makeTempDir("pi-charset-hook-config-");
+    const dir = makeTempDir("enpin-hook-config-");
     for (const client of ["codex", "claude", "agy"]) {
       const res = runCli(["hook-config", "--client", client, "--json"], dir);
       expect(res.status).toBe(0);

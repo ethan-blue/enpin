@@ -174,7 +174,7 @@ export interface ClassifyConfig {
 
 export interface ClassifyOptions {
   /** Stop after the first candidate that round-trips. `read`, `write` and `edit` keep the exhaustive
-   * candidate list for `/charset-init`; read-only consumers such as `grep` only need the verdict. */
+   * candidate list for `/enpin-init`; read-only consumers such as `grep` only need the verdict. */
   exhaustive?: boolean | "all"; // "all" also scans large buffers for directory reports.
   /** Try these candidates first, in the given order, before the remaining automatic ones. */
   candidateOrder?: readonly string[];

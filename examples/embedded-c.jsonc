@@ -1,7 +1,7 @@
 // Embedded C project configuration: .c and .h sources use GBK + CRLF; other files use UTF-8.
-// Copy to the project root as .pi-charset.json.
+// Copy to the project root as .enpin.json.
 {
-  "$schema": "https://raw.githubusercontent.com/ethan-blue/pi-charset/main/schema/pi-charset.schema.json",
+  "$schema": "https://raw.githubusercontent.com/ethan-blue/enpin/main/schema/enpin.schema.json",
   "sourceEncoding": "UTF-8",
   "writeEncoding": "UTF-8",
   "unmappable": "error",

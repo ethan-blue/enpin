@@ -226,7 +226,7 @@ describe("grep & apply_patch native-Pi parity", () => {
 
   it("runs Gate 2 verification, emits updated hashlines on Hashline File Move, and supports atomic batch undo", async () => {
     const scope = createReadScope();
-    writeFileSync(join(root, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK" }));
+    writeFileSync(join(root, ".enpin.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK" }));
     const origPath = join(root, "old_name.c");
     const origBytes = iconv.encode("int x = 1; // 电机原始参数\r\n", "GBK");
     writeFileSync(origPath, origBytes);
@@ -245,7 +245,7 @@ describe("grep & apply_patch native-Pi parity", () => {
     expect(res.text).toContain(`1:${lineHash("int x = 2; // 电机移动参数")}|int x = 2; // 电机移动参数`);
     expect(readFileSync(join(root, "nested", "new_name.c")).equals(iconv.encode("int x = 2; // 电机移动参数\r\n", "GBK"))).toBe(true);
 
-    // One /charset-undo reverts the entire Move atomically
+    // One /enpin-undo reverts the entire Move atomically
     const undone = await undoWrite(undefined, root, scope);
     expect(undone.ok).toBe(true);
     expect(readFileSync(origPath).equals(origBytes)).toBe(true);

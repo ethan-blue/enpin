@@ -26,7 +26,7 @@ const contextFor = (id = "1") => ({
 
 describe("shared preview and execute", () => {
   it.each(["GBK", "UTF-8", "GB18030"])("shows and applies the same diff for %s", async (encoding) => {
-    writeFileSync(join(root, ".pi-charset.json"), JSON.stringify({ sourceEncoding: encoding }));
+    writeFileSync(join(root, ".enpin.json"), JSON.stringify({ sourceEncoding: encoding }));
     const file = join(root, "test.c");
     writeFileSync(file, iconv.encode("/* 旧文 */\r\nint value = 1;", encoding));
     const tool = createCharsetEditDefinition(root, createReadScope());

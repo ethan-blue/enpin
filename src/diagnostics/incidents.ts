@@ -1,4 +1,4 @@
-// Privacy-first local incident recorder integrated into pi-charset's shared core.
+// Privacy-first local incident recorder integrated into enpin's shared core.
 // Zero network calls, zero raw exception text, zero source code, zero paths, zero credentials.
 // Uses Node built-ins only; only call with structured, trusted internal metadata from typed faults.
 import { createHash, randomBytes } from "node:crypto";
@@ -15,6 +15,7 @@ export type ReportableIncidentCode =
   | "BYTE_INVARIANT_FAILED"
   | "MCP_PROTOCOL_ERROR"
   | "CLIENT_STARTUP_FAILED"
+  | "PACKAGE_PROBE_FAILED"
   | "TOOL_BYPASS_DETECTED"
   | "LOCK_INVARIANT_FAILED"
   | "GIT_INDEX_INVARIANT_FAILED"
@@ -27,6 +28,7 @@ const CODES: Readonly<Record<ReportableIncidentCode, readonly [string, string]>>
   BYTE_INVARIANT_FAILED: ["critical", "Stop further writes; compare synthetic byte-preservation fixture."],
   MCP_PROTOCOL_ERROR: ["compatibility", "Reproduce initialize, tools/list and tools/call with a synthetic client."],
   CLIENT_STARTUP_FAILED: ["compatibility", "Check installed package entrypoint, runtime and stdio handshake."],
+  PACKAGE_PROBE_FAILED: ["compatibility", "Run the standalone package smoke on a synthetic fixture. This does not verify any host."],
   TOOL_BYPASS_DETECTED: ["compatibility", "Check client rules and hooks; inspect local Git diff."],
   LOCK_INVARIANT_FAILED: ["engine", "Reproduce with separate processes and concurrent writes."],
   GIT_INDEX_INVARIANT_FAILED: ["critical", "Reproduce in a temporary repository with staged changes."],
@@ -53,7 +55,7 @@ const EXPECTED_REJECTIONS = new Set([
 
 const OPS = [
   "read", "write", "edit", "apply_patch", "grep", "check", "fix", "undo",
-  "setup", "initialize", "tools_list", "hook", "unknown",
+  "setup", "initialize", "tools_list", "hook", "package_probe", "unknown",
 ] as const;
 const CLIENTS = [
   "pi", "codex", "agy", "antigravity-ide", "antigravity-app",
@@ -72,6 +74,14 @@ const PLATFORMS = ["win32", "linux", "darwin", "unknown"] as const;
 const ARCHS = ["x64", "arm64", "ia32", "unknown"] as const;
 const EOLS = ["LF", "CRLF", "CR", "MIXED", "NONE", "unknown"] as const;
 const SIZE_BUCKETS = ["lt4KiB", "4-64KiB", "64KiB-1MiB", "1-10MiB", "gte10MiB", "unknown"] as const;
+
+const PACKAGE_PROBE_STAGES = ["launch", "handshake", "protocol", "byte_oracle", "probe_io"] as const;
+export type PackageProbeStage = (typeof PACKAGE_PROBE_STAGES)[number];
+
+function packageProbeStage(v: unknown): PackageProbeStage | undefined {
+  return typeof v === "string" && (PACKAGE_PROBE_STAGES as readonly string[]).includes(v)
+    ? v as PackageProbeStage : undefined;
+}
 
 function enumValue<T extends readonly string[]>(v: unknown, allowed: T): T[number] {
   return typeof v === "string" && (allowed as readonly string[]).includes(v) ? (v as T[number]) : "unknown";
@@ -110,6 +120,7 @@ export interface IncidentInput {
   readonly encoding?: string;
   readonly eol?: string;
   readonly fileBytes?: number;
+  readonly packageProbeStage?: PackageProbeStage;
 }
 
 export interface NormalizedIncident {
@@ -128,6 +139,7 @@ export interface NormalizedIncident {
   readonly eol: string;
   readonly sizeBucket: string;
   readonly backend?: "rust-native" | "node";
+  readonly packageProbeStage?: PackageProbeStage;
   readonly fingerprint: string;
 }
 
@@ -140,6 +152,8 @@ export function normalizeIncident(input: IncidentInput | Record<string, unknown>
   const code = (input as { code?: unknown }).code;
   if (typeof code !== "string" || EXPECTED_REJECTIONS.has(code) || !Object.hasOwn(CODES, code)) return null;
   const typedCode = code as ReportableIncidentCode;
+  const stage = typedCode === "PACKAGE_PROBE_FAILED" ? packageProbeStage((input as IncidentInput).packageProbeStage) : undefined;
+  if (typedCode === "PACKAGE_PROBE_FAILED" && !stage) return null;
   const fields: Omit<NormalizedIncident, "fingerprint"> = {
     schema: SCHEMA,
     code: typedCode,
@@ -159,26 +173,27 @@ export function normalizeIncident(input: IncidentInput | Record<string, unknown>
     eol: enumValue((input as IncidentInput).eol, EOLS),
     sizeBucket: bucketSize((input as IncidentInput).fileBytes),
     ...(runtime.backend ? { backend: runtime.backend } : {}),
+    ...(stage ? { packageProbeStage: stage } : {}),
   };
   return Object.freeze({ ...fields, fingerprint: fingerprintFields(fields) });
 }
 
 export function diagnosticsStateRoot(): string {
-  if (process.env.PI_CHARSET_DIAGNOSTICS_DIR?.trim()) {
-    return path.resolve(process.env.PI_CHARSET_DIAGNOSTICS_DIR.trim());
+  if ((process.env.ENPIN_DIAGNOSTICS_DIR ?? process.env.PI_CHARSET_DIAGNOSTICS_DIR)?.trim()) {
+    return path.resolve((process.env.ENPIN_DIAGNOSTICS_DIR ?? process.env.PI_CHARSET_DIAGNOSTICS_DIR)!.trim());
   }
   if (process.platform === "win32") {
-    return path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"), "pi-charset", "diagnostics-v1");
+    return path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"), "enpin", "diagnostics-v1");
   }
   if (process.platform === "darwin") {
-    return path.join(os.homedir(), "Library", "Application Support", "pi-charset", "diagnostics-v1");
+    return path.join(os.homedir(), "Library", "Application Support", "enpin", "diagnostics-v1");
   }
-  return path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local", "state"), "pi-charset", "diagnostics-v1");
+  return path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local", "state"), "enpin", "diagnostics-v1");
 }
 
-/** Respect user-level opt-out (env var only; never overridden by project .pi-charset.json or model prompts). */
+/** Respect user-level opt-out (env var only; never overridden by project .enpin.json or model prompts). */
 export function isDiagnosticsEnabledByEnv(): boolean {
-  const v = (process.env.PI_CHARSET_DIAGNOSTICS ?? "").trim().toLowerCase();
+  const v = ((process.env.ENPIN_DIAGNOSTICS ?? process.env.PI_CHARSET_DIAGNOSTICS) ?? "").trim().toLowerCase();
   if (v === "0" || v === "false" || v === "off" || v === "no") return false;
   return true;
 }
@@ -198,6 +213,8 @@ function validatePersisted(v: unknown): NormalizedIncident | null {
   const obj = v as Record<string, unknown>;
   if (obj.schema !== SCHEMA || typeof obj.code !== "string" || !Object.hasOwn(CODES, obj.code)) return null;
   const typedCode = obj.code as ReportableIncidentCode;
+  const stage = typedCode === "PACKAGE_PROBE_FAILED" ? packageProbeStage(obj.packageProbeStage) : undefined;
+  if (typedCode === "PACKAGE_PROBE_FAILED" && !stage) return null;
   const fields: Omit<NormalizedIncident, "fingerprint"> = {
     schema: SCHEMA,
     code: typedCode,
@@ -214,6 +231,7 @@ function validatePersisted(v: unknown): NormalizedIncident | null {
     eol: enumValue(obj.eol, EOLS),
     sizeBucket: enumValue(obj.sizeBucket, SIZE_BUCKETS),
     ...(obj.backend === "node" || obj.backend === "rust-native" ? { backend: obj.backend } : {}),
+    ...(stage ? { packageProbeStage: stage } : {}),
   };
   const fingerprint = fingerprintFields(fields);
   if (obj.fingerprint !== fingerprint) return null;
@@ -259,7 +277,7 @@ export function issueDraft(report: NormalizedIncident | Record<string, unknown>)
   };
 }
 
-export function buildIssueUrl(report: NormalizedIncident | Record<string, unknown>, repo = "ethan-blue/pi-charset"): string {
+export function buildIssueUrl(report: NormalizedIncident | Record<string, unknown>, repo = "ethan-blue/enpin"): string {
   const draft = issueDraft(report);
   const url = new URL(`https://github.com/${repo}/issues/new`);
   url.searchParams.set("title", draft.title);

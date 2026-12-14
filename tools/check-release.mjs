@@ -210,11 +210,11 @@ if (!skipPack) {
       "dist/encoding/classify.js",
       "dist/operations.js",
       "dist/grep-core.js",
-      "skills/charset-rules/SKILL.md",
-      "prompts/charset-setup.md",
+      "skills/enpin-rules/SKILL.md",
+      "prompts/enpin-setup.md",
       "tools/scan-encoding.mjs",
-      "tools/pi-charset-cli.mjs",
-      "tools/pi-charset-mcp.mjs",
+      "tools/enpin-cli.mjs",
+      "tools/enpin-mcp.mjs",
     ];
     for (const req of requiredFiles) {
       if (!files.has(req)) {
@@ -235,9 +235,9 @@ if (!skipPack) {
       }
     }
 
-    // 6. Real installed-tarball smoke test inside an isolated `node_modules/pi-charset/` (no Pi peers present).
+    // 6. Real installed-tarball smoke test inside an isolated `node_modules/enpin/` (no Pi peers present).
     // Catches Node's ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING and accidental Pi runtime imports before release.
-    const tmpSandbox = fs.mkdtempSync(path.join(os.tmpdir(), "pi-charset-pack-gate-"));
+    const tmpSandbox = fs.mkdtempSync(path.join(os.tmpdir(), "enpin-pack-gate-"));
     try {
       const packArgs = ["pack", "--pack-destination", tmpSandbox, "--json"];
       const packOut = npmCli
@@ -246,10 +246,10 @@ if (!skipPack) {
       const tgzName = JSON.parse(packOut)[0]?.filename;
       if (!tgzName) throw new Error("npm pack returned no filename");
       const tgzPath = path.join(tmpSandbox, tgzName);
-      const installedPkg = path.join(tmpSandbox, "node_modules", "pi-charset");
+      const installedPkg = path.join(tmpSandbox, "node_modules", "enpin");
       fs.mkdirSync(installedPkg, { recursive: true });
       // Run from the sandbox with a bare file name: GNU tar reads "C:\\..." as host:path and tries to connect.
-      execFileSync("tar", ["-xzf", tgzName, "-C", "node_modules/pi-charset", "--strip-components=1"], { cwd: tmpSandbox, windowsHide: true });
+      execFileSync("tar", ["-xzf", tgzName, "-C", "node_modules/enpin", "--strip-components=1"], { cwd: tmpSandbox, windowsHide: true });
 
       // Copy ONLY declared direct runtime dependencies (and their transitive deps) — ZERO Pi peer packages.
       const runtimeDeps = new Set();
@@ -264,6 +264,7 @@ if (!skipPack) {
         } catch { /* ignore */ }
       };
       for (const dep of Object.keys(pkg.dependencies ?? {})) collectDeps(dep);
+      if (process.platform === "win32") collectDeps("koffi");
       for (const dep of runtimeDeps) {
         const srcDep = path.join(root, "node_modules", dep);
         const dstDep = path.join(tmpSandbox, "node_modules", dep);
@@ -281,13 +282,13 @@ if (!skipPack) {
       const sampleFile = path.join(workDir, "motor.c");
       fs.writeFileSync(sampleFile, gbkBytes);
 
-      const mcpBin = path.join(installedPkg, "tools", "pi-charset-mcp.mjs");
+      const mcpBin = path.join(installedPkg, "tools", "enpin-mcp.mjs");
       const rpcInput = [
         JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "release-gate", version: "1.0" } } }),
         JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
-        JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "charset_read", arguments: { path: "motor.c" } } }),
-        JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "charset_edit", arguments: { path: "motor.c", edits: [{ oldText: "int x = 1;", newText: "int x = 2;" }] } } }),
-        JSON.stringify({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "charset_write", arguments: { path: "new.c", content: "// 电机\nint y = 3;\n" } } }),
+        JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "enpin_read", arguments: { path: "motor.c" } } }),
+        JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "enpin_edit", arguments: { path: "motor.c", edits: [{ oldText: "int x = 1;", newText: "int x = 2;" }] } } }),
+        JSON.stringify({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "enpin_write", arguments: { path: "new.c", content: "// 电机\nint y = 3;\n" } } }),
       ].join("\n") + "\n";
 
       const run = spawnSync(process.execPath, [mcpBin, "--cwd", workDir], {
@@ -303,22 +304,22 @@ if (!skipPack) {
       if (replies.length !== 5) throw new Error(`Expected 5 MCP JSON-RPC responses, got ${replies.length}`);
       if (replies[0].result?.serverInfo?.version !== pkg.version) throw new Error("MCP initialize version mismatch");
       if (!Array.isArray(replies[1].result?.tools) || replies[1].result.tools.length < 7) throw new Error("MCP tools/list incomplete");
-      if (!replies[2].result?.content?.[0]?.text?.includes("电机")) throw new Error("MCP charset_read failed to decode GBK");
+      if (!replies[2].result?.content?.[0]?.text?.includes("电机")) throw new Error("MCP enpin_read failed to decode GBK");
       if (replies[3].result?.isError || replies[4].result?.isError) throw new Error(`MCP write/edit failed: ${JSON.stringify([replies[3], replies[4]])}`);
       const expectedEdited = Buffer.from([
         0x2f, 0x2f, 0x20, 0xb5, 0xe7, 0xbb, 0xfa, 0x0d, 0x0a,
         0x69, 0x6e, 0x74, 0x20, 0x78, 0x20, 0x3d, 0x20, 0x32, 0x3b, 0x0d, 0x0a,
       ]);
       if (!fs.readFileSync(sampleFile).equals(expectedEdited)) {
-        throw new Error("Installed MCP charset_edit did not preserve exact GBK+CRLF bytes");
+        throw new Error("Installed MCP enpin_edit did not preserve exact GBK+CRLF bytes");
       }
-      const cliBin = path.join(installedPkg, "tools", "pi-charset-cli.mjs");
+      const cliBin = path.join(installedPkg, "tools", "enpin-cli.mjs");
       const cliRun = spawnSync(process.execPath, [cliBin, "check", "--json", workDir], { encoding: "utf8", windowsHide: true, timeout: 10000 });
       if (cliRun.status !== 0) {
         throw new Error(`Installed node_modules CLI check failed (${cliRun.status}): ${cliRun.stderr || cliRun.stdout}`);
       }
       const fbRun = spawnSync(process.execPath, [cliBin, "feedback", "list"], {
-        env: { ...process.env, PI_CHARSET_DIAGNOSTICS_DIR: path.join(tmpSandbox, "diag") },
+        env: { ...process.env, ENPIN_DIAGNOSTICS_DIR: path.join(tmpSandbox, "diag") },
         encoding: "utf8",
         windowsHide: true,
         timeout: 10000,
@@ -342,5 +343,5 @@ if (errors.length > 0) {
 }
 
 console.log(
-  `[check-release] OK: pi-charset v${pkg.version} (${mdFiles.length} markdown files verified${skipPack ? ", pack skipped" : ", tarball verified"})`,
+  `[check-release] OK: enpin v${pkg.version} (${mdFiles.length} markdown files verified${skipPack ? ", pack skipped" : ", tarball verified"})`,
 );

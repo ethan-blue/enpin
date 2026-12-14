@@ -20,8 +20,8 @@ import { searchFiles } from "../src/grep-core";
 import { formatLineRanges, sliceLinesBounded } from "../src/read-view";
 import register from "../src/index";
 
-const CLI_BIN = resolve(process.cwd(), "tools", "pi-charset-cli.mjs");
-const MCP_BIN = resolve(process.cwd(), "tools", "pi-charset-mcp.mjs");
+const CLI_BIN = resolve(process.cwd(), "tools", "enpin-cli.mjs");
+const MCP_BIN = resolve(process.cwd(), "tools", "enpin-mcp.mjs");
 const gbk = (s: string) => iconv.encode(s, "GBK");
 
 let dir: string;
@@ -40,7 +40,7 @@ beforeEach(() => {
   clearEncodingNotes();
   clearJournal();
   clearReadBaselines();
-  dir = mkdtempSync(join(tmpdir(), "pi-charset-audit-"));
+  dir = mkdtempSync(join(tmpdir(), "enpin-audit-"));
 });
 
 afterEach(() => {
@@ -49,13 +49,13 @@ afterEach(() => {
 });
 
 describe("P1 · R02: dryRun=true undo & strict boolean validation", () => {
-  it("charset_fix(action='undo', dryRun=true) previews without mutating disk or consuming journal", async () => {
+  it("enpin_fix(action='undo', dryRun=true) previews without mutating disk or consuming journal", async () => {
     const scope = createReadScope();
     const { handleRequest } = createMcpDispatcher(dir, scope);
 
     const w = await handleRequest({
       jsonrpc: "2.0", id: 1, method: "tools/call",
-      params: { name: "charset_write", arguments: { path: "preview.txt", content: "hello\n" } },
+      params: { name: "enpin_write", arguments: { path: "preview.txt", content: "hello\n" } },
     });
     expect((w?.result as { isError?: boolean })?.isError).toBeUndefined();
     expect(existsSync(join(dir, "preview.txt"))).toBe(true);
@@ -64,7 +64,7 @@ describe("P1 · R02: dryRun=true undo & strict boolean validation", () => {
     // Dry-run undo MUST NOT delete preview.txt or consume the journal entry.
     const dry = await handleRequest({
       jsonrpc: "2.0", id: 2, method: "tools/call",
-      params: { name: "charset_fix", arguments: { action: "undo", dryRun: true } },
+      params: { name: "enpin_fix", arguments: { action: "undo", dryRun: true } },
     });
     const dryRes = dry?.result as { isError?: boolean; content: { text: string }[]; structuredContent?: Record<string, unknown> };
     expect(dryRes.isError).toBeUndefined();
@@ -77,7 +77,7 @@ describe("P1 · R02: dryRun=true undo & strict boolean validation", () => {
     // Non-boolean dryRun:"true" MUST be rejected instead of silently treated as false!
     const badBool = await handleRequest({
       jsonrpc: "2.0", id: 3, method: "tools/call",
-      params: { name: "charset_fix", arguments: { action: "undo", dryRun: "true" } },
+      params: { name: "enpin_fix", arguments: { action: "undo", dryRun: "true" } },
     });
     expect((badBool?.result as { isError?: boolean })?.isError).toBe(true);
     expect(existsSync(join(dir, "preview.txt"))).toBe(true);
@@ -85,7 +85,7 @@ describe("P1 · R02: dryRun=true undo & strict boolean validation", () => {
     // Real undo removes preview.txt cleanly.
     const real = await handleRequest({
       jsonrpc: "2.0", id: 4, method: "tools/call",
-      params: { name: "charset_fix", arguments: { action: "undo" } },
+      params: { name: "enpin_fix", arguments: { action: "undo" } },
     });
     expect((real?.result as { isError?: boolean })?.isError).toBeUndefined();
     expect(existsSync(join(dir, "preview.txt"))).toBe(false);
@@ -96,7 +96,7 @@ describe("P1 · R02: dryRun=true undo & strict boolean validation", () => {
 describe("P1 · R03: pre-write NUL guard & Gate 2 before autoCommit", () => {
   it("refuses NUL content before disk mutation and never auto-commits unverified or tampered writes", async () => {
     initGitRepo(dir);
-    writeFileSync(join(dir, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK", autoCommit: true }));
+    writeFileSync(join(dir, ".enpin.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK", autoCommit: true }));
     writeFileSync(join(dir, "ok.c"), gbk("// 初始\r\nint x = 1;\r\n"));
     execFileSync("git", ["add", "-A"], { cwd: dir, windowsHide: true });
     execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: dir, windowsHide: true });
@@ -123,7 +123,7 @@ describe("P1 · R03: pre-write NUL guard & Gate 2 before autoCommit", () => {
 describe("P1 · R04 & R08: literal Git pathspecs, partial-staging protection, and failed-hook index restore", () => {
   it("autoCommit on motor[1].c does not stage or commit motor1.c", async () => {
     initGitRepo(dir);
-    writeFileSync(join(dir, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK", autoCommit: true }));
+    writeFileSync(join(dir, ".enpin.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK", autoCommit: true }));
     writeFileSync(join(dir, "motor[1].c"), gbk("int a = 1;\r\n"));
     writeFileSync(join(dir, "motor1.c"), gbk("int b = 1;\r\n"));
     execFileSync("git", ["add", "-A"], { cwd: dir, windowsHide: true });
@@ -143,7 +143,7 @@ describe("P1 · R04 & R08: literal Git pathspecs, partial-staging protection, an
 
   it("skips autoCommit without clobbering user's partial staging and restores index when pre-commit hook fails", async () => {
     initGitRepo(dir);
-    writeFileSync(join(dir, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "UTF-8", writeEncoding: "UTF-8", autoCommit: true }));
+    writeFileSync(join(dir, ".enpin.json"), JSON.stringify({ sourceEncoding: "UTF-8", writeEncoding: "UTF-8", autoCommit: true }));
     const f = join(dir, "part.txt");
     writeFileSync(f, "a0\nb0\n");
     writeFileSync(join(dir, "other.txt"), "o0\n");
@@ -244,19 +244,19 @@ describe("P1 · R05, R06, R07 & CLI UX: staged blobs, Chinese paths, core.hooksP
 
     const help = spawnSync(process.execPath, [CLI_BIN, "mcp-config", "--help"], { cwd: dir, encoding: "utf8", windowsHide: true });
     expect(help.status).toBe(0);
-    expect(help.stdout).toContain("Usage: pi-charset mcp-config");
+    expect(help.stdout).toContain("Usage: enpin mcp-config");
 
     const cur = spawnSync(process.execPath, [CLI_BIN, "mcp-config", "--client", "cursor", "--local"], { cwd: dir, encoding: "utf8", windowsHide: true });
     expect(cur.status).toBe(0);
     expect(cur.stdout).toContain("mcpServers");
-    expect(cur.stdout).toContain("pi-charset-mcp.mjs");
+    expect(cur.stdout).toContain("enpin-mcp.mjs");
 
     const badEol = spawnSync(process.execPath, [CLI_BIN, "check", "--eol", "BOGUS"], { cwd: dir, encoding: "utf8", windowsHide: true });
     expect(badEol.status).toBe(2);
 
     const doc = spawnSync(process.execPath, [CLI_BIN, "doctor", dir], { cwd: dir, encoding: "utf8", windowsHide: true });
     expect(doc.status).toBe(0);
-    expect(doc.stdout).toContain("pi-charset v");
+    expect(doc.stdout).toContain("enpin v");
   });
 });
 
@@ -283,7 +283,7 @@ describe("P1 · R09: Shell guard bounded parsing on input redirections & process
     expect(nestedHazard?.rule).toBe("python-inline-write");
 
     // shellGuard: "off" short-circuits safely.
-    writeFileSync(join(dir, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GBK", shellGuard: "off" }));
+    writeFileSync(join(dir, ".enpin.json"), JSON.stringify({ sourceEncoding: "GBK", shellGuard: "off" }));
     const offVerdict = await evaluateShellGuard("cat < motor.c", dir);
     expect(offVerdict.action).toBe("allow");
   });
@@ -341,7 +341,7 @@ describe("P1 · R10: apply_patch Move preserves externally modified source file"
 
 describe("P2 · Gate 2 known encoding, output budgets, Pi read outputSchema, grep errors & EUC-KR", () => {
   it("Gate 2 does not false-positive when writing GBK '漏' (c2 a9, valid UTF-8 ©)", async () => {
-    writeFileSync(join(dir, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK", verifyWrite: true }));
+    writeFileSync(join(dir, ".enpin.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK", verifyWrite: true }));
     const p = join(dir, "leak.c");
     const scope = createReadScope();
     const out = await writeFileDetailed(p, "漏", scope);
@@ -364,11 +364,11 @@ describe("P2 · Gate 2 known encoding, output budgets, Pi read outputSchema, gre
     expect(Buffer.byteLength(rng.text, "utf8")).toBeLessThan(1024);
 
     const { handleRequest } = createMcpDispatcher(dir);
-    const r1 = await handleRequest({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "charset_read", arguments: { path: "giant.txt" } } });
+    const r1 = await handleRequest({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "enpin_read", arguments: { path: "giant.txt" } } });
     const t1 = (r1?.result as { content: { text: string }[] }).content[0].text;
     expect(Buffer.byteLength(t1, "utf8")).toBeLessThan(1024);
 
-    const r2 = await handleRequest({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "charset_read", arguments: { path: "giant.txt", ranges: [[1, 1]] } } });
+    const r2 = await handleRequest({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "enpin_read", arguments: { path: "giant.txt", ranges: [[1, 1]] } } });
     const t2 = (r2?.result as { content: { text: string }[] }).content[0].text;
     expect(Buffer.byteLength(t2, "utf8")).toBeLessThan(1024);
   });
@@ -418,7 +418,7 @@ describe("P2 · Gate 2 known encoding, output budgets, Pi read outputSchema, gre
     const { handleRequest } = createMcpDispatcher(dir);
     const mcpBad = await handleRequest({
       jsonrpc: "2.0", id: 1, method: "tools/call",
-      params: { name: "charset_grep", arguments: { pattern: "[" } },
+      params: { name: "enpin_grep", arguments: { pattern: "[" } },
     });
     expect((mcpBad?.result as { isError?: boolean })?.isError).toBe(true);
   });
@@ -435,7 +435,7 @@ describe("P2 & Batch 3 · MCP JSON-RPC resilience, EOF drain, schema alignment, 
       "{}",
       "[]",
       JSON.stringify([123, { jsonrpc: "2.0", id: 10, method: "ping" }]),
-      JSON.stringify({ jsonrpc: "2.0", id: 11, method: "tools/call", params: { name: "charset_read", arguments: { path: "medium.txt" } } }),
+      JSON.stringify({ jsonrpc: "2.0", id: 11, method: "tools/call", params: { name: "enpin_read", arguments: { path: "medium.txt" } } }),
     ].join("\n") + "\n";
 
     const proc = spawnSync(process.execPath, [MCP_BIN, "--cwd", dir], {
@@ -469,7 +469,7 @@ describe("P2 & Batch 3 · MCP JSON-RPC resilience, EOF drain, schema alignment, 
     // Agent A reads shared.c -> obtains version V1.
     const readA = await handleRequest({
       jsonrpc: "2.0", id: 1, method: "tools/call",
-      params: { name: "charset_read", arguments: { file_path: "shared.c" } },
+      params: { name: "enpin_read", arguments: { file_path: "shared.c" } },
     });
     const v1 = (readA?.result as { structuredContent: { version: string } }).structuredContent.version;
     expect(v1).toMatch(/^[0-9a-f]{40}$/);
@@ -477,12 +477,12 @@ describe("P2 & Batch 3 · MCP JSON-RPC resilience, EOF drain, schema alignment, 
     // Agent B reads and edits shared.c on the SAME shared scope -> disk moves to V2 (and shared scope refreshes to V2!).
     await handleRequest({
       jsonrpc: "2.0", id: 2, method: "tools/call",
-      params: { name: "charset_read", arguments: { path: "shared.c" } },
+      params: { name: "enpin_read", arguments: { path: "shared.c" } },
     });
     const editB = await handleRequest({
       jsonrpc: "2.0", id: 3, method: "tools/call",
       params: {
-        name: "charset_edit",
+        name: "enpin_edit",
         arguments: { path: "shared.c", expectedVersion: v1, edits: [{ oldText: "int v = 1;", newText: "int v = 2;" }] },
       },
     });
@@ -500,7 +500,7 @@ describe("P2 & Batch 3 · MCP JSON-RPC resilience, EOF drain, schema alignment, 
     const staleWriteA = await handleRequest({
       jsonrpc: "2.0", id: 4, method: "tools/call",
       params: {
-        name: "charset_write",
+        name: "enpin_write",
         arguments: { path: "shared.c", expectedVersion: v1, content: "int v = 999; // 覆盖失败\n" },
       },
     });
@@ -511,7 +511,7 @@ describe("P2 & Batch 3 · MCP JSON-RPC resilience, EOF drain, schema alignment, 
     const staleEditA = await handleRequest({
       jsonrpc: "2.0", id: 5, method: "tools/call",
       params: {
-        name: "charset_edit",
+        name: "enpin_edit",
         arguments: { path: "shared.c", expectedVersion: v1, wholeFile: "int v = 888;\n" },
       },
     });
@@ -520,7 +520,7 @@ describe("P2 & Batch 3 · MCP JSON-RPC resilience, EOF drain, schema alignment, 
     expect(readFileSync(shared).equals(gbk("int v = 2; // 这是一个用于多智能体并发测试的共享文件\r\n"))).toBe(true);
 
     // MCP schemas declare file_path, expectedVersion, and explicit hashlines item properties.
-    const editSchema = MCP_TOOLS.find((t) => t.name === "charset_edit")!.inputSchema;
+    const editSchema = MCP_TOOLS.find((t) => t.name === "enpin_edit")!.inputSchema;
     expect(editSchema.properties).toHaveProperty("file_path");
     expect(editSchema.properties).toHaveProperty("expectedVersion");
     expect(editSchema.properties.hashlines.items.properties).toHaveProperty("op");

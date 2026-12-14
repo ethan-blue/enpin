@@ -75,7 +75,7 @@ describe("cross-family classification", () => {
   });
 
   it("lets a declared encoding override the ambiguity", async () => {
-    writeFileSync(join(dir, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "Big5" }));
+    writeFileSync(join(dir, ".enpin.json"), JSON.stringify({ sourceEncoding: "Big5" }));
     const file = join(dir, "symbols.txt");
     const bytes = iconv.encode("！？「」\r\n", "Big5");
     writeFileSync(file, bytes);

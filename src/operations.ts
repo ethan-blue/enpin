@@ -3,7 +3,7 @@
 // - Write: single pre-write disk read -> write plan & Gate 3 -> Gate 1 (unmappable code points) -> line-ending & BOM restoration
 //          -> pre-write round-trip check -> SHA-1 baseline conflict check -> atomic replace -> Gate 2 (post-write read-back).
 import { readFile, mkdir, access, rename, unlink, open, stat, lstat, realpath } from "node:fs/promises";
-import { constants, realpathSync, type Stats } from "node:fs";
+import { constants, realpathSync, type BigIntStats, type Stats } from "node:fs";
 import * as path from "node:path";
 import { randomBytes, createHash } from "node:crypto";
 import { isUtf8 } from "node:buffer";
@@ -17,7 +17,7 @@ export interface WriteOperations {
   writeFile: (absolutePath: string, content: string) => Promise<void>;
   mkdir: (dir: string) => Promise<void>;
 }
-import { clearConfigCache, configGeneration, CONFIG_FILENAME, invalidateSiblingInference, resolveLocale, type LocaleMode, type ResolvedConfig } from "./config";
+import { clearConfigCache, configGeneration, CONFIG_FILENAME, findNearestConfig, invalidateSiblingInference, resolveFileRule, resolveLocale, type LocaleMode, type ResolvedConfig } from "./config";
 import { effectiveRuleFor, resolveReadPlan, resolveWritePlan, type WritePlan } from "./resolve";
 import { normalizePathKey } from "./path-key";
 import {
@@ -45,6 +45,7 @@ import {
 import iconv from "iconv-lite";
 import { planEdits, type EditReplacement, type PlannedText } from "./edit/plan";
 import { EditError } from "./edit/diagnostics";
+import { requirePlainStreams } from "./windows-streams";
 import { CharsetFault } from "./faults";
 import { canonicalLockPath, withCooperativeFileLocks } from "./file-lock";
 import { pushEncodingNote } from "./notify";
@@ -152,11 +153,14 @@ export interface ReadFileMeta {
   readonly lineEnding: LineEndingKind;
   readonly transcoded: boolean;
   readonly bytesOnDisk: number;
+  /** Same resolved policy as the decoded response; never rediscovered after rendering. */
+  readonly hashlines?: boolean;
 }
 
 interface DecodedReadEntry {
   readonly stamp: FileStamp;
   readonly configGen: number;
+  readonly fromRead?: true;
   readonly raw: Buffer;
   readonly utf8Buf: Buffer;
   readonly rawSha1: string;
@@ -234,6 +238,12 @@ function stashDecodedRead(cacheKey: string, entry: DecodedReadEntry): void {
   decodedReadCacheBytes += size;
 }
 
+function reusableDecodedRead(cacheKey: string): DecodedReadEntry | undefined {
+  const entry = decodedReadCache.get(cacheKey);
+  // An adaptive ASCII read still needs to infer the policy from live sibling files.
+  return entry?.rule.adaptive && entry.verdict.kind === "ascii" ? undefined : entry;
+}
+
 function isFreshCacheHit(entry: DecodedReadEntry | undefined, curStamp: FileStamp | null, curGen: number): entry is DecodedReadEntry {
   return (
     entry !== undefined &&
@@ -249,17 +259,17 @@ function mixedLineEndingError(absPath: string, locale?: LocaleMode, suggested?: 
   const msg =
     resolveLocale(locale) === "en"
       ? `[MIXED_EOL; not_applied] Refused to write ${absPath}: file contains mixed CRLF and LF line endings. ` +
-        `Run /charset fix ${absPath} (or /charset-normalize-eol ${absPath} --to ${rec}) before editing.`
+        `Run /enpin fix ${absPath} (or /enpin-normalize-eol ${absPath} --to ${rec}) before editing.`
       : `[MIXED_EOL; not_applied] 拒写 ${absPath}：文件同时包含 CRLF 与 LF（混合换行）。` +
         `直接写入会将全文行尾统一，已拒绝修改；文件仍可正常读取。` +
-        `请先执行 /charset fix（或 /charset-normalize-eol ${absPath} --to ${rec}）一键统一为多数行尾后再修改。`;
+        `请先执行 /enpin fix（或 /enpin-normalize-eol ${absPath} --to ${rec}）一键统一为多数行尾后再修改。`;
   return new CharsetFault(msg, {
     code: "MIXED_EOL",
     category: "policy",
     phase: "validate",
     outcome: "not_applied",
     retryable: false,
-    actionHint: `Normalize line endings first via charset_fix(action='normalize_eol', to='${(suggested ?? "LF").toUpperCase()}').`,
+    actionHint: `Normalize line endings first via enpin_fix(action='normalize_eol', to='${(suggested ?? "LF").toUpperCase()}').`,
     eol: "MIXED",
   });
 }
@@ -273,17 +283,15 @@ async function readAsUtf8Buffer(
   },
 ): Promise<Buffer> {
   const cacheKey = normalizePathKey(path.resolve(absPath));
+  const cached = reusableDecodedRead(cacheKey);
+  const [curStamp, found] = await Promise.all([
+    stat(absPath, { bigint: true }).then((st) => st.isFile() ? stampFromStat(st) : null, () => null),
+    // An external config edit cannot increment the generation until it is observed.
+    cached ? findNearestConfig(path.dirname(absPath)) : null,
+  ]);
   const curGen = configGeneration();
-  let curStamp: FileStamp | null = null;
-  try {
-    const st = await stat(absPath, { bigint: true });
-    if (st.isFile()) curStamp = stampFromStat(st);
-  } catch {
-    curStamp = null;
-  }
-
-  const cached = curStamp ? decodedReadCache.get(cacheKey) : undefined;
-  if (isFreshCacheHit(cached, curStamp, curGen)) {
+  if (isFreshCacheHit(cached, curStamp, curGen) &&
+      (found ? sameResolvedRule(cached.rule, resolveFileRule(absPath, found)) : cached.rule.adaptive === true)) {
     const notify = opts?.notify ?? ((note: string) => pushEncodingNote(absPath, note));
     for (const warning of cached.warnings) notify(warning);
     if (cached.note) notify(cached.note);
@@ -318,12 +326,14 @@ async function readAsUtf8Buffer(
         lineEnding: detectLineEndingKind(raw, plan.verdict.encoding),
         transcoded: plan.transcoded,
         bytesOnDisk: raw.length,
+        hashlines: plan.rule.hashlines,
       };
-      if (curStamp && curStamp.size === raw.length && (!plan.rule.adaptive || plan.verdict.kind !== "ascii")) {
+      if (curStamp && curStamp.size === raw.length) {
         const memBytes = raw === utf8Buf ? raw.length : raw.length + utf8Buf.length;
         stashDecodedRead(cacheKey, {
           stamp: curStamp,
           configGen: configGeneration(),
+          fromRead: true,
           raw,
           utf8Buf,
           rawSha1,
@@ -393,11 +403,11 @@ const symlinkError = (absPath: string, locale?: LocaleMode): CharsetFault =>
   );
 
 /** Read the target file once prior to writing (returns null if the file does not exist yet). Rejects symlinks. */
-async function readExistingOrNull(absPath: string): Promise<Buffer | null> {
+async function readExistingOrNull(absPath: string, checkedStat?: BigIntStats): Promise<Buffer | null> {
   try {
-    const lst = await lstat(absPath);
+    const lst = checkedStat ?? await lstat(absPath);
     if (lst.isSymbolicLink()) throw symlinkError(absPath);
-    if (lst.isFile() && lst.nlink > 1) throw hardLinkError(absPath, lst.nlink);
+    if (lst.isFile() && lst.nlink > 1) throw hardLinkError(absPath, Number(lst.nlink));
     if (!lst.isFile()) return null;
     return await readFile(absPath);
   } catch (e) {
@@ -787,7 +797,7 @@ async function writeEncodedLocked(
           phase: "validate",
           outcome: "not_applied",
           retryable: true,
-          actionHint: "Re-read using charset_read, then retry with the latest version.",
+          actionHint: "Re-read using enpin_read, then retry with the latest version.",
           fileBytes: prevRaw?.length,
         },
       );
@@ -808,7 +818,7 @@ async function writeEncodedLocked(
       phase: "detect",
       outcome: "not_applied",
       retryable: false,
-      actionHint: "Inspect the file with charset_check and resolve or declare its encoding before writing.",
+      actionHint: "Inspect the file with enpin_check and resolve or declare its encoding before writing.",
       encoding: plan.verdict?.encoding,
       fileBytes: prevRaw?.length,
     });
@@ -848,7 +858,7 @@ async function writeEncodedLocked(
             phase: "validate",
             outcome: "not_applied",
             retryable: true,
-            actionHint: "Re-read using charset_read, then rebuild the write.",
+            actionHint: "Re-read using enpin_read, then rebuild the write.",
             fileBytes: prevRaw.length,
           },
         );
@@ -910,7 +920,7 @@ async function writeEncodedLocked(
           phase: "validate",
           outcome: "not_applied",
           retryable: true,
-          actionHint: "Re-read using charset_read before retrying.",
+          actionHint: "Re-read using enpin_read before retrying.",
         },
       );
     }
@@ -1037,12 +1047,12 @@ export async function prepareNewFileWrite(absPath: string, utf8content: string) 
   return { plan, g1, ...encoded };
 }
 
-/** Invalidate every path-scoped cache (classify, decoded-read, sibling inference, and config if .pi-charset.json changed). */
+/** Invalidate every path-scoped cache (classify, decoded-read, sibling inference, and config if .enpin.json changed). */
 export function invalidatePathCaches(absPath: string): void {
   invalidateClassifyCache(absPath);
   invalidateDecodedReadCache(absPath);
   invalidateSiblingInference(path.dirname(absPath));
-  if (path.basename(absPath) === CONFIG_FILENAME) {
+  if ([CONFIG_FILENAME, ".pi-charset.json"].includes(path.basename(absPath))) {
     clearConfigCache();
   }
 }
@@ -1057,6 +1067,8 @@ async function warmCacheAfterWrite(
   bomLen: number,
   rule: ResolvedConfig,
   verdict: Verdict,
+  version: string,
+  eol: ReturnType<typeof detectLineEndingKind>,
 ): Promise<void> {
   if (raw.length > MAX_SINGLE_READ_CACHE_BYTES || rule.adaptive) return;
   try {
@@ -1069,13 +1081,13 @@ async function warmCacheAfterWrite(
       configGen: configGeneration(),
       raw,
       utf8Buf,
-      rawSha1: sha1(raw),
+      rawSha1: version,
       key,
       meta: {
         encoding,
         kind: verdict.kind,
         bom: bomLen > 0,
-        lineEnding: detectLineEndingKind(raw, encoding),
+        lineEnding: eol,
         transcoded: encoding.toUpperCase() !== "UTF-8",
         bytesOnDisk: raw.length,
       },
@@ -1096,6 +1108,12 @@ export function afterWrite(
   epoch: number,
   callerId?: string,
 ): void {
+  updateWriteBaseline(absPath, written, scope, key, epoch, callerId);
+}
+
+function updateWriteBaseline(
+  absPath: string, written: Buffer | string | null, scope: ReadScope, key: string, epoch: number, callerId?: string,
+): void {
   invalidatePathCaches(absPath);
   if (scope.epoch === epoch) {
     const normCaller = normalizeCallerId(callerId);
@@ -1103,7 +1121,7 @@ export function afterWrite(
       scope.baselines.delete(key);
       if (normCaller) scope.callerBaselines?.get(normCaller)?.delete(key);
     } else {
-      const hash = sha1(written);
+      const hash = typeof written === "string" ? written : sha1(written);
       recordBaseline(scope, key, hash);
       if (normCaller) recordCallerBaseline(scope, normCaller, key, hash);
     }
@@ -1164,13 +1182,16 @@ export interface AtomicReplaceOptions {
   readonly preflightMode?: number;
   /** Synchronous invariant check invoked immediately before each rename submission (including retries) with zero intervening awaits. */
   readonly beforeRenameSync?: () => void;
+  /** Optional observation of the renamed file; still requires live destination verification. */
+  readonly renamedStageIdentity?: { value?: FileIdentity };
 }
 
 export async function atomicReplace(
   absPath: string,
   bytes: Buffer,
   expectedPrevRaw?: Buffer | null,
-  beforeRename?: () => Promise<void>,
+  // A guard may return a fresh lstat of absPath from this attempt for the ensuing byte check.
+  beforeRename?: () => Promise<void | BigIntStats>,
   signal?: AbortSignal,
   renameFile = rename,
   openTemp = open,
@@ -1212,7 +1233,7 @@ export async function atomicReplace(
     }
   }
 
-  const tmp = `${absPath}.${randomBytes(6).toString("hex")}.pi-charset.tmp`;
+  const tmp = `${absPath}.${randomBytes(6).toString("hex")}.enpin.tmp`;
   const openMode = existingMode !== undefined ? existingMode & 0o777 : undefined;
   // Exclusive creation avoids following an unexpected existing temporary path.
   let fh: Awaited<ReturnType<typeof open>>;
@@ -1221,14 +1242,26 @@ export async function atomicReplace(
   } catch (error) {
     throw temporaryWriteFailure(error, !!beforeRename);
   }
+  // Remember the identity while the exclusive handle still refers to the file we made.
+  // This proof is for cleanup only; inability to stat it does not change replacement behavior.
+  let stagedIdentity: import("node:fs").BigIntStats | undefined;
+  let leaveStageAlone = false;
+  const ownsStageName = async () => {
+    if (!stagedIdentity || stagedIdentity.ino === 0n) return false;
+    const staged = stagedIdentity;
+    const current = await lstat(tmp, { bigint: true }).catch(() => null);
+    return current?.isFile() && !current.isSymbolicLink() && current.nlink === 1n &&
+      current.dev === staged.dev && current.ino === staged.ino && current.birthtimeNs === staged.birthtimeNs;
+  };
   try {
     try {
       try {
+        stagedIdentity = await fh.stat({ bigint: true }).catch(() => undefined);
         await fh.writeFile(bytes);
         if (existingMode !== undefined) await fh.chmod(existingMode & 0o7777);
         // Temporary data sync stays enabled by default; the env flag is reserved exclusively for isolated
         // benchmark subprocesses measuring sync cost (`test/perf/compare-write.mjs --experimental-skip-temp-sync`).
-        if (process.env.PI_CHARSET_EXPERIMENTAL_SKIP_TEMP_SYNC !== "1") {
+        if ((process.env.ENPIN_EXPERIMENTAL_SKIP_TEMP_SYNC ?? process.env.PI_CHARSET_EXPERIMENTAL_SKIP_TEMP_SYNC) !== "1") {
           await fh.sync();
         }
       } finally {
@@ -1240,13 +1273,13 @@ export async function atomicReplace(
 
     for (let i = 0; ; i++) {
       // Recheck on every attempt, including after a Windows lock retry.
-      const testPauseMs = Number(process.env.PI_CHARSET_TEST_PAUSE_BEFORE_RENAME_MS);
+      const testPauseMs = Number((process.env.ENPIN_TEST_PAUSE_BEFORE_RENAME_MS ?? process.env.PI_CHARSET_TEST_PAUSE_BEFORE_RENAME_MS));
       if (i === 0 && Number.isFinite(testPauseMs) && testPauseMs > 0) {
         await sleep(Math.min(testPauseMs, 5000));
       }
-      await beforeRename?.();
+      const checkedStat = await beforeRename?.();
       if (expectedPrevRaw !== undefined) {
-        const current = await readExistingOrNull(absPath);
+        const current = await readExistingOrNull(absPath, checkedStat || undefined);
         const mismatch = expectedPrevRaw === null
           ? current !== null
           : current === null || !current.equals(expectedPrevRaw);
@@ -1265,18 +1298,50 @@ export async function atomicReplace(
       // Synchronous final check immediately before submitting rename (zero intervening awaits).
       checkEditAbort(signal);
       opts?.beforeRenameSync?.();
+      if (process.platform === "win32") {
+        if (existingMode !== undefined || expectedPrevRaw != null) requirePlainStreams(absPath);
+        try {
+          requirePlainStreams(tmp);
+        } catch (error) {
+          leaveStageAlone = true;
+          throw error;
+        }
+      }
       try {
+        leaveStageAlone = true;
         await renameFile(tmp, absPath);
+        if (stagedIdentity && stagedIdentity.ino !== 0n && opts?.renamedStageIdentity) {
+          opts.renamedStageIdentity.value = { dev: stagedIdentity.dev, ino: stagedIdentity.ino };
+        }
         return;
       } catch (e) {
-        if (i >= RENAME_RETRY_MS.length - 1 || !isTransientLockError(e)) throw e;
+        const blocked = isTransientLockError(e);
+        // For the native filesystem operation, the known lock/share errors can be
+        // cleaned up if the original staged identity is still present. Unknown
+        // results and injected providers are deliberately not assumed to be safe.
+        if (renameFile === rename && blocked) leaveStageAlone = false;
+        if (i >= RENAME_RETRY_MS.length - 1 || !blocked) throw e;
         // Keep the already-written temporary file rather than rewriting it.
         await sleep(RENAME_RETRY_MS[i + 1]);
+        if (!(await ownsStageName())) {
+          leaveStageAlone = true;
+          throw e;
+        }
       }
     }
   } finally {
-    // Covers write/chmod/fsync/close failures as well as recheck/rename failures.
-    await unlink(tmp).catch(() => undefined);
+    // A successful rename consumed the source name; any new occupant is not ours.
+    // Do not touch the name after success or ambiguous submission. In cleanup
+    // cases Node does not support conditional unlink by file handle. Checking
+    // ownership narrows, but cannot remove, the race with external changes.
+    if (!leaveStageAlone && await ownsStageName()) {
+      try {
+        if (process.platform === "win32") requirePlainStreams(tmp);
+        await unlink(tmp);
+      } catch {
+        // Preserve the original failure and leave unverified staging data alone.
+      }
+    }
   }
 }
 
@@ -1325,6 +1390,7 @@ export async function assertSafeRegularFileForDelete(
   if (!actual || !actual.equals(expectedBytes)) {
     throw new EditError("STALE_PLAN", `Target file bytes changed externally before delete: ${absPath}`);
   }
+  requirePlainStreams(absPath);
 }
 
 export interface FileSnapshot {
@@ -1339,6 +1405,7 @@ export interface FileSnapshot {
   readonly rule: ResolvedConfig;
   readonly identity: FileIdentity;
   readonly verdict: Verdict;
+  readonly piObservedPath?: string;
   readonly explicitVersion?: boolean;
   readonly callerId?: string;
 }
@@ -1360,11 +1427,55 @@ function decodeExact(bytes: Buffer, encoding: string): string {
   return iconv.decode(bytes, encoding, { stripBOM: false });
 }
 
-export async function loadSnapshot(
+export function loadSnapshot(
   absPath: string,
   scope: ReadScope,
   expectedVersion?: string,
   callerId?: string,
+  freshSnapshot = false,
+): Promise<FileSnapshot> {
+  return loadEditSnapshot(absPath, scope, expectedVersion, callerId, freshSnapshot);
+}
+
+/** Capture the cache entry selected by Pi's session-local read baseline before queueing. */
+export function capturePiEditSnapshot(absPath: string, scope: ReadScope): (() => Promise<FileSnapshot>) | undefined {
+  const cacheKey = normalizePathKey(path.resolve(absPath));
+  const entry = decodedReadCache.get(cacheKey);
+  if (!entry?.fromRead || entry.key !== cacheKey || entry.configGen !== configGeneration() ||
+      lookupObservedBaseline(scope, entry.key) !== entry.rawSha1) return undefined;
+  const { stamp, rawSha1, configGen } = entry;
+  const epoch = scope.epoch;
+
+  // A queued edit holds only the receipt. Eviction sends it through the fresh path.
+  return () => {
+    assertSessionEpoch(scope, epoch);
+    const candidate = decodedReadCache.get(cacheKey);
+    if (configGeneration() !== configGen) {
+      throw new EditError("STALE_PLAN", "Encoding configuration changed while the edit was queued.");
+    }
+    if (lookupObservedBaseline(scope, cacheKey) !== rawSha1) {
+      throw new EditError("STALE_READ", "Observed source version changed while the edit was queued.");
+    }
+    if (candidate?.stamp !== stamp) {
+      return loadSnapshot(absPath, scope, undefined, undefined, true).then((snapshot) => {
+        if (snapshot.key !== cacheKey || !sameIdentity(stamp, snapshot.identity) || configGeneration() !== configGen) {
+          throw new EditError("STALE_PLAN", "Target or configuration changed after snapshot eviction.");
+        }
+        if (snapshot.version !== rawSha1) throw new EditError("STALE_READ", "Source changed after snapshot eviction.");
+        return snapshot;
+      });
+    }
+    return loadEditSnapshot(absPath, scope, undefined, undefined, true, candidate);
+  };
+}
+
+async function loadEditSnapshot(
+  absPath: string,
+  scope: ReadScope,
+  expectedVersion: string | undefined,
+  callerId: string | undefined,
+  freshSnapshot: boolean,
+  observedRead?: DecodedReadEntry,
 ): Promise<FileSnapshot> {
   const normCaller = normalizeCallerId(callerId);
   const resolved = await canonicalTarget(absPath);
@@ -1386,15 +1497,25 @@ export async function loadSnapshot(
     await access(resolved, constants.R_OK | constants.W_OK);
     const curStamp = stampFromStat(initial);
     const curGen = configGeneration();
-    const candidate = decodedReadCache.get(key) ?? decodedReadCache.get(normalizePathKey(path.resolve(absPath)));
+    if (observedRead && (observedRead.key !== key || !sameIdentity(observedRead.stamp, initial))) {
+      throw new EditError("STALE_PLAN", "Target path or file identity changed after the read.");
+    }
+    // Reviewed MCP output and Pi edits without a matching receipt use a fresh source.
+    const candidate = observedRead ?? (freshSnapshot ? undefined
+      : reusableDecodedRead(key) ?? reusableDecodedRead(normalizePathKey(path.resolve(absPath))));
+    const fromPiRead = observedRead !== undefined && resolved === path.resolve(absPath) &&
+      observedRead.configGen === curGen && observedRead.stamp.ino !== 0n && sameFileStamp(observedRead.stamp, curStamp);
+    // The read API also exposes buffers. Take ownership and check the digest before planning.
+    const observedRaw = fromPiRead ? Buffer.from(observedRead.raw) : undefined;
     if (
-      isFreshCacheHit(candidate, curStamp, curGen) &&
+      candidate &&
+      (observedRead ? observedRaw && sha1(observedRaw) === candidate.rawSha1 : isFreshCacheHit(candidate, curStamp, curGen)) &&
       candidate.verdict.kind !== "binary" &&
       candidate.verdict.kind !== "unknown" &&
-      !detectSupportedImageMimeType(candidate.raw)
+      !detectSupportedImageMimeType(observedRaw ?? candidate.raw)
     ) {
       cachedHit = candidate;
-      raw = candidate.raw;
+      raw = observedRaw ?? candidate.raw;
       identity = { dev: initial.dev, ino: initial.ino };
     } else {
       const fh = await open(resolved, "r");
@@ -1436,10 +1557,15 @@ export async function loadSnapshot(
   }
   let plan: { encoding: string; verdict: Verdict; rule: ResolvedConfig; note: string | null };
   if (cachedHit) {
-    // Re-resolve rule against canonical `resolved` (in-memory cache hit) so Windows 8.3 short names
-    // never cause configDir mismatches during commitPlanLocked's sameResolvedRule check.
-    const canonicalRule = await effectiveRuleFor(resolved, raw, false);
-    if (canonicalRule.force === cachedHit.rule.force && canonicalRule.sourceEncoding === cachedHit.rule.sourceEncoding) {
+    const fromPiRead = cachedHit === observedRead;
+    const canonicalRule = await effectiveRuleFor(resolved, raw, fromPiRead);
+    // The shared cache can match aliases such as Windows 8.3 names.
+    const cachedRule = fromPiRead ? cachedHit.rule : { ...cachedHit.rule, configDir: canonicalRule.configDir };
+    const sameRule = sameResolvedRule(cachedRule, canonicalRule);
+    if (fromPiRead && (cachedHit.configGen !== configGeneration() || !sameRule)) {
+      throw new EditError("STALE_PLAN", "Encoding configuration changed after the read.");
+    }
+    if (sameRule) {
       plan = { encoding: cachedHit.meta.encoding, verdict: cachedHit.verdict, rule: canonicalRule, note: cachedHit.note };
     } else {
       cachedHit = undefined;
@@ -1449,17 +1575,21 @@ export async function loadSnapshot(
     plan = await resolveReadPlan(resolved, raw, true);
   }
   // Capture the config generation corresponding to the resolved plan so commitPlanLocked
-  // detects any subsequent config reload or external .pi-charset.json change.
+  // detects any subsequent config reload or external .enpin.json change.
   const generation = configGeneration();
   if (plan.verdict.kind === "binary" || plan.verdict.kind === "unknown" || detectSupportedImageMimeType(raw)) {
     throw new EditError("UNSUPPORTED_FILE", plan.note ?? `File encoding is not known text: ${absPath}`);
   }
-  // ASCII is compatible with several encodings; choose the scope's write policy only when the existing bytes agree.
-  const encoding = plan.verdict.kind === "ascii"
-    ? normalizeEncoding(plan.rule.writeEncoding || plan.rule.sourceEncoding) : plan.verdict.encoding;
+  // The read classifier calls an empty file UTF-8, but there are no source bytes to preserve.
+  // Use an explicitly forced GB encoding for the first content, only for zero bytes.
+  const declaredEmptyTarget = raw.length === 0 && plan.rule.force
+    ? normalizeEncoding(plan.rule.writeEncoding || plan.rule.sourceEncoding) : null;
+  const emptyGbTarget = declaredEmptyTarget && isGBEncoding(declaredEmptyTarget) ? declaredEmptyTarget : null;
+  const encoding = emptyGbTarget ?? (plan.verdict.kind === "ascii"
+    ? normalizeEncoding(plan.rule.writeEncoding || plan.rule.sourceEncoding) : plan.verdict.encoding);
   const bomLength = leadingBomLength(raw, encoding);
   const body = bomLength ? raw.subarray(bomLength) : raw;
-  const text = cachedHit && cachedHit.meta.encoding === encoding && cachedHit.rule.readStrategy !== "config"
+  const text = cachedHit && cachedHit !== observedRead && cachedHit.meta.encoding === encoding && cachedHit.rule.readStrategy !== "config"
     ? (bomLength > 0 && cachedHit.utf8Buf.length >= 3 && cachedHit.utf8Buf[0] === 0xef && cachedHit.utf8Buf[1] === 0xbb && cachedHit.utf8Buf[2] === 0xbf
         ? cachedHit.utf8Buf.toString("utf8", 3)
         : cachedHit.utf8Buf.toString("utf8"))
@@ -1475,7 +1605,7 @@ export async function loadSnapshot(
   if (!provenByClassifier && (!isWellFormed(text) || plan.verdict.hasFffd || !encodeExact(text, encoding).equals(body))) {
     throw new EditError("UNSUPPORTED_FILE", `Original bytes do not round-trip as ${encoding}: ${absPath}`);
   }
-  if (plan.encoding !== encoding && !(plan.verdict.kind === "ascii" && text === raw.toString("utf8"))) {
+  if (plan.encoding !== encoding && !emptyGbTarget && !(plan.verdict.kind === "ascii" && text === raw.toString("utf8"))) {
     throw new EditError("UNSUPPORTED_FILE", `Read encoding ${plan.encoding} conflicts with source encoding ${encoding}: ${absPath}`);
   }
   return {
@@ -1490,6 +1620,7 @@ export async function loadSnapshot(
     rule: plan.rule,
     verdict: plan.verdict,
     identity,
+    ...(cachedHit && cachedHit === observedRead ? { piObservedPath: absPath } : {}),
     ...(expectedVersion !== undefined ? { explicitVersion: true } : {}),
     ...(normCaller ? { callerId: normCaller } : {}),
   };
@@ -1510,8 +1641,9 @@ export async function prepareEditWithPlan(
   scope: ReadScope,
   expectedVersion?: string,
   callerId?: string,
+  freshSnapshot = false,
 ) {
-  const snapshot = await loadSnapshot(absPath, scope, expectedVersion, callerId);
+  const snapshot = await loadSnapshot(absPath, scope, expectedVersion, callerId, freshSnapshot);
   return prepareEditOutput(snapshot, planner(snapshot.text));
 }
 
@@ -1547,6 +1679,7 @@ function sameResolvedRule(a: ResolvedConfig, b: ResolvedConfig): boolean {
     a.matchedPattern === b.matchedPattern &&
     a.autoCommit === b.autoCommit &&
     a.hashlines === b.hashlines &&
+    a.locale === b.locale &&
     a.adaptive === b.adaptive &&
     sameStringArray(a.autoCandidates, b.autoCandidates) &&
     sameStringArray(a.warnings, b.warnings)
@@ -1626,8 +1759,152 @@ export function prepareEditOutput(snapshot: FileSnapshot, plan: PlannedText) {
 
 export type PreparedEdit = Awaited<ReturnType<typeof prepareEdit>>;
 
+export function plannedEditVersion(prepared: PreparedEdit): string {
+  return prepared.plan.changed ? sha1(prepared.bytes) : prepared.snapshot.version;
+}
+
 export function checkEditAbort(signal?: AbortSignal): void {
   if (signal?.aborted) throw new EditError("CANCELLED", "Operation cancelled before replacement.");
+}
+
+function assertCurrentEditContext(s: FileSnapshot, scope: ReadScope, epoch: number): void {
+  if (scope.epoch !== epoch || s.generation !== configGeneration()) {
+    throw new EditError("STALE_PLAN", "Session or encoding configuration changed during edit.");
+  }
+}
+
+async function validatePreparedEditEnvironment(s: FileSnapshot, scope: ReadScope, epoch: number, signal?: AbortSignal) {
+  const abs = s.absPath;
+  checkEditAbort(signal);
+  assertCurrentEditContext(s, scope, epoch);
+  const [currentRule, currentPath] = await Promise.all([
+    effectiveRuleFor(abs, s.raw, true),
+    s.piObservedPath ? canonicalTarget(s.piObservedPath) : abs,
+  ]);
+  if (s.piObservedPath && normalizePathKey(currentPath) !== s.key) {
+    throw new EditError("STALE_PLAN", "Target canonical path changed.");
+  }
+  // Check the destination after policy I/O so the replacement can reuse this stat immediately before reading its bytes.
+  const current = await lstat(abs, { bigint: true }).catch(() => null);
+  if (!current || !sameIdentity(s.identity, current)) throw new EditError("STALE_PLAN", "Target file identity changed.");
+  assertEditableFile(
+    {
+      isFile: () => current.isFile(),
+      isSymbolicLink: () => current.isSymbolicLink(),
+      nlink: Number(current.nlink),
+      mode: Number(current.mode),
+    } as Stats,
+    abs,
+  );
+  if (!sameResolvedRule(currentRule, s.rule)) {
+    throw new EditError("STALE_PLAN", "Encoding configuration changed during edit.");
+  }
+  assertCurrentEditContext(s, scope, epoch);
+  if (!s.explicitVersion) {
+    const observed = lookupObservedBaseline(scope, s.key, s.callerId);
+    if (observed !== undefined && observed !== s.version) throw new EditError("STALE_READ", "Observed source version changed.");
+  }
+  checkEditAbort(signal);
+  return current;
+}
+
+function boundedSingleEditText(prepared: PreparedEdit) {
+  const {snapshot, plan, bytes} = prepared;
+  if (!plan.changed) return { textPreview: null, textPreviewNote: null };
+  if (Math.max(snapshot.raw.length, bytes.length) > 64 * 1024) {
+    return { textPreview: null, textPreviewNote: "text exceeds preview input budget" };
+  }
+  const old = decodeExact(snapshot.raw.subarray(snapshot.bomLength), snapshot.encoding);
+  const next = decodeExact(bytes.subarray(snapshot.bomLength), snapshot.encoding);
+  if (old !== plan.before || next !== plan.after || !isWellFormed(old) || !isWellFormed(next)) {
+    return { textPreview: null, textPreviewNote: "text not available from the planned bytes" };
+  }
+  if (old === next) {
+    return { textPreview: null, textPreviewNote: "byte-level metadata or encoding differs; decoded text matches" };
+  }
+  const lines = (text: string) => text.match(/[^\n]*\n|[^\n]+/g) ?? [];
+  const before = lines(old);
+  const after = lines(next);
+  let prefix = 0;
+  while (prefix < before.length && prefix < after.length && before[prefix] === after[prefix]) prefix++;
+  let suffix = 0;
+  while (suffix < before.length - prefix && suffix < after.length - prefix &&
+    before[before.length - suffix - 1] === after[after.length - suffix - 1]) suffix++;
+  let clippedLongLines = false;
+  const clip = (line: string) => {
+    const content = line.replace(/\r?\n$/, "").replace(/\r$/, "");
+    let bytes = 0;
+    let chars = 0;
+    for (const cp of content) {
+      bytes += Buffer.byteLength(cp);
+      if (bytes > 160) { clippedLongLines = true; break; }
+      chars += cp.length;
+    }
+    return content.slice(0, chars);
+  };
+  return {
+    textPreview: {
+      startLine: prefix + 1,
+      before: before.slice(prefix, Math.min(before.length - suffix, prefix + 12)).map(clip),
+      after: after.slice(prefix, Math.min(after.length - suffix, prefix + 12)).map(clip),
+      omittedBeforeLines: Math.max(0, before.length - prefix - suffix - 12),
+      omittedAfterLines: Math.max(0, after.length - prefix - suffix - 12),
+      clippedLongLines,
+    },
+    textPreviewNote: null,
+  };
+}
+
+/** Requires the normal edit lock. Preview is a primary-stream observation, never a write or an apply ticket. */
+export async function previewPlanLocked(prepared: PreparedEdit, scope: ReadScope, epoch: number, signal?: AbortSignal) {
+  const { snapshot: s, plan, bytes } = prepared;
+  await validatePreparedEditEnvironment(s, scope, epoch, signal);
+  let file;
+  let closeFailed = false;
+  try {
+    file = await open(s.absPath, "r");
+    const before = await file.stat({ bigint: true });
+    if (!sameIdentity(s.identity, before) || before.size !== BigInt(s.raw.length)) {
+      throw new EditError("STALE_PLAN", "Target changed during preview.");
+    }
+    const probe = Buffer.allocUnsafe(Math.min(64 * 1024, s.raw.length + 1));
+    for (let pos = 0; pos < s.raw.length;) {
+      checkEditAbort(signal);
+      const length = Math.min(probe.length, s.raw.length - pos);
+      const { bytesRead } = await file.read(probe, 0, length, pos);
+      if (bytesRead === 0 || !probe.subarray(0, bytesRead).equals(s.raw.subarray(pos, pos + bytesRead))) {
+        throw new EditError("STALE_PLAN", "Target changed during preview.");
+      }
+      pos += bytesRead;
+    }
+    const { bytesRead: tail } = await file.read(probe, 0, 1, s.raw.length);
+    const after = await file.stat({ bigint: true });
+    const current = await lstat(s.absPath, { bigint: true });
+    if (tail !== 0 || !sameFileStamp(stampFromStat(before), stampFromStat(after)) ||
+        !sameFileStamp(stampFromStat(after), stampFromStat(current)) || !current.isFile() ||
+        current.isSymbolicLink() || current.nlink !== 1n || (current.mode & 0o222n) === 0n) {
+      throw new EditError("STALE_PLAN", "Target changed during preview.");
+    }
+  } catch (error) {
+    if (error instanceof EditError) throw error;
+    throw new EditError("STALE_PLAN", "Cannot re-read the original bytes for preview.");
+  } finally {
+    try { await file?.close(); } catch { closeFailed = true; }
+  }
+  if (closeFailed) throw new EditError("STALE_PLAN", "Cannot close the original file after preview.");
+  assertCurrentEditContext(s, scope, epoch);
+  checkEditAbort(signal);
+  return {
+    changed: plan.changed,
+    observedVersion: s.version,
+    plannedVersion: plannedEditVersion(prepared),
+    encoding: !plan.changed && s.raw.length === 0 ? s.verdict.encoding : s.encoding,
+    bom: s.bomLength > 0,
+    eol: detectLineEndingKind(bytes, s.encoding),
+    beforeBytes: s.raw.length,
+    plannedBytes: bytes.length,
+    ...boundedSingleEditText(prepared),
+  };
 }
 
 export async function commitPlanLocked(
@@ -1638,35 +1915,8 @@ export async function commitPlanLocked(
   if (scope.epoch !== epoch) throw new EditError("STALE_PLAN", "Session changed during edit.");
   const { snapshot: s, plan, bytes } = prepared;
   const abs = s.absPath;
-  const checkEpochAndConfig = () => {
-    if (scope.epoch !== epoch || s.generation !== configGeneration()) {
-      throw new EditError("STALE_PLAN", "Session or encoding configuration changed during edit.");
-    }
-  };
-  const guard = async () => {
-    checkEditAbort(signal);
-    checkEpochAndConfig();
-    const [current, currentRule] = await Promise.all([lstat(abs, { bigint: true }).catch(() => null), effectiveRuleFor(abs, s.raw, true)]);
-    if (!current || !sameIdentity(s.identity, current)) throw new EditError("STALE_PLAN", "Target file identity changed.");
-    assertEditableFile(
-      {
-        isFile: () => current.isFile(),
-        isSymbolicLink: () => current.isSymbolicLink(),
-        nlink: Number(current.nlink),
-        mode: Number(current.mode),
-      } as Stats,
-      abs,
-    );
-    if (!sameResolvedRule(currentRule, s.rule)) {
-      throw new EditError("STALE_PLAN", "Encoding configuration changed during edit.");
-    }
-    checkEpochAndConfig();
-    if (!s.explicitVersion) {
-      const observed = lookupObservedBaseline(scope, s.key, s.callerId);
-      if (observed !== undefined && observed !== s.version) throw new EditError("STALE_READ", "Observed source version changed.");
-    }
-    checkEditAbort(signal);
-  };
+  const checkEpochAndConfig = () => assertCurrentEditContext(s, scope, epoch);
+  const guard = () => validatePreparedEditEnvironment(s, scope, epoch, signal);
   if (!plan.changed) {
     await guard();
     const current = await readFile(abs).catch(() => null);
@@ -1678,17 +1928,21 @@ export async function commitPlanLocked(
       verified: true,
       committed: false,
       version: s.version,
-      encoding: s.encoding,
+      encoding: s.raw.length === 0 ? s.verdict.encoding : s.encoding,
       bom: s.bomLength > 0,
       eol: detectLineEndingKind(s.raw, s.encoding),
       bytesOnDisk: s.raw.length,
     };
   }
+  const renamedStageIdentity: { value?: FileIdentity } | undefined =
+    process.platform === "win32" && batchId === undefined && replace === atomicReplace ? {} : undefined;
   try {
     if (replace === atomicReplace) {
-      await atomicReplace(abs, bytes, s.raw, guard, signal, rename, open, { beforeRenameSync: checkEpochAndConfig });
+      await atomicReplace(abs, bytes, s.raw, guard, signal, rename, open, {
+        beforeRenameSync: checkEpochAndConfig, renamedStageIdentity,
+      });
     } else {
-      await replace(abs, bytes, s.raw, guard, signal);
+      await replace(abs, bytes, s.raw, async () => { await guard(); }, signal);
     }
   } catch (error) {
     if (error instanceof EditError) throw error;
@@ -1699,13 +1953,21 @@ export async function commitPlanLocked(
     invalidatePathCaches(abs);
     throw new EditError("VERIFY_FAILED", "Replacement already ran, but read-back differs or failed. Disk was not rolled back; re-read.", "unknown");
   }
-  const entry = await recordWrite(abs, s.raw, bytes, "edit", batchId);
+  const entry = await recordWrite(
+    abs, s.raw, bytes, "edit", batchId, renamedStageIdentity ? renamedStageIdentity.value ?? null : undefined,
+  ).catch((error: unknown) => {
+    invalidatePathCaches(abs);
+    throw error;
+  });
   const commitRes = skipAutoCommit
     ? { committed: false }
     : await autoCommit(abs, s.rule, "edit", (note) => pushEncodingNote(abs, note));
-  afterWrite(abs, bytes, scope, s.key, epoch, s.callerId);
-  if (bytes.length >= 64 * 1024 && s.verdict.kind !== "ascii") {
-    await warmCacheAfterWrite(abs, s.key, bytes, plan.after, s.encoding, s.bomLength, s.rule, s.verdict);
+  const version = entry.afterSha1 ?? sha1(bytes);
+  updateWriteBaseline(abs, version, scope, s.key, epoch, s.callerId);
+  const eol = detectLineEndingKind(bytes, s.encoding);
+  // The pre-edit verdict can't describe bytes newly encoded under the empty-file write policy.
+  if (bytes.length >= 64 * 1024 && s.verdict.kind !== "ascii" && s.verdict.encoding === s.encoding) {
+    await warmCacheAfterWrite(abs, s.key, bytes, plan.after, s.encoding, s.bomLength, s.rule, s.verdict, version, eol);
   }
   return {
     applied: true,
@@ -1715,10 +1977,10 @@ export async function commitPlanLocked(
     ...(commitRes.skippedReason ? { commitSkippedReason: commitRes.skippedReason } : {}),
     ...(commitRes.error ? { commitError: commitRes.error } : {}),
     undoId: entry.id,
-    version: sha1(bytes),
+    version,
     encoding: s.encoding,
     bom: s.bomLength > 0,
-    eol: detectLineEndingKind(bytes, s.encoding),
+    eol,
     bytesOnDisk: bytes.length,
   };
 }

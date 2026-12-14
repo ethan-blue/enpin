@@ -2,8 +2,14 @@ import { Type } from "typebox";
 import { Box, Spacer, Text } from "@earendil-works/pi-tui";
 import { createEditToolDefinition, generateDiffString, generateUnifiedPatch, renderDiff, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import {
-  checkEditAbort, prepareEditWithPlan, commitPlanLocked, withPathLock, type ReadScope,
+  capturePiEditSnapshot, checkEditAbort, commitPlanLocked, invalidatePathCaches, loadSnapshot, prepareEditOutput, withPathLock,
+  type FileSnapshot, type ReadScope,
 } from "../operations";
+import { findNearestConfig, resolveFileRule } from "../config";
+import { autoCommit, recordExternalWrite } from "../journal";
+import { pushEncodingNote } from "../notify";
+import { normalizePathKey } from "../path-key";
+import type { NapiCoreSession, NapiDiffWindow } from "../native-napi";
 import { renderEditPreview, type PreviewState } from "../edit-preview";
 import { planEdits, planWholeFile, type EditReplacement, type PlannedText } from "./plan";
 import { formatUpdatedHashlines, planHashlineEdits, type HashlineOp } from "./hashline";
@@ -210,6 +216,93 @@ export function buildWindowedEditDiff(file: string, plan: PlannedText) {
   };
 }
 
+export function buildDiffFromWindows(
+  file: string,
+  windows: readonly NapiDiffWindow[],
+  maxLines: number,
+  fallbackFirstChangedLine?: number,
+) {
+  if (windows.length === 0) {
+    return {
+      diff: fallbackFirstChangedLine !== undefined ? "Diff omitted: edited text exceeds display limit." : "",
+      patch: "",
+      firstChangedLine: fallbackFirstChangedLine,
+    };
+  }
+  const targetWidth = String(Math.max(1, maxLines)).length;
+  const diffParts: string[] = [];
+  const patchHunks: string[] = [];
+  let firstChangedLine: number | undefined;
+  let prevEndedWithEllipsis = false;
+  let lastEmittedReachesEof = false;
+
+  for (const w of windows) {
+    const oldWin = normalize(w.oldText);
+    const newWin = normalize(w.newText);
+    if (oldWin === newWin) continue;
+    lastEmittedReachesEof = w.reachesEof;
+
+    const oldOff = w.oldStartLine - 1;
+    const newOff = w.newStartLine - 1;
+    const winDiff = generateDiffString(oldWin, newWin, DIFF_CONTEXT);
+    if (winDiff.firstChangedLine !== undefined && firstChangedLine === undefined) {
+      firstChangedLine = winDiff.firstChangedLine + newOff;
+    }
+
+    if (winDiff.diff) {
+      const lines = winDiff.diff.split("\n");
+      const hasLeadingEllipsis = /^\s+\.\.\.$/.test(lines[0]);
+      const hasTrailingEllipsis = /^\s+\.\.\.$/.test(lines[lines.length - 1]);
+      if (diffParts.length === 0) {
+        if (w.oldStartLine > 1 && !hasLeadingEllipsis) {
+          diffParts.push(` ${"".padStart(targetWidth, " ")} ...`);
+        }
+      } else if (!prevEndedWithEllipsis && !hasLeadingEllipsis) {
+        diffParts.push(` ${"".padStart(targetWidth, " ")} ...`);
+      } else if (prevEndedWithEllipsis && hasLeadingEllipsis) {
+        lines.shift();
+      }
+      for (const line of lines) {
+        if (/^\s+\.\.\.$/.test(line)) {
+          diffParts.push(` ${"".padStart(targetWidth, " ")} ...`);
+          continue;
+        }
+        const m = /^([ +-])(\s*\d+) (.*)$/.exec(line);
+        if (!m) {
+          diffParts.push(line);
+          continue;
+        }
+        const sign = m[1];
+        const num = Number(m[2].trim()) + (sign === "+" ? newOff : oldOff);
+        diffParts.push(`${sign}${String(num).padStart(targetWidth, " ")} ${m[3]}`);
+      }
+      prevEndedWithEllipsis = hasTrailingEllipsis;
+    }
+
+    const winPatch = generateUnifiedPatch(file, oldWin, newWin, DIFF_CONTEXT);
+    const headerEnd = winPatch.indexOf("@@");
+    if (headerEnd !== -1) {
+      const body = winPatch.slice(headerEnd).replace(
+        /^@@ -(\d+)(,\d+)? \+(\d+)(,\d+)? @@/gm,
+        (_, a, aCount = "", b, bCount = "") => `@@ -${Number(a) + oldOff}${aCount} +${Number(b) + newOff}${bCount} @@`,
+      );
+      patchHunks.push(body);
+    }
+  }
+
+  if (diffParts.length > 0 && !lastEmittedReachesEof && !prevEndedWithEllipsis) {
+    diffParts.push(` ${"".padStart(targetWidth, " ")} ...`);
+  }
+
+  const diff = diffParts.join("\n");
+  const patch = patchHunks.length ? `--- ${file}\n+++ ${file}\n${patchHunks.join("")}` : "";
+  return {
+    diff: diff.length <= DISPLAY_LIMIT ? diff : "Diff omitted: exceeds display limit.",
+    patch: patch.length <= DISPLAY_LIMIT ? patch : "",
+    firstChangedLine: firstChangedLine ?? fallbackFirstChangedLine,
+  };
+}
+
 export function buildEditDiff(file: string, plan: PlannedText) {
   if (!plan.changed) return { diff: "", patch: "", firstChangedLine: undefined };
   const touched = plan.ranges.reduce((total, range) => total + range.end - range.start + range.text.length, 0);
@@ -294,7 +387,16 @@ function hasEditPayload(args: CharsetEditInput | undefined): boolean {
   );
 }
 
-export function createCharsetEditDefinition(cwd: string, scope: ReadScope) {
+const MCP_ONLY_EDIT_FIELDS = ["dryRun", "expectedVersion", "expectedPlanVersion"] as const;
+const MCP_ONLY_EDIT_MESSAGE =
+  "Pi's local edit does not support dryRun, expectedVersion, or expectedPlanVersion. Use MCP enpin_edit on a server that advertises the requested field.";
+
+function hasMcpOnlyEditField(input: unknown): boolean {
+  return input !== null && typeof input === "object" &&
+    MCP_ONLY_EDIT_FIELDS.some((field) => Object.hasOwn(input, field));
+}
+
+export function createCharsetEditDefinition(cwd: string, scope: ReadScope, napiCore?: NapiCoreSession) {
   const host = createEditToolDefinition(cwd);
   function coerceArrayArg(raw: unknown): unknown {
     if (typeof raw === "string") {
@@ -312,6 +414,7 @@ export function createCharsetEditDefinition(cwd: string, scope: ReadScope) {
   }
 
   function prepare(input: unknown): CharsetEditInput {
+    if (hasMcpOnlyEditField(input)) throw new EditError("INVALID_INPUT", MCP_ONLY_EDIT_MESSAGE);
     if (!input || typeof input !== "object") return input as CharsetEditInput;
     const copy: Record<string, unknown> = { ...(input as Record<string, unknown>) };
     if ("file_path" in copy && copy.path === undefined) {
@@ -326,9 +429,15 @@ export function createCharsetEditDefinition(cwd: string, scope: ReadScope) {
     }
     return copy as unknown as CharsetEditInput;
   }
-  async function compute(absolutePath: string, input: CharsetEditInput) {
+  async function compute(
+    input: CharsetEditInput,
+    load: () => Promise<FileSnapshot>,
+    signal?: AbortSignal,
+  ) {
     const { mode, plan } = selectPlanner(input);
-    const prepared = await prepareEditWithPlan(absolutePath, plan, scope);
+    const snapshot = await load();
+    checkEditAbort(signal);
+    const prepared = prepareEditOutput(snapshot, plan(snapshot.text));
     return { mode, prepared, ...buildEditDiff(input.path, prepared.plan) };
   }
   type PreviewEntry = { key: string; epoch: number; result: ReturnType<typeof compute> };
@@ -352,30 +461,149 @@ export function createCharsetEditDefinition(cwd: string, scope: ReadScope) {
       const args = prepare(input);
       if (typeof args?.path !== "string") throw new EditError("INVALID_INPUT", "A file path is required.");
       const target = resolveEditPath(args.path, context?.cwd || cwd);
-      const key = keyFor(target, args);
-      const cached = previews.get(toolCallId);
-      previews.delete(toolCallId);
+      const cached = previews.size > 0 ? previews.get(toolCallId) : undefined;
+      let key: string | undefined;
+      const getKey = () => (key ??= keyFor(target, args));
+      const preview = cached && cached.key === getKey() ? cached : undefined;
+      if (cached) previews.delete(toolCallId);
       const epoch = scope.epoch;
-      return withPathLock(target, async () => {
-        checkEditAbort(signal);
-        if (scope.epoch !== epoch || (cached?.key === key && cached.epoch !== epoch)) {
+      // The native session selects a synchronous attempt or worker dispatch once per edit.
+      if (
+        napiCore?.isAvailable() &&
+        !preview &&
+        Array.isArray(args.edits) &&
+        args.edits.length > 0 &&
+        args.hashlines === undefined &&
+        args.patch === undefined &&
+        args.wholeFile === undefined
+      ) {
+        if (scope.epoch !== epoch) {
           throw new EditError("STALE_PLAN", "Session changed before execution; start a new edit.");
         }
-        const { mode, prepared, diff, patch, firstChangedLine } = cached?.key === key
-          ? await cached.result : await compute(target, args);
+        const normKey = normalizePathKey(target);
+        const jsBaseline = scope.baselines.get(normKey);
+        if (jsBaseline) {
+          napiCore.syncBaselineIfNeeded(normKey, jsBaseline);
+        }
+        const req = {
+          absPath: target,
+          displayPath: args.path,
+          edits: args.edits,
+          windowPad: WINDOW_PAD,
+        };
+        let outcome;
+        try {
+          outcome = await napiCore.editExact(req, signal);
+        } catch (err) {
+          invalidatePathCaches(target);
+          throw err;
+        }
+        if (outcome) {
+          const status = outcome.changed ? "applied" : "unchanged";
+          const { diff, patch, firstChangedLine } = !outcome.changed
+            ? { diff: "", patch: "", firstChangedLine: undefined }
+            : outcome.preformattedDiff !== undefined
+              ? {
+                  diff: outcome.preformattedDiff,
+                  patch: outcome.preformattedPatch ?? "",
+                  firstChangedLine: outcome.firstChangedLine,
+                }
+              : buildDiffFromWindows(args.path, outcome.diffWindows, outcome.maxLines, outcome.firstChangedLine);
+          if (status === "applied") {
+            if (scope.epoch === epoch) {
+              scope.baselines.set(outcome.key, outcome.version);
+              if (normKey !== outcome.key) scope.baselines.set(normKey, outcome.version);
+            }
+            if (outcome.undoId !== undefined) {
+              const undoId = outcome.undoId;
+              const baseDir = context?.cwd || cwd;
+              recordExternalWrite({
+                absPath: target,
+                key: outcome.key,
+                op: "edit",
+                afterSha1: outcome.version,
+                afterBytes: outcome.bytesOnDisk,
+                beforeBytes: outcome.beforeBytes,
+                external: {
+                  undoId,
+                  beforeBytes: outcome.beforeBytes,
+                  clearJournal: () => napiCore.clearJournal(),
+                  undo: async (dryRun, undoSignal) => {
+                    try {
+                      const undone = await napiCore.undo(
+                        { target: `#${undoId}`, cwd: baseDir, dryRun },
+                        undoSignal,
+                      );
+                      if (!undone || undone.length === 0) {
+                        return { ok: false, reason: `Undo #${undoId} returned no items.` };
+                      }
+                      return {
+                        ok: true,
+                        action: undone[0].action,
+                        restoredVersion: undone[0].restoredVersion ?? null,
+                      };
+                    } catch (e) {
+                      return { ok: false, reason: e instanceof Error ? e.message : String(e) };
+                    }
+                  },
+                },
+              });
+            }
+            if (outcome.autoCommit) {
+              const found = await findNearestConfig(target);
+              if (found?.config.autoCommit) {
+                const rule = resolveFileRule(target, found);
+                await autoCommit(target, rule, "edit", (note) => pushEncodingNote(target, note));
+              }
+            }
+            lastNoop.delete(outcome.key);
+            return {
+              content: [{ type: "text", text: `Successfully replaced ${outcome.editCount} block(s) in ${args.path}.` }],
+              details: { engine: "rust-napi" as const, diff, patch, firstChangedLine, status, mode: "edits" as const, noopLoop: false, editCount: outcome.editCount },
+            };
+          }
+          const editKey = getKey();
+          const prevNoop = lastNoop.get(outcome.key);
+          const noopLoop = prevNoop?.key === editKey && prevNoop.version === outcome.version && prevNoop.epoch === epoch;
+          if (lastNoop.size >= MAX_NOOP_ENTRIES && !lastNoop.has(outcome.key)) {
+            const oldest = lastNoop.keys().next().value;
+            if (oldest !== undefined) lastNoop.delete(oldest);
+          }
+          lastNoop.set(outcome.key, { key: editKey, version: outcome.version, epoch });
+          const replyText = noopLoop
+            ? `[NOOP_LOOP] Repeated identical no-op edit on ${args.path}; file already matches this state. Re-read or change your edit.`
+            : `No changes needed in ${args.path}; file was not rewritten.`;
+          return {
+            content: [{ type: "text", text: replyText }],
+            details: { engine: "rust-napi" as const, diff: "", patch: "", firstChangedLine: undefined, status, mode: "edits" as const, noopLoop, editCount: outcome.editCount },
+          };
+        }
+      }
+
+      const fallbackKey = getKey();
+      const observed = preview ? undefined : capturePiEditSnapshot(target, scope);
+      const fresh = () => loadSnapshot(target, scope, undefined, undefined, true);
+      return withPathLock(target, async () => {
+        checkEditAbort(signal);
+        if (scope.epoch !== epoch || (preview && preview.epoch !== epoch)) {
+          throw new EditError("STALE_PLAN", "Session changed before execution; start a new edit.");
+        }
+        const { mode, prepared, diff, patch, firstChangedLine } = preview
+          ? await preview.result : await compute(args, observed ?? fresh, signal);
         await commitPlanLocked(prepared, scope, epoch, signal);
+        if (prepared.plan.changed) napiCore?.invalidatePath(target);
         const status = prepared.plan.changed ? "applied" : "unchanged";
         const prevNoop = lastNoop.get(prepared.snapshot.key);
         let noopLoop = false;
         if (status === "applied") {
           lastNoop.delete(prepared.snapshot.key);
         } else {
-          noopLoop = prevNoop?.key === key && prevNoop.version === prepared.snapshot.version && prevNoop.epoch === epoch;
+          noopLoop = prevNoop?.key === fallbackKey && prevNoop.version === prepared.snapshot.version && prevNoop.epoch === epoch;
           if (lastNoop.size >= MAX_NOOP_ENTRIES && !lastNoop.has(prepared.snapshot.key)) {
             const oldest = lastNoop.keys().next().value;
             if (oldest !== undefined) lastNoop.delete(oldest);
           }
-          lastNoop.set(prepared.snapshot.key, { key, version: prepared.snapshot.version, epoch });
+          lastNoop.set(prepared.snapshot.key, { key: fallbackKey, version: prepared.snapshot.version, epoch });
         }
         let replyText: string;
         if (status === "applied") {
@@ -399,9 +627,19 @@ export function createCharsetEditDefinition(cwd: string, scope: ReadScope) {
           content: [{ type: "text", text: replyText }],
           details: { diff, patch, firstChangedLine, status, mode, noopLoop, editCount: prepared.plan.ranges.length },
         };
-      });
+      }, { signal });
     },
     renderCall(input, theme, context) {
+      if (hasMcpOnlyEditField(input)) {
+        if (context.toolCallId) previews.delete(context.toolCallId);
+        // Mark any earlier asynchronous render stale; do not start a preview.
+        const state = context.state;
+        state.key = undefined;
+        state.preview = undefined;
+        state.pending = false;
+        state.revision = (state.revision ?? 0) + 1;
+        return new Text(theme.fg("error", MCP_ONLY_EDIT_MESSAGE), 0, 0);
+      }
       const args = prepare(input);
       let target: string | undefined;
       if (typeof args?.path === "string") {
@@ -411,7 +649,7 @@ export function createCharsetEditDefinition(cwd: string, scope: ReadScope) {
       return renderEditPreview(args?.path, key, async () => {
         if (executed.has(context.state) || !context.toolCallId ||
           (!previews.has(context.toolCallId) && previews.size >= MAX_PREVIEWS)) return {};
-        const result = compute(target!, args);
+        const result = compute(args, () => loadSnapshot(target!, scope));
         previews.set(context.toolCallId, { key: key!, epoch: scope.epoch, result });
         try {
           return { diff: (await result).diff };

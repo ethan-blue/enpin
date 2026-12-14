@@ -154,7 +154,7 @@ describe("Mode 1: Hashline content-addressed editing", () => {
   it("end-to-end read(hashlines=true, offset, limit) -> edit(hashlines) on GBK/CRLF preserves bytes and footer", async () => {
     const { piStub, tools } = makeFakePi();
     register(piStub as never);
-    writeFileSync(join(root, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK" }));
+    writeFileSync(join(root, ".enpin.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK" }));
     const p = join(root, "ctrl.c");
     const lines = ["// 标题：控制模块", "int speed = 10;", "int limit = 20;", "int mode = 30;", "// 结束"];
     writeFileSync(p, iconv.encode(lines.join("\r\n") + "\r\n", "GBK"));
@@ -189,7 +189,7 @@ describe("Mode 1: Hashline content-addressed editing", () => {
   it("supports OMP Hashline ergonomics: #/L anchor dialects, echoed prefix absorption, shift hints, grep(hashlines=true), and NOOP_LOOP", async () => {
     const { piStub, tools } = makeFakePi();
     register(piStub as never);
-    writeFileSync(join(root, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK" }));
+    writeFileSync(join(root, ".enpin.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK" }));
     const p = join(root, "omp.c");
     const lines = [
       "// 文件头",
@@ -246,7 +246,7 @@ describe("Mode 1: Hashline content-addressed editing", () => {
 
   it("supports Codex '*** Begin Patch ***' variant and Aider multi-file SEARCH/REPLACE blocks in apply_patch", async () => {
     const scope = createReadScope();
-    writeFileSync(join(root, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK" }));
+    writeFileSync(join(root, ".enpin.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK" }));
     const f1 = join(root, "m1.c");
     const f2 = join(root, "m2.c");
     writeFileSync(f1, iconv.encode("int x = 1; // 甲\r\nint y = 2;\r\n", "GBK"));
@@ -369,7 +369,7 @@ describe("Mode 2 & 3: Apply Patch (Unified Diff, Codex V4A, Aider SEARCH/REPLACE
   it("supports Whole File mode preserving GBK/CRLF, UTF-8 BOM, and no-op detection", async () => {
     const { piStub, tools } = makeFakePi();
     register(piStub as never);
-    writeFileSync(join(root, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK" }));
+    writeFileSync(join(root, ".enpin.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK" }));
     const p = join(root, "whole.c");
     const orig = iconv.encode("/* 原文 */\r\nint x = 1;\r\n", "GBK");
     writeFileSync(p, orig);
@@ -422,10 +422,10 @@ describe("Mode 2 & 3: Apply Patch (Unified Diff, Codex V4A, Aider SEARCH/REPLACE
 });
 
 describe("Multi-file apply_patch: all-or-nothing pre-flight, heterogeneous encodings, undo & concurrency", () => {
-  it("applies Add, Update, Move, and Delete across GBK, UTF-8-BOM, and Shift_JIS in one Codex patch and supports /charset-undo", async () => {
+  it("applies Add, Update, Move, and Delete across GBK, UTF-8-BOM, and Shift_JIS in one Codex patch and supports /enpin-undo", async () => {
     const scope = createReadScope();
     writeFileSync(
-      join(root, ".pi-charset.json"),
+      join(root, ".enpin.json"),
       JSON.stringify({
         sourceEncoding: "GBK",
         writeEncoding: "GBK",
@@ -486,7 +486,7 @@ describe("Multi-file apply_patch: all-or-nothing pre-flight, heterogeneous encod
     expect(readFileSync(join(root, "jp", "b.txt")).equals(iconv.encode("システム起動\r\n状態=READY\r\n", "Shift_JIS"))).toBe(true);
     expect(existsSync(delFile)).toBe(false);
 
-    // Undo the deleted file via /charset-undo journal!
+    // Undo the deleted file via /enpin-undo journal!
     const undone = await undoWrite("old.c", root, scope);
     expect(undone.ok).toBe(true);
     expect(readFileSync(delFile).equals(delBytes)).toBe(true);
@@ -494,7 +494,7 @@ describe("Multi-file apply_patch: all-or-nothing pre-flight, heterogeneous encod
 
   it("all-or-nothing pre-flight: if any later file fails Gate 1 or hunk match, ZERO files on disk change", async () => {
     const scope = createReadScope();
-    writeFileSync(join(root, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK" }));
+    writeFileSync(join(root, ".enpin.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK" }));
     const f1 = join(root, "first.c");
     const f2 = join(root, "second.c");
     const orig1 = iconv.encode("int a = 1; // 正常\r\n", "GBK");

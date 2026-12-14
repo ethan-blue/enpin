@@ -21,7 +21,7 @@ npm run verify          # 依次执行 typecheck + test + check:release
 |---|---|---|---|
 | A-01 | GBK 中文文件读取 | PASS | `test/acceptance.test.ts`（含整树未修改文件 SHA-256 对照） |
 | A-02 | `edit` 工具替换 GBK 中文与数值，保持原编码与 `CRLF` | PASS | `test/acceptance.test.ts`、`test/host-integration.test.ts` |
-| A-03 | 无 `.pi-charset.json` 目录下的零配置自适应读写与同目录邻居推断 | PASS | `test/zero-config.test.ts`、`test/operations.test.ts` |
+| A-03 | 无 `.enpin.json` 目录下的零配置自适应读写与同目录邻居推断 | PASS | `test/zero-config.test.ts`、`test/operations.test.ts` |
 | A-04 | UTF-8 BOM 文件编辑后保留单个 BOM | PASS | `test/acceptance.test.ts`、`test/roundtrip.test.ts` |
 | A-05 | 纯 ASCII 源文件首次写入中文按 `override` 写为 GBK | PASS | `test/acceptance.test.ts`、`test/roundtrip.test.ts` |
 | A-06 | 新建 `.c`/`.h` 按 `newFileLineEnding` 写 `GBK + CRLF`，新建文档写 `UTF-8` | PASS | `test/acceptance.test.ts`、`test/operations.test.ts` |
@@ -50,13 +50,13 @@ npm run verify          # 依次执行 typecheck + test + check:release
 | A-29 | 替换前复核文件身份与字节，替换后回读；`TEMP_WRITE_FAILED`、`VERIFY_FAILED`、`COMMIT_UNKNOWN` 均带提交状态且从不回滚 | PASS | `test/edit-transaction.test.ts`、`test/edit-win-lock.test.ts` |
 | A-30 | `edit` 与 `write` 均拒绝符号链接、硬链接和只读目标，原始字节不变 | PASS | `test/edit-transaction.test.ts`、`test/regressions.test.ts` |
 | A-31 | 失败诊断取自真实原文，JSON 转义后仍不超过 4 KiB | PASS | `test/edit-plan.test.ts` |
-| A-32 | 在混编码语料上用模型驱动任务对照原生 `edit` 与 pi-charset | PASS | `test/eval/` 脚本与原始记录；结果见 [`MODEL-EVAL.md`](./MODEL-EVAL.md) |
+| A-32 | 在混编码语料上用模型驱动任务对照原生 `edit` 与 enpin | PASS | `test/eval/` 脚本与原始记录；结果见 [`MODEL-EVAL.md`](./MODEL-EVAL.md) |
 | A-33 | 零配置下无法判定的字节保持 `unknown`：`read` 给出 UNKNOWN 提示，`edit` 与 `write` 均拒绝 | PASS | `test/zero-config.test.ts` |
 | A-34 | 兄弟推断与穷尽候选列表得到相同的编码与行尾，按目录缓存，兄弟文件变化后重算 | PASS | `test/zero-config.test.ts` |
 | A-35 | 纯 ASCII 命中行无需读取文件即可显示，编码无法判定的文本亦然；绝不暴露二进制文件 | PASS | `test/grep.test.ts` |
 | A-36 | 按解码后的文本区分 CJK 家族：零配置下 Big5、GBK、Shift_JIS、EUC-JP、EUC-KR 文件各按自身编码读取，包括短注释与混有其他文字的文件 | PASS | `test/family.test.ts`、`test/classify.test.ts` |
 | A-37 | 没有文字证据的字节标记 `crossFamilyAmbiguous`：读取时警告，非 ASCII 的 `write`/`edit` 以 `AMBIGUOUS_ENCODING` 拒绝，ASCII 替换允许，声明的 `encoding` 优先 | PASS | `test/family.test.ts` |
-| A-38 | 每次通过验证的写入都记入日志并可用 `/charset-undo` 撤销：恢复写入前的精确字节，删除新建文件，文件其后有变化或被删除时拒绝，并同步已读版本 | PASS | `test/undo.test.ts`，命令注册见 `test/host-integration.test.ts` |
+| A-38 | 每次通过验证的写入都记入日志并可用 `/enpin-undo` 撤销：恢复写入前的精确字节，删除新建文件，文件其后有变化或被删除时拒绝，并同步已读版本 | PASS | `test/undo.test.ts`，命令注册见 `test/host-integration.test.ts` |
 | A-39 | 启用 `autoCommit` 时只把写入的文件提交到 git，其他已暂存改动保持暂存；提交失败只产生提示，不影响写入 | PASS | `test/undo.test.ts` |
 
 ## 2. 测试套件分布
@@ -66,7 +66,7 @@ npm run verify          # 依次执行 typecheck + test + check:release
 | `test/classify.test.ts` | 16 类样本编码判定、UTF-8 优先级、单字节排除、1MB 判定延迟与缓存 |
 | `test/converter.test.ts` | 编码别名规整、GB 族识别、不可映射字符检测与 `\uXXXX` 转义 |
 | `test/regressions.test.ts` | GBK 合法问号与 Emoji；UTF-8/UTF-16 行尾与 BOM；读取后外部删除与重命名前冲突检测；跨平台路径键；不支持的 Shell 编码透传；Rust 正则；POSIX 权限与符号链接拦截（按平台条件执行） |
-| `test/config.test.ts` | `.pi-charset.json` 向上查找、override 特异度评分与配置校验 |
+| `test/config.test.ts` | `.enpin.json` 向上查找、override 特异度评分与配置校验 |
 | `test/resolve.test.ts` | 读写决策矩阵、`writeIntent` 判定、UTF-8 保护、BOM 规则与配置热更新 |
 | `test/gates.test.ts` | 闸门 1（`error`/`escape`/`drop-to-gb18030`）、闸门 2（写后回读保留磁盘现场）、闸门 3 |
 | `test/roundtrip.test.ts` | 12 种编码 `read -> write` 逐字节无损往返、纯 ASCII 转 GBK、`CRLF` 幂等性 |
@@ -83,7 +83,7 @@ npm run verify          # 依次执行 typecheck + test + check:release
 | `test/zero-config.test.ts` | 零配置自适应读写编辑与同目录邻居编码推断 |
 | `test/scan-init.test.ts` | `tools/scan-encoding.mjs` 参数校验、`--init` 工程声明提取、最窄编码选择与 `--damaged` |
 | `test/concurrency.test.ts` | 单文件 20 路并发串行化写入与多文件并发写入 |
-| `test/host-integration.test.ts` | 扩展注册、`/charset-status` + `/charset-init` + `/charset-scan` 脚手架命令与 `discoverAndLoadExtensions` 加载器验证 |
+| `test/host-integration.test.ts` | 扩展注册、`/enpin-status` + `/enpin-init` + `/enpin-scan` 脚手架命令与 `discoverAndLoadExtensions` 加载器验证 |
 | `test/perf/io-latency.test.ts` | 300 次 8.7KB GBK 读写循环与 1MB 文件读写延迟 |
 | `test/perf/grep-scale.test.ts` | 2000 个 GBK/UTF-8 混合文件搜索与 `AbortSignal` 取消延迟 |
 | `test/perf/grep-mismatched-pass.test.ts`、`test/perf/search-tree.test.ts` | 错误编码趟正则命中拒绝并保持 GBK 上下文与行号、子进程收尾、按需计时探针 |
@@ -95,4 +95,4 @@ npm run verify          # 依次执行 typecheck + test + check:release
 | `test/family.test.ts` | 五个 CJK 家族的跨家族消歧、歧义拒绝与 ASCII 放行、声明覆盖、兄弟推断按家族、Big5 编辑往返 |
 | `test/undo.test.ts` | 会话撤销日志：写入与编辑后恢复、删除新建文件、拒绝条件、已读版本同步、路径限定自动提交及其失败提示 |
 | `test/perf/edit-engine.bench.test.ts`、`test/perf/edit-engine-phases.bench.test.ts` | 按需启用的 36 场景编辑基准与分阶段计时（`CHARSET_BENCH_OUT`、`CHARSET_PHASES_OUT`）；原始样本在 `test/perf/results/` |
-| `test/eval/` | 原生与 pi-charset 成对模型任务对照的脚本、冻结任务集、语料来源与原始记录；用 Node 运行，不属于 vitest |
+| `test/eval/` | 原生与 enpin 成对模型任务对照的脚本、冻结任务集、语料来源与原始记录；用 Node 运行，不属于 vitest |

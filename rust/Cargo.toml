@@ -1,12 +1,13 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/pi-charset-core",
-    "crates/pi-charset-mcp",
+    "crates/enpin-core",
+    "crates/enpin-mcp",
+    "crates/enpin-napi",
 ]
 
 [workspace.package]
-version = "0.2.5"
+version = "0.2.6"
 edition = "2021"
 license = "MIT"
 
@@ -15,4 +16,4 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
-panic = "abort"
+panic = "unwind"
