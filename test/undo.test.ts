@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import iconv from "iconv-lite";
@@ -521,5 +521,208 @@ describe.skipIf(process.platform !== "win32")("undo with a different spelling of
     const result = await undoWrite(join(alias, "j.c"), dir, createReadScope());
     expect(result.ok).toBe(true);
     expect(readFileSync(join(real, "j.c"), "utf8")).toBe("x\n");
+  });
+
+  it("selects the newest entry chronologically when an older entry matches raw spelling and newer entries use canonical spelling", async () => {
+    const real = join(dir, "real");
+    mkdirSync(real);
+    const alias = join(dir, "alias");
+    execFileSync("cmd", ["/c", "mklink", "/J", alias, real], { stdio: "ignore" });
+
+    const scope = createReadScope();
+    const aliasFile = join(alias, "seq.c");
+    const realFile = join(real, "seq.c");
+    const w = makeWriteOperations(undefined, scope);
+
+    // #1 recorded under the junction spelling; #2 and #3 recorded under the canonical real path.
+    await w.writeFile(aliasFile, "v1\n");
+    await w.writeFile(realFile, "v2\n");
+    await w.writeFile(realFile, "v3\n");
+    const [e3, e2, e1] = journalEntries();
+    expect([e3.id, e2.id, e1.id]).toEqual([e1.id + 2, e1.id + 1, e1.id]);
+
+    // Undo via the junction spelling must revert #3 -> #2 -> #1 instead of letting old #1 shadow #3.
+    const u3 = await undoWrite("seq.c", alias, scope);
+    expect(u3.ok).toBe(true);
+    if (!u3.ok) throw new Error("unreachable");
+    expect(u3.entry.id).toBe(e3.id);
+    expect(readFileSync(realFile, "utf8")).toBe("v2\n");
+
+    const u2 = await undoWrite("seq.c", alias, scope);
+    expect(u2.ok).toBe(true);
+    if (!u2.ok) throw new Error("unreachable");
+    expect(u2.entry.id).toBe(e2.id);
+    expect(readFileSync(realFile, "utf8")).toBe("v1\n");
+
+    const u1 = await undoWrite("seq.c", alias, scope);
+    expect(u1).toMatchObject({ ok: true, action: "removed" });
+    if (!u1.ok) throw new Error("unreachable");
+    expect(u1.entry.id).toBe(e1.id);
+    expect(existsSync(realFile)).toBe(false);
+  });
+
+  it("selects the newest entry chronologically across Windows case variants and 8.3 short paths when available", async () => {
+    const scope = createReadScope();
+    const w = makeWriteOperations(undefined, scope);
+
+    const lower = join(dir, "longfilename.c");
+    const upper = join(dir, "LONGFILENAME.C");
+    await w.writeFile(lower, "c1\n");
+    await w.writeFile(upper, "c2\n");
+    const [latest] = journalEntries();
+
+    // Looking up via the older lowercase spelling must still undo the newer uppercase entry first.
+    const undone = await undoWrite("longfilename.c", dir, scope);
+    expect(undone.ok).toBe(true);
+    if (!undone.ok) throw new Error("unreachable");
+    expect(undone.entry.id).toBe(latest.id);
+    expect(readFileSync(lower, "utf8")).toBe("c1\n");
+
+    // Exercise actual 8.3 short-name vs long-name ordering when the volume generates short names.
+    const longDir = join(dir, "enpinlongdir_test");
+    mkdirSync(longDir);
+    const shortDir = (() => {
+      const res = spawnSync("cmd", ["/c", `for %I in ("${longDir}") do @echo %~sI`], {
+        encoding: "utf8",
+        windowsHide: true,
+        windowsVerbatimArguments: true,
+      });
+      return res.status === 0 ? res.stdout.trim() : "";
+    })();
+    if (shortDir && shortDir !== longDir) {
+      await w.writeFile(join(shortDir, "app.c"), "s1\n");
+      await w.writeFile(join(longDir, "app.c"), "s2\n");
+      const undoShort = await undoWrite("app.c", shortDir, scope);
+      expect(undoShort.ok).toBe(true);
+      if (!undoShort.ok) throw new Error("unreachable");
+      expect(readFileSync(join(longDir, "app.c"), "utf8")).toBe("s1\n");
+    }
+  });
+
+  it("preserves path-drift and missing-file protection after junction retargeting or deletion", async () => {
+    const realA = join(dir, "realA");
+    const realB = join(dir, "realB");
+    mkdirSync(realA);
+    mkdirSync(realB);
+    const alias = join(dir, "alias");
+    execFileSync("cmd", ["/c", "mklink", "/J", alias, realA], { stdio: "ignore" });
+
+    const scope = createReadScope();
+    const w = makeWriteOperations(undefined, scope);
+    writeFileSync(join(realA, "d.c"), "a0\n");
+    writeFileSync(join(realB, "d.c"), "b0\n");
+    await w.writeFile(join(alias, "d.c"), "a1\n");
+    // A newer record on the new destination must not become the alias's undo target.
+    await w.writeFile(join(realB, "d.c"), "a1\n");
+
+    // Retarget the junction to realB (same byte content in d.c, different inode/dev): must refuse without mutating either dir.
+    execFileSync("cmd", ["/c", "rmdir", alias], { stdio: "ignore" });
+    execFileSync("cmd", ["/c", "mklink", "/J", alias, realB], { stdio: "ignore" });
+    const drifted = await undoWrite(join(alias, "d.c"), dir, scope);
+    expect(drifted.ok).toBe(false);
+    expect(readFileSync(join(realA, "d.c"), "utf8")).toBe("a1\n");
+    expect(readFileSync(join(realB, "d.c"), "utf8")).toBe("a1\n");
+
+    // Also verify missing-target refusal selects the newest canonical entry when the file was deleted externally.
+    rmSync(join(realA, "d.c"));
+    await w.writeFile(join(realA, "m.c"), "m1\n");
+    execFileSync("cmd", ["/c", "rmdir", alias], { stdio: "ignore" });
+    execFileSync("cmd", ["/c", "mklink", "/J", alias, realA], { stdio: "ignore" });
+    await w.writeFile(join(realA, "m.c"), "m2\n");
+    rmSync(join(realA, "m.c"));
+
+    const missing = await undoWrite(join(alias, "m.c"), dir, scope);
+    expect(missing.ok).toBe(false);
+    if (!missing.ok) expect(missing.reason).toMatch(/已被删除/);
+  });
+
+  it("keeps numeric shorthand vs path precedence when a numeric filename is edited via a junction", async () => {
+    const real = join(dir, "real");
+    mkdirSync(real);
+    const alias = join(dir, "alias");
+    execFileSync("cmd", ["/c", "mklink", "/J", alias, real], { stdio: "ignore" });
+
+    const scope = createReadScope();
+    const w = makeWriteOperations(undefined, scope);
+    // Entry #1 touches an unrelated file; #2 and #3 touch a literal file named after entry #1's numeric ID.
+    await w.writeFile(join(dir, "other.c"), "o1\n");
+    const [otherEntry] = journalEntries();
+    const numName = String(otherEntry.id);
+    await w.writeFile(join(alias, numName), "n1\n");
+    await w.writeFile(join(real, numName), "n2\n");
+    const [newestNumEntry] = journalEntries();
+
+    // Target `numName` from `alias` must undo newest write #3 to file `numName`, not fail or resolve as otherEntry.
+    const fileUndo = await undoWrite(numName, alias, scope);
+    expect(fileUndo.ok).toBe(true);
+    if (!fileUndo.ok) throw new Error("unreachable");
+    expect(fileUndo.entry.id).toBe(newestNumEntry.id);
+    expect(readFileSync(join(real, numName), "utf8")).toBe("n1\n");
+
+    // Unrelated non-numeric path still reports NOT_FOUND without touching other entries.
+    const unrelated = await undoWrite("nonexistent.c", alias, scope);
+    expect(unrelated.ok).toBe(false);
+    if (!unrelated.ok) expect(unrelated.fault?.code).toBe("NOT_FOUND");
+
+    // Removing the remaining journaled entry for `numName`, then repeating `numName` falls back to numeric ID.
+    expect((await undoWrite(numName, alias, scope)).ok).toBe(true);
+    expect(existsSync(join(real, numName))).toBe(false);
+
+    const idUndo = await undoWrite(numName, alias, scope);
+    expect(idUndo).toMatchObject({ ok: true, action: "removed" });
+    if (!idUndo.ok) throw new Error("unreachable");
+    expect(idUndo.entry.id).toBe(otherEntry.id);
+    expect(existsSync(join(dir, "other.c"))).toBe(false);
+  });
+});
+
+describe("undo path-lookup protection invariants", () => {
+  it("refuses unrelated paths without touching existing journaled files and preserves numeric ID semantics", async () => {
+    const scope = createReadScope();
+    const w = makeWriteOperations(undefined, scope);
+    const a = join(dir, "a.c");
+    const b = join(dir, "b.c");
+    writeFileSync(a, "a0\n");
+    writeFileSync(b, "b0\n");
+    await w.writeFile(a, "a1\n");
+    await w.writeFile(b, "b1\n");
+    const [entryB, entryA] = journalEntries();
+
+    const miss = await undoWrite("c.c", dir, scope);
+    expect(miss.ok).toBe(false);
+    if (!miss.ok) expect(miss.fault?.code).toBe("NOT_FOUND");
+    expect(readFileSync(a, "utf8")).toBe("a1\n");
+    expect(readFileSync(b, "utf8")).toBe("b1\n");
+
+    // Bare numeric ID targets entryB, while `#id` targets entryA.
+    const byNum = await undoWrite(String(entryB.id), dir, scope);
+    expect(byNum.ok).toBe(true);
+    expect(readFileSync(b, "utf8")).toBe("b0\n");
+    const byHash = await undoWrite(`#${entryA.id}`, dir, scope);
+    expect(byHash.ok).toBe(true);
+    expect(readFileSync(a, "utf8")).toBe("a0\n");
+  });
+
+  it("refuses leaf-symlink replacement without following the symlink to a newer write on its target", async () => {
+    const scope = createReadScope();
+    const w = makeWriteOperations(undefined, scope);
+    const target = join(dir, "target.txt");
+    const other = join(dir, "other.txt");
+    writeFileSync(target, "t0\n");
+    writeFileSync(other, "o0\n");
+    await w.writeFile(target, "t1\n");
+    await w.writeFile(other, "o1\n");
+
+    rmSync(target);
+    try {
+      symlinkSync(other, target);
+    } catch {
+      return;
+    }
+
+    const res = await undoWrite("target.txt", dir, scope);
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.reason).toMatch(/符号链接/);
+    expect(readFileSync(other, "utf8")).toBe("o1\n");
   });
 });

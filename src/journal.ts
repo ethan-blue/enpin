@@ -262,6 +262,10 @@ async function verifyEntriesForUndo(
       }
     }
 
+    const { canonicalKey } = await import("./operations");
+    if (!lst?.isSymbolicLink() && (await canonicalKey(entry.absPath).catch(() => null)) !== entry.key) {
+      return { ok: false, entry, reason: `文件路径已改变，未撤销：${entry.absPath}` };
+    }
     if (entry.afterSha1 === null) {
       if (lst !== null) {
         return { ok: false, entry, reason: `文件在删除后已被重新创建，未撤销：${entry.absPath}` };
@@ -668,14 +672,21 @@ export async function undoById(id: number, scope: ReadScope, io?: UndoIoSeam, dr
 }
 
 async function findNewestByPath(target: string, cwd: string): Promise<JournalEntry | undefined> {
+  if (entries.length === 0) return undefined;
   const resolved = path.resolve(cwd, target);
-  // Search newest-first so repeated edits to the same file undo the most recent write first.
+  // Skip canonical key lookup when the leaf path itself is a symlink so an externally replaced
+  // symlink cannot alias onto a newer journal entry of its symlink target.
+  const lst = await lstat(resolved).catch(() => null);
+  let wanted: string | null = null;
+  if (!lst?.isSymbolicLink()) {
+    // A different spelling of the same file (short 8.3 name, case, directory junction) resolves to the same key.
+    const { canonicalKey } = await import("./operations");
+    wanted = await canonicalKey(resolved).catch(() => null);
+  }
   const exact = findNewest((e) => path.resolve(e.absPath) === resolved);
-  if (exact) return exact;
-  // A different spelling of the same file (short name, case, junction) resolves to the same key.
-  const { canonicalKey } = await import("./operations");
-  const wanted = await canonicalKey(resolved).catch(() => null);
-  return wanted ? findNewest((e) => e.key === wanted) : undefined;
+  // A retargeted junction must not redirect undo to another file's journal.
+  if (!wanted || (exact && exact.key !== wanted)) return exact;
+  return findNewest((e) => e.key === wanted);
 }
 
 /**
