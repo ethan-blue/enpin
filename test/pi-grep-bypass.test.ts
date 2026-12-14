@@ -43,7 +43,7 @@ async function exercise(engine: "native" | "node" | "missing") {
       this.stdin.write = function (this: NonNullable<ChildProcess["stdin"]>, chunk: unknown, ...rest: unknown[]) {
         try {
           const packet = JSON.parse(String(chunk));
-          if (packet.method === "tools/call" && packet.params?.name === "enpin_grep") captured.push(packet.params.arguments);
+          if (packet.method === "tools/call" && packet.params?.name === "grep") captured.push(packet.params.arguments);
         } catch {
           // Non-JSON fragments are not observed, never changed.
         }

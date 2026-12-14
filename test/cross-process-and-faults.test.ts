@@ -204,6 +204,6 @@ describe("Cross-process MCP concurrency, Windows complex paths, and typed fault 
 
     // 4. AGY selective alwaysLoad metadata is ONLY on the 3 core tools (read, edit, grep).
     const alwaysLoaded = MCP_TOOLS.filter((t) => (t as { _meta?: Record<string, unknown> })._meta?.["antigravity/alwaysLoad"] === true).map((t) => t.name);
-    expect(alwaysLoaded).toEqual(["enpin_read", "enpin_edit", "enpin_grep"]);
+    expect(alwaysLoaded).toEqual(["read", "edit", "grep"]);
   });
 });

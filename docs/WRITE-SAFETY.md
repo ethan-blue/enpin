@@ -2,7 +2,7 @@
 
 This document defines the exact safety boundary and trust model for `enpin` file mutations (`write`, `edit`, `apply_patch`, `normalize_eol`, `auto_fix_eol`, `convert`, and `undo`).
 
-With `--client agy`, `enpin_read` includes `[expectedVersion=<SHA-1>]` in its text for clients that hide structured results. Pass that digest to the next edit. The header is metadata and is excluded from file content.
+With `--client agy`, MCP `read` includes `[expectedVersion=<SHA-1>]` in its text for clients that hide structured results. Pass that digest to the next edit. The header is metadata and is excluded from file content.
 
 MCP undo accepts a file path, `#<undoId>` or `batch:<batchId>` in `target`. If omitted, it uses `path` or `file_path`. Only an unqualified undo selects the latest entry. Avoid bare numeric IDs.
 
@@ -75,11 +75,11 @@ Multi-file operations (`apply_patch`, `auto_fix_eol`, `undoBatch`) cannot be mad
 
 - **MCP protocol & multi-caller concurrency**:
   - **Cancellation**: `startMcpStdioServer` registers each request's `AbortController` at queue entry (never cancelling `initialize`), propagates `signal` into write/edit/patch/maintenance/undo paths, rejects duplicate active IDs (`-32600`) without breaking original cancellation ownership, and bounds admission by batch member count (`<= 64`) and raw bytes (`<= 32 MiB`) with zero responses for overloaded notifications.
-  - **Per-caller read receipts & multi-file `expectedVersions`**: `enpin_read` emits a structured `readReceipt` (`{ path, version, callerId? }`) and isolates baselines per `callerId` on `ReadScope.callerBaselines` so another logical agent's write on a shared MCP dispatcher never refreshes this caller's baseline. `enpin_apply_patch` accepts per-target `expectedVersions` (SHA-1 or `"absent"`) and `callerId` and validates all targets in preflight before touching disk.
+  - **Per-caller read receipts & multi-file `expectedVersions`**: MCP `read` emits a structured `readReceipt` (`{ path, version, callerId? }`) and isolates baselines per `callerId` on `ReadScope.callerBaselines` so another logical agent's write on a shared MCP dispatcher never refreshes this caller's baseline. MCP `patch` (`apply_patch`) accepts per-target `expectedVersions` (SHA-1 or `"absent"`) and `callerId` and validates all targets in preflight before touching disk.
   - **Three-state route evaluation (`src/routing.ts`)**: `evaluateEncodingRoute` classifies full file bytes plus project policy into `native_safe`, `protected_required`, or `insufficient_evidence` (never prefix-only sniffing), keeping 4 KiB/64 KiB ASCII-prefix + GBK-tail files, dual-valid `0xC2 0xA9` bytes under legacy rules, and ASCII/empty/new files in GBK/CRLF repos on the protected path.
   - **Fail-closed CLI check & honest doctor layers**: `enpin check` reports unreadable or missing paths as `READ_FAILED` (`unchecked: true`) with non-zero exit code; `enpin doctor` detects AGY project-level `.agents` MCP config shadowing and separates `protectionLayers` (`mcpRegistered`, `mcpPackageSmokePassed`, `liveHostVerification: "not_checked"`, `gitPreCommitEnforced`, `nativeToolGuard: "not_enforced_by_mcp"`).
   - **Local package-probe feedback**: Failed `doctor` package probes record a local event when diagnostics are enabled, deduplicating repeated same-stage failures on the same runtime and day. This does not check a configured host. Feedback stores no command, arguments, paths or child output; `feedback preview` stays local and never submits automatically.
-  - **Tool annotations**: Mutating MCP tools (`enpin_write`, `enpin_edit`, `enpin_apply_patch`, `enpin_fix`) declare `destructiveHint: true`; read-only tools declare `readOnlyHint: true, destructiveHint: false`.
+  - **Tool annotations**: Mutating MCP tools (`write`, `edit`, `patch`, `fix`) declare `destructiveHint: true`; read-only tools declare `readOnlyHint: true, destructiveHint: false`.
 - **Host setup adapters (`src/setup/adapters.ts`)**:
   - JSON merge updates only `command` and `args`, preserving unknown fields (`env`, `cwd`, `timeout`, permissions, extra flags) and refusing malformed or remote-URL entries.
   - Codex TOML updates surgically edit only `command` and `args`, inherit the host's approval policy by default (never injecting blanket `default_tools_approval_mode = "approve"`), respect multiline strings and `CODEX_HOME`, and refuse duplicate/inline/dotted/remote forms.

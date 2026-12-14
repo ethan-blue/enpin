@@ -95,13 +95,14 @@ describe("MCP cancellation, admission control, duplicate IDs, tool annotations, 
       h.sendRaw({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
       const list = await h.waitForId(2);
       const tools: any[] = list.result.tools;
+      expect(tools.map((t) => t.name)).toEqual(["read", "write", "edit", "patch", "grep", "check", "fix"]);
       const byName = new Map(tools.map((t) => [t.name, t]));
 
-      for (const ro of ["enpin_read", "enpin_grep", "enpin_check"]) {
+      for (const ro of ["read", "grep", "check"]) {
         expect(byName.get(ro)?.annotations?.readOnlyHint, ro).toBe(true);
         expect(byName.get(ro)?.annotations?.destructiveHint, ro).toBe(false);
       }
-      for (const mut of ["enpin_write", "enpin_edit", "enpin_apply_patch", "enpin_fix"]) {
+      for (const mut of ["write", "edit", "patch", "fix"]) {
         expect(byName.get(mut)?.annotations?.readOnlyHint, mut).toBe(false);
         expect(byName.get(mut)?.annotations?.destructiveHint, mut).toBe(true);
       }

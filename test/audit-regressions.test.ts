@@ -520,7 +520,7 @@ describe("P2 & Batch 3 · MCP JSON-RPC resilience, EOF drain, schema alignment, 
     expect(readFileSync(shared).equals(gbk("int v = 2; // 这是一个用于多智能体并发测试的共享文件\r\n"))).toBe(true);
 
     // MCP schemas declare file_path, expectedVersion, and explicit hashlines item properties.
-    const editSchema = MCP_TOOLS.find((t) => t.name === "enpin_edit")!.inputSchema;
+    const editSchema = MCP_TOOLS.find((t) => t.name === "edit")!.inputSchema;
     expect(editSchema.properties).toHaveProperty("file_path");
     expect(editSchema.properties).toHaveProperty("expectedVersion");
     expect(editSchema.properties.hashlines.items.properties).toHaveProperty("op");

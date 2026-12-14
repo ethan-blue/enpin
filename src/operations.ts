@@ -269,7 +269,7 @@ function mixedLineEndingError(absPath: string, locale?: LocaleMode, suggested?: 
     phase: "validate",
     outcome: "not_applied",
     retryable: false,
-    actionHint: `Normalize line endings first via enpin_fix(action='normalize_eol', to='${(suggested ?? "LF").toUpperCase()}').`,
+    actionHint: `Normalize line endings first via Enpin MCP fix(action='normalize_eol', to='${(suggested ?? "LF").toUpperCase()}').`,
     eol: "MIXED",
   });
 }
@@ -797,7 +797,7 @@ async function writeEncodedLocked(
           phase: "validate",
           outcome: "not_applied",
           retryable: true,
-          actionHint: "Re-read using enpin_read, then retry with the latest version.",
+          actionHint: "Re-read using Enpin MCP read, then retry with the latest version.",
           fileBytes: prevRaw?.length,
         },
       );
@@ -818,7 +818,7 @@ async function writeEncodedLocked(
       phase: "detect",
       outcome: "not_applied",
       retryable: false,
-      actionHint: "Inspect the file with enpin_check and resolve or declare its encoding before writing.",
+      actionHint: "Inspect the file with Enpin MCP check and resolve or declare its encoding before writing.",
       encoding: plan.verdict?.encoding,
       fileBytes: prevRaw?.length,
     });
@@ -858,7 +858,7 @@ async function writeEncodedLocked(
             phase: "validate",
             outcome: "not_applied",
             retryable: true,
-            actionHint: "Re-read using enpin_read, then rebuild the write.",
+            actionHint: "Re-read using Enpin MCP read, then rebuild the write.",
             fileBytes: prevRaw.length,
           },
         );
@@ -920,7 +920,7 @@ async function writeEncodedLocked(
           phase: "validate",
           outcome: "not_applied",
           retryable: true,
-          actionHint: "Re-read using enpin_read before retrying.",
+          actionHint: "Re-read using Enpin MCP read before retrying.",
         },
       );
     }

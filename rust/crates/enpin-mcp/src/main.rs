@@ -60,7 +60,7 @@ fn write_outcome_content(out: &enpin_core::store::WriteOutcome, path: &Path) -> 
 fn mcp_tools_schema() -> Value {
     json!([
         {
-            "name": "enpin_read",
+            "name": "read",
             "description": "Encoding-safe read (GBK/GB18030/CJK/UTF-16/UTF-8) returning SHA-1 version/readReceipt. Supports batch paths[], outline, symbol, ranges, offset/limit, hashlines.",
             "annotations": { "title": "Read File (Encoding-Safe)", "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
             "_meta": { "antigravity/alwaysLoad": true },
@@ -83,7 +83,7 @@ fn mcp_tools_schema() -> Value {
             }
         },
         {
-            "name": "enpin_write",
+            "name": "write",
             "description": "Gate-1/2/3 encoding-safe write (preserves encoding/BOM/EOL, atomic replace, expectedVersion/callerId guard, undo).",
             "annotations": { "title": "Write File (Encoding-Safe)", "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false },
             "inputSchema": {
@@ -101,7 +101,7 @@ fn mcp_tools_schema() -> Value {
             }
         },
         {
-            "name": "enpin_edit",
+            "name": "edit",
             "description": "Atomic encoding/BOM/EOL-preserving edit. Pass one of: edits, hashlines, patch, or wholeFile.",
             "annotations": { "title": "Edit File (Encoding-Safe)", "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false },
             "_meta": { "antigravity/alwaysLoad": true },
@@ -127,7 +127,7 @@ fn mcp_tools_schema() -> Value {
             }
         },
         {
-            "name": "enpin_apply_patch",
+            "name": "patch",
             "description": "Preflighted multi-file patch (Codex/Aider/diff) with atomic replacement per file, version checks, and batch undo.",
             "annotations": { "title": "Apply Multi-File Patch (Encoding-Safe)", "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false },
             "inputSchema": {
@@ -143,7 +143,7 @@ fn mcp_tools_schema() -> Value {
             }
         },
         {
-            "name": "enpin_grep",
+            "name": "grep",
             "description": "Multi-encoding in-process search (UTF-8/GBK/GB18030/CJK/UTF-16) with incremental trigram index. Supports filesOnly and hashlines.",
             "annotations": { "title": "Search Files (Multi-Encoding)", "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
             "_meta": { "antigravity/alwaysLoad": true },
@@ -172,7 +172,7 @@ fn mcp_tools_schema() -> Value {
             }
         },
         {
-            "name": "enpin_check",
+            "name": "check",
             "description": "Read-only encoding/BOM/EOL (path) or workspace health (no path); returns engine and serverVersion.",
             "annotations": { "title": "Check File or Workspace Encoding", "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
             "inputSchema": {
@@ -186,7 +186,7 @@ fn mcp_tools_schema() -> Value {
             }
         },
         {
-            "name": "enpin_fix",
+            "name": "fix",
             "description": "Gate-1/2 maintenance: normalize_eol, auto_fix_eol, convert, or undo (supports dryRun). Auto-fix is not cross-file atomic; a partial error may include the verified files and their undo target.",
             "annotations": { "title": "Fix Encoding / Line Endings / Undo", "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false },
             "inputSchema": {
@@ -386,6 +386,43 @@ fn validate_and_normalize_in_place(schema: &Value, value: &mut Value, path: &str
     Ok(())
 }
 
+fn canonical_tool_name(name: &str) -> Option<&'static str> {
+    match name {
+        "read" | "enpin_read" | "charset_read" => Some("read"),
+        "write" | "enpin_write" | "charset_write" => Some("write"),
+        "edit" | "enpin_edit" | "charset_edit" => Some("edit"),
+        "patch" | "enpin_apply_patch" | "charset_apply_patch" => Some("patch"),
+        "grep" | "enpin_grep" | "charset_grep" => Some("grep"),
+        "check" | "enpin_check" | "charset_check" => Some("check"),
+        "fix" | "enpin_fix" | "charset_fix" => Some("fix"),
+        _ => None,
+    }
+}
+
+fn incident_operation(name: &str) -> &'static str {
+    match canonical_tool_name(name) {
+        Some("patch") => "apply_patch",
+        Some(op) => op,
+        None => "unknown",
+    }
+}
+
+fn prefer_short_tool_names(mut text: String) -> String {
+    if text.contains("enpin_") {
+        text = text
+            .replace("; use enpin_apply_patch.", "; use patch.")
+            .replace(
+                ". Normalize via enpin_fix(action='normalize_eol') first.",
+                ". Normalize via fix(action='normalize_eol') first.",
+            )
+            .replace(
+                ". Use outline=true or enpin_grep to locate it.]",
+                ". Use outline=true or grep to locate it.]",
+            );
+    }
+    text
+}
+
 /// Validate and normalize one `tools/call` JSON-RPC request in place before scheduling.
 /// Returns `Some(isError_result)` on invalid arguments, or `None` when valid.
 pub fn check_tool_call_in_place(req: &mut Value) -> Option<Value> {
@@ -393,8 +430,10 @@ pub fn check_tool_call_in_place(req: &mut Value) -> Option<Value> {
         return None;
     }
     if let Some(name) = req.get_mut("params").and_then(|p| p.get_mut("name")) {
-        if let Some(suffix) = name.as_str().and_then(|s| s.strip_prefix("charset_")) {
-            *name = Value::String(format!("enpin_{suffix}"));
+        if let Some(canonical) = name.as_str().and_then(canonical_tool_name) {
+            if name.as_str() != Some(canonical) {
+                *name = Value::String(canonical.to_string());
+            }
         }
     }
     let schema = req
@@ -433,6 +472,7 @@ fn tool_text(text: String, mut structured: Value) -> Value {
 }
 
 fn tool_err(message: String, fallback_code: &str) -> Value {
+    let message = prefer_short_tool_names(message);
     let mut code = fallback_code;
     let mut outcome = "not_applied";
     if let Some(rest) = message.strip_prefix('[') {
@@ -600,7 +640,7 @@ fn read_one_file(
         _ => header,
     };
     let mixed_note = if snap.eol == LineEndingKind::MIXED {
-        "\n[EOL: MIXED (CRLF+LF) — edits/writes refused until normalized via enpin_fix(action='normalize_eol')]"
+        "\n[EOL: MIXED (CRLF+LF) — edits/writes refused until normalized via fix(action='normalize_eol')]"
     } else {
         ""
     };
@@ -612,6 +652,11 @@ fn read_one_file(
         // Zero-reparse fast path: reuse version-validated cached snapshot symbol table!
         let syms = snap.symbols();
         let sym_res = extract_symbol_view_from_symbols(&snap.text, &syms, sym_name, hashlines, Some(&badge), view_budget);
+        let sym_text = if sym_res.found {
+            sym_res.text
+        } else {
+            prefer_short_tool_names(sym_res.text)
+        };
         let meta = json!({
             "symbol": sym_name,
             "found": sym_res.found,
@@ -620,7 +665,7 @@ fn read_one_file(
             "endLine": sym_res.end_line,
             "candidates": if sym_res.candidates.len() > 1 { Value::from(serde_json::to_value(&sym_res.candidates).unwrap_or(Value::Null)) } else { Value::Null },
         });
-        (sym_res.text, sym_res.truncated, "symbol", Some(meta))
+        (sym_text, sym_res.truncated, "symbol", Some(meta))
     } else if outline {
         let syms = snap.symbols();
         let total_lines = snap.text.as_bytes().iter().filter(|&&b| b == b'\n').count() + usize::from(!snap.text.ends_with('\n') && !snap.text.is_empty());
@@ -680,13 +725,16 @@ fn read_one_file(
 }
 
 fn handle_tool_call(state: &ServerState, name: &str, args: &Value, cancel: Option<Arc<AtomicBool>>) -> Value {
+    let Some(canonical) = canonical_tool_name(name) else {
+        return tool_err(format!("[INVALID_INPUT; not_applied] Unknown tool: {name}"), "INVALID_INPUT");
+    };
     let base_cwd = match arg_str(args, "cwd") {
         Some(c) => resolve_path(&state.default_cwd, c),
         None => state.default_cwd.clone(),
     };
 
-    match name {
-        "enpin_read" => {
+    match canonical {
+        "read" => {
             let path_opt = arg_path(args);
             let paths_opt: Option<Vec<String>> = args.get("paths").and_then(|v| {
                 v.as_array().map(|arr| {
@@ -847,7 +895,7 @@ fn handle_tool_call(state: &ServerState, name: &str, args: &Value, cancel: Optio
             }
         }
 
-        "enpin_write" => {
+        "write" => {
             let Some(p) = arg_path(args) else {
                 return tool_err("[INVALID_INPUT; not_applied] path is required.".into(), "INVALID_INPUT");
             };
@@ -873,7 +921,7 @@ fn handle_tool_call(state: &ServerState, name: &str, args: &Value, cancel: Optio
             }
         }
 
-        "enpin_edit" => {
+        "edit" => {
             let Some(p) = arg_path(args) else {
                 return tool_err("[INVALID_INPUT; not_applied] path is required.".into(), "INVALID_INPUT");
             };
@@ -963,7 +1011,7 @@ fn handle_tool_call(state: &ServerState, name: &str, args: &Value, cancel: Optio
             }
         }
 
-        "enpin_apply_patch" => {
+        "patch" => {
             let Some(patch_text) = args.get("patch").and_then(|v| v.as_str()) else {
                 return tool_err("[INVALID_INPUT; not_applied] patch is required.".into(), "INVALID_INPUT");
             };
@@ -999,7 +1047,7 @@ fn handle_tool_call(state: &ServerState, name: &str, args: &Value, cancel: Optio
             }
         }
 
-        "enpin_grep" => {
+        "grep" => {
             let (pattern, literal) = match (arg_str(args, "pattern"), args["patterns"].as_array()) {
                 (Some(p), None) if !p.is_empty() => (p.to_string(), arg_bool(args, "literal").unwrap_or(false)),
                 (None, Some(items))
@@ -1060,7 +1108,7 @@ fn handle_tool_call(state: &ServerState, name: &str, args: &Value, cancel: Optio
             }
         }
 
-        "enpin_check" => {
+        "check" => {
             if let Some(p) = arg_path(args) {
                 let abs = resolve_path(&base_cwd, p);
                 // Fast path: reuse FileStamp + config-validated cached snapshot (zero redundant read/classify, never mutates baselines!).
@@ -1203,7 +1251,7 @@ fn handle_tool_call(state: &ServerState, name: &str, args: &Value, cancel: Optio
             }
         }
 
-        "enpin_fix" => {
+        "fix" => {
             let Some(action) = arg_str(args, "action") else {
                 return tool_err("[INVALID_INPUT; not_applied] action is required.".into(), "INVALID_INPUT");
             };
@@ -1354,7 +1402,7 @@ fn handle_jsonrpc(state: &ServerState, req: &Value, cancel: Option<Arc<AtomicBoo
                 let error = &result["structuredContent"];
                 let code = error["code"].as_str().unwrap_or("unknown");
                 let outcome = error["outcome"].as_str().unwrap_or("unknown");
-                incidents::record(&state.client, code, tool_name.strip_prefix("enpin_").unwrap_or("unknown"), outcome);
+                incidents::record(&state.client, code, incident_operation(tool_name), outcome);
             }
             result
         }
@@ -1713,14 +1761,17 @@ fn classify_dispatch_lane(req: &Value, default_cwd: &Path) -> (DispatchLane, Poo
         return (DispatchLane::WriteGlobal, PoolKind::Interactive);
     };
     let tool = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    let Some(canonical_tool) = canonical_tool_name(tool) else {
+        return (DispatchLane::WriteGlobal, PoolKind::Interactive);
+    };
     let args = params.get("arguments").unwrap_or_else(|| empty_json_object());
     let cwd = arg_str(args, "cwd")
         .map(|c| resolve_path(default_cwd, c))
         .unwrap_or_else(|| default_cwd.to_path_buf());
     let key_for = |raw: &str| normalize_path_key(&resolve_path(&cwd, raw));
 
-    match tool {
-        "enpin_read" => {
+    match canonical_tool {
+        "read" => {
             if let Some(arr) = args.get("paths").and_then(|v| v.as_array()) {
                 let mut keys: Vec<String> = arr
                     .iter()
@@ -1737,22 +1788,22 @@ fn classify_dispatch_lane(req: &Value, default_cwd: &Path) -> (DispatchLane, Poo
             }
             (DispatchLane::ReadGlobal, PoolKind::Interactive)
         }
-        "enpin_check" => {
+        "check" => {
             if let Some(p) = arg_path(args) {
                 (DispatchLane::ReadPaths(vec![key_for(p)]), PoolKind::Interactive)
             } else {
                 (DispatchLane::ReadGlobal, PoolKind::Bulk)
             }
         }
-        "enpin_grep" => (DispatchLane::ReadGlobal, PoolKind::Bulk),
-        "enpin_write" | "enpin_edit" => {
+        "grep" => (DispatchLane::ReadGlobal, PoolKind::Bulk),
+        "write" | "edit" => {
             if let Some(p) = arg_path(args) {
                 (DispatchLane::WritePaths(vec![key_for(p)]), PoolKind::Interactive)
             } else {
                 (DispatchLane::WriteGlobal, PoolKind::Interactive)
             }
         }
-        "enpin_apply_patch" => {
+        "patch" => {
             if let Some(patch_str) = args.get("patch").and_then(|v| v.as_str()) {
                 if let Ok(ops) = parse_multi_file_patch(patch_str) {
                     let mut keys = Vec::new();
@@ -1778,7 +1829,7 @@ fn classify_dispatch_lane(req: &Value, default_cwd: &Path) -> (DispatchLane, Poo
             }
             (DispatchLane::WriteGlobal, PoolKind::Interactive)
         }
-        "enpin_fix" => {
+        "fix" => {
             let action = arg_str(args, "action").unwrap_or("");
             if (action == "normalize_eol" || action == "convert") && arg_path(args).is_some() {
                 (DispatchLane::WritePaths(vec![key_for(arg_path(args).unwrap())]), PoolKind::Interactive)
@@ -2378,5 +2429,472 @@ mod reverse_undo_receipt_tests {
         assert_eq!(row["completedCount"], 0);
         assert_eq!(row["failedOperationMayHaveMutated"], true);
         assert_eq!(row["retryable"], false);
+    }
+}
+
+
+#[cfg(test)]
+mod tool_name_compat_tests {
+    use super::*;
+    use enpin_core::encoding::encode_strict;
+    use std::io::Cursor;
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+    struct TempWorkspace {
+        root: PathBuf,
+    }
+
+    impl TempWorkspace {
+        fn new(prefix: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let n = SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+            let root = std::env::temp_dir().join(format!(
+                "enpin-mcp-test-{prefix}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(&root).expect("create temp workspace");
+            Self { root }
+        }
+    }
+
+    impl Drop for TempWorkspace {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn make_state(root: &Path) -> Arc<ServerState> {
+        Arc::new(ServerState {
+            default_cwd: root.to_path_buf(),
+            store: CharsetStore::new(),
+            search: Arc::new(SearchEngine::new(8 * 1024 * 1024, 1)),
+            default_hashlines: false,
+            client: "generic".to_string(),
+        })
+    }
+
+    #[test]
+    fn tools_list_exposes_only_seven_short_names_with_clean_descriptions() {
+        let ws = TempWorkspace::new("list");
+        let state = make_state(&ws.root);
+        let req = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
+        let resp = handle_jsonrpc(&state, &req, None).expect("tools/list response");
+        let tools = resp["result"]["tools"].as_array().expect("tools array");
+        let names: Vec<&str> = tools
+            .iter()
+            .map(|t| t["name"].as_str().expect("tool name"))
+            .collect();
+        assert_eq!(
+            names,
+            vec!["read", "write", "edit", "patch", "grep", "check", "fix"]
+        );
+        for tool in tools {
+            let name = tool["name"].as_str().unwrap();
+            assert!(!name.starts_with("enpin_") && !name.starts_with("charset_"));
+            let desc = tool["description"].as_str().unwrap_or("");
+            assert!(
+                !desc.contains("enpin_") && !desc.contains("charset_"),
+                "description for {name} still mentions legacy name: {desc}"
+            );
+        }
+    }
+
+    #[test]
+    fn tools_call_normalizes_short_enpin_and_charset_names_and_rejects_unknown() {
+        let ws = TempWorkspace::new("aliases");
+        let state = make_state(&ws.root);
+
+        let groups: [(&str, [&str; 3], Value); 7] = [
+            ("read", ["read", "enpin_read", "charset_read"], json!({ "path": "a.txt" })),
+            ("write", ["write", "enpin_write", "charset_write"], json!({ "path": "a.txt", "content": "hi" })),
+            (
+                "edit",
+                ["edit", "enpin_edit", "charset_edit"],
+                json!({ "path": "a.txt", "edits": { "oldText": "a", "newText": "b" } }),
+            ),
+            ("patch", ["patch", "enpin_apply_patch", "charset_apply_patch"], json!({ "patch": "*** Begin Patch\n*** End Patch" })),
+            ("grep", ["grep", "enpin_grep", "charset_grep"], json!({ "pattern": "hi" })),
+            ("check", ["check", "enpin_check", "charset_check"], json!({ "path": "a.txt" })),
+            ("fix", ["fix", "enpin_fix", "charset_fix"], json!({ "action": "auto_fix_eol", "dryRun": true })),
+        ];
+
+        for (expected_canonical, aliases, sample_args) in groups {
+            for alias in aliases {
+                let mut req = json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": { "name": alias, "arguments": sample_args }
+                });
+                assert!(
+                    check_tool_call_in_place(&mut req).is_none(),
+                    "valid call should pass schema check for {alias}"
+                );
+                assert_eq!(req["params"]["name"], expected_canonical);
+                if expected_canonical == "edit" {
+                    assert!(req["params"]["arguments"]["edits"].is_array());
+                }
+
+                let raw_req = json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": { "name": alias, "arguments": sample_args }
+                });
+                let (lane, pool) = classify_dispatch_lane(&raw_req, &ws.root);
+                match expected_canonical {
+                    "read" | "check" => {
+                        assert!(matches!(lane, DispatchLane::ReadPaths(_)));
+                        assert!(pool == PoolKind::Interactive);
+                    }
+                    "grep" => {
+                        assert!(matches!(lane, DispatchLane::ReadGlobal));
+                        assert!(pool == PoolKind::Bulk);
+                    }
+                    "write" | "edit" | "patch" => {
+                        assert!(pool == PoolKind::Interactive);
+                        assert!(matches!(lane, DispatchLane::WritePaths(_) | DispatchLane::WriteGlobal));
+                    }
+                    "fix" => {
+                        assert!(pool == PoolKind::Interactive);
+                        assert!(matches!(lane, DispatchLane::WriteGlobal));
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+
+        // Invalid arguments for legacy names are still rejected by schema validation.
+        let mut bad_patch = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "charset_apply_patch", "arguments": {} }
+        });
+        let err = check_tool_call_in_place(&mut bad_patch).expect("missing patch rejected");
+        assert_eq!(err["isError"], true);
+        assert_eq!(err["structuredContent"]["code"], "INVALID_INPUT");
+
+        // Unknown names (including unshipped combinations) remain rejected.
+        for unknown in ["enpin_patch", "charset_patch", "unknown_tool"] {
+            let mut req = json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": { "name": unknown, "arguments": {} }
+            });
+            assert!(check_tool_call_in_place(&mut req).is_none());
+            let resp = handle_jsonrpc(&state, &req, None).expect("unknown tool response");
+            assert_eq!(resp["result"]["isError"], true);
+            assert_eq!(resp["result"]["structuredContent"]["code"], "INVALID_INPUT");
+            assert!(resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("Unknown tool: {unknown}")));
+        }
+    }
+
+    #[test]
+    fn incident_operation_keeps_diagnostic_contract_unchanged() {
+        for (input, expected) in [
+            ("read", "read"),
+            ("enpin_read", "read"),
+            ("charset_read", "read"),
+            ("write", "write"),
+            ("enpin_write", "write"),
+            ("charset_write", "write"),
+            ("edit", "edit"),
+            ("enpin_edit", "edit"),
+            ("charset_edit", "edit"),
+            ("patch", "apply_patch"),
+            ("enpin_apply_patch", "apply_patch"),
+            ("charset_apply_patch", "apply_patch"),
+            ("grep", "grep"),
+            ("enpin_grep", "grep"),
+            ("charset_grep", "grep"),
+            ("check", "check"),
+            ("enpin_check", "check"),
+            ("charset_check", "check"),
+            ("fix", "fix"),
+            ("enpin_fix", "fix"),
+            ("charset_fix", "fix"),
+            ("enpin_patch", "unknown"),
+            ("bogus", "unknown"),
+        ] {
+            assert_eq!(incident_operation(input), expected, "for {input}");
+        }
+    }
+
+    #[test]
+    fn all_tools_execute_across_aliases_with_protections_and_structured_output() {
+        let ws = TempWorkspace::new("e2e");
+        let gbk_path = ws.root.join("gbk.c");
+        let gbk_bytes = encode_strict("// 中文注释\r\nint value = 1;\r\n", "GBK", false).unwrap();
+        fs::write(&gbk_path, &gbk_bytes).unwrap();
+
+        let state = make_state(&ws.root);
+
+        // 1. read via short name, enpin_read, charset_read
+        let read_res = handle_tool_call(&state, "read", &json!({ "path": "gbk.c" }), None);
+        assert_ne!(read_res["isError"], true);
+        let ver = read_res["structuredContent"]["version"].as_str().unwrap().to_string();
+        assert_eq!(read_res["structuredContent"]["encoding"], "GBK");
+        assert_eq!(read_res["structuredContent"]["eol"], "CRLF");
+        assert_eq!(read_res["structuredContent"]["readReceipt"]["version"], ver);
+
+        for alias in ["enpin_read", "charset_read"] {
+            let res = handle_tool_call(&state, alias, &json!({ "path": "gbk.c" }), None);
+            assert_eq!(res["structuredContent"]["version"], ver);
+            assert_eq!(res["structuredContent"]["encoding"], "GBK");
+        }
+
+        // 2. write protection: stale expectedVersion fails, matching succeeds
+        let stale_write = handle_tool_call(
+            &state,
+            "write",
+            &json!({
+                "path": "gbk.c",
+                "content": "// 中文注释\nint value = 2;\n",
+                "expectedVersion": "0000000000000000000000000000000000000000"
+            }),
+            None,
+        );
+        assert_eq!(stale_write["isError"], true);
+        assert_eq!(stale_write["structuredContent"]["code"], "STALE_VERSION");
+
+        let unmappable_write = handle_tool_call(
+            &state,
+            "enpin_write",
+            &json!({
+                "path": "gbk.c",
+                "content": "// café 🚀\nint value = 2;\n",
+                "expectedVersion": ver
+            }),
+            None,
+        );
+        assert_eq!(unmappable_write["isError"], true);
+        assert_eq!(unmappable_write["structuredContent"]["code"], "UNMAPPABLE");
+
+        // 3. edit via short name preserves GBK + CRLF and returns structured output
+        let edit_res = handle_tool_call(
+            &state,
+            "edit",
+            &json!({
+                "path": "gbk.c",
+                "edits": [{ "oldText": "int value = 1;", "newText": "int value = 2;" }],
+                "expectedVersion": ver
+            }),
+            None,
+        );
+        assert_ne!(edit_res["isError"], true);
+        assert_eq!(edit_res["structuredContent"]["encoding"], "GBK");
+        assert_eq!(edit_res["structuredContent"]["eol"], "CRLF");
+        assert!(edit_res["structuredContent"]["bytesOnDisk"].as_u64().unwrap() > 0);
+        let ver_after_edit = edit_res["structuredContent"]["version"].as_str().unwrap().to_string();
+
+        // 4. patch via short name, enpin_apply_patch, and charset_apply_patch
+        let patch_body = "*** Begin Patch\n*** Update File: gbk.c\n@@\n-int value = 2;\n+int value = 3;\n*** End Patch";
+        let patch_res = handle_tool_call(
+            &state,
+            "patch",
+            &json!({
+                "patch": patch_body,
+                "expectedVersions": { "gbk.c": ver_after_edit }
+            }),
+            None,
+        );
+        assert_ne!(patch_res["isError"], true);
+        assert_eq!(patch_res["structuredContent"]["files"][0]["path"], "gbk.c");
+        assert!(patch_res["structuredContent"].get("batch_id").is_some());
+        assert!(patch_res["structuredContent"]["summary"].is_string());
+
+        let reread = handle_tool_call(&state, "read", &json!({ "path": "gbk.c" }), None);
+        let ver_after_patch = reread["structuredContent"]["version"].as_str().unwrap().to_string();
+
+        let legacy_patch = "*** Begin Patch\n*** Update File: gbk.c\n@@\n-int value = 3;\n+int value = 4;\n*** End Patch";
+        let legacy_patch_res = handle_tool_call(
+            &state,
+            "enpin_apply_patch",
+            &json!({
+                "patch": legacy_patch,
+                "expectedVersions": { "gbk.c": ver_after_patch }
+            }),
+            None,
+        );
+        assert_ne!(legacy_patch_res["isError"], true);
+
+        let reread2 = handle_tool_call(&state, "read", &json!({ "path": "gbk.c" }), None);
+        let ver_after_legacy_patch = reread2["structuredContent"]["version"].as_str().unwrap().to_string();
+
+        let charset_patch = "*** Begin Patch\n*** Update File: gbk.c\n@@\n-int value = 4;\n+int value = 5;\n*** End Patch";
+        let charset_patch_res = handle_tool_call(
+            &state,
+            "charset_apply_patch",
+            &json!({
+                "patch": charset_patch,
+                "expectedVersions": { "gbk.c": ver_after_legacy_patch }
+            }),
+            None,
+        );
+        assert_ne!(charset_patch_res["isError"], true);
+
+        // 5. grep finds GBK Chinese text
+        for alias in ["grep", "enpin_grep", "charset_grep"] {
+            let grep_res = handle_tool_call(&state, alias, &json!({ "pattern": "中文注释" }), None);
+            assert_ne!(grep_res["isError"], true);
+            assert_eq!(grep_res["structuredContent"]["matchCount"], 1);
+        }
+
+        // 6. check file & workspace
+        let check_res = handle_tool_call(&state, "check", &json!({ "path": "gbk.c" }), None);
+        assert_eq!(check_res["structuredContent"]["encoding"], "GBK");
+        assert_eq!(check_res["structuredContent"]["engine"], "rust-native");
+        assert_eq!(check_res["structuredContent"]["serverVersion"], SERVER_VERSION);
+
+        let ws_check = handle_tool_call(&state, "charset_check", &json!({}), None);
+        assert_eq!(ws_check["structuredContent"]["ok"], true);
+        assert_eq!(ws_check["structuredContent"]["engine"], "rust-native");
+
+        // 7. fix (normalize_eol & undo)
+        let norm_res = handle_tool_call(
+            &state,
+            "fix",
+            &json!({ "action": "normalize_eol", "path": "gbk.c", "to": "LF" }),
+            None,
+        );
+        assert_eq!(norm_res["structuredContent"]["ok"], true);
+        assert_eq!(norm_res["structuredContent"]["changed"], true);
+
+        let undo_res = handle_tool_call(&state, "enpin_fix", &json!({ "action": "undo", "path": "gbk.c" }), None);
+        assert_eq!(undo_res["structuredContent"]["ok"], true);
+    }
+
+    #[test]
+    fn returned_hints_prefer_short_names_without_mutating_file_content() {
+        let ws = TempWorkspace::new("hints");
+        let mixed_path = ws.root.join("mixed.txt");
+        fs::write(&mixed_path, b"first\r\nsecond\n").unwrap();
+
+        let literal_path = ws.root.join("literals.txt");
+        let literal_content = "Keep literal references: . Use outline=true or enpin_grep to locate it.] and ; use enpin_apply_patch. and Normalize via enpin_fix(action='normalize_eol') first.\n";
+        fs::write(&literal_path, literal_content).unwrap();
+
+        let state = make_state(&ws.root);
+
+        // Mixed-EOL read note recommends fix(action='normalize_eol')
+        let mixed_read = handle_tool_call(&state, "read", &json!({ "path": "mixed.txt" }), None);
+        let read_text = mixed_read["content"][0]["text"].as_str().unwrap();
+        assert!(read_text.contains("fix(action='normalize_eol')"), "got: {read_text}");
+        assert!(!read_text.contains("enpin_fix"), "got: {read_text}");
+
+        // Mixed-EOL write refusal recommends fix(action='normalize_eol')
+        let ver = mixed_read["structuredContent"]["version"].as_str().unwrap();
+        let mixed_write = handle_tool_call(
+            &state,
+            "write",
+            &json!({ "path": "mixed.txt", "content": "x\n", "expectedVersion": ver }),
+            None,
+        );
+        assert_eq!(mixed_write["isError"], true);
+        let err_text = mixed_write["content"][0]["text"].as_str().unwrap();
+        assert!(err_text.contains("fix(action='normalize_eol')"), "got: {err_text}");
+        assert!(!err_text.contains("enpin_fix"), "got: {err_text}");
+        assert_eq!(mixed_write["structuredContent"]["message"], err_text);
+
+        // Single-file edit structural patch error recommends patch
+        let lit_read = handle_tool_call(&state, "read", &json!({ "path": "literals.txt" }), None);
+        let lit_ver = lit_read["structuredContent"]["version"].as_str().unwrap();
+        let bad_edit = handle_tool_call(
+            &state,
+            "edit",
+            &json!({
+                "path": "literals.txt",
+                "patch": "*** Begin Patch\n*** Update File: literals.txt\n*** Move to: moved.txt\n@@\n-a\n+b\n*** End Patch",
+                "expectedVersion": lit_ver
+            }),
+            None,
+        );
+        assert_eq!(bad_edit["isError"], true);
+        let bad_edit_text = bad_edit["content"][0]["text"].as_str().unwrap();
+        assert!(bad_edit_text.contains("; use patch."), "got: {bad_edit_text}");
+        assert!(!bad_edit_text.contains("enpin_apply_patch"), "got: {bad_edit_text}");
+
+        // Missing symbol hint recommends grep
+        let missing_sym = handle_tool_call(
+            &state,
+            "read",
+            &json!({ "path": "literals.txt", "symbol": "no_such_symbol" }),
+            None,
+        );
+        let sym_text = missing_sym["content"][0]["text"].as_str().unwrap();
+        assert!(sym_text.contains("Use outline=true or grep to locate it."), "got: {sym_text}");
+        assert!(!sym_text.contains("enpin_grep"), "got: {sym_text}");
+
+        // Reading actual file contents preserves literal enpin_* strings verbatim
+        let lit_text = lit_read["content"][0]["text"].as_str().unwrap();
+        assert!(lit_text.contains(literal_content.trim_end()), "got: {lit_text}");
+    }
+
+    #[test]
+    fn serve_session_handles_tools_list_and_legacy_and_short_calls() {
+        let ws = TempWorkspace::new("session");
+        fs::write(ws.root.join("note.txt"), "hello\n").unwrap();
+
+        let state = make_state(&ws.root);
+        let pools = Arc::new(Pools::new(2));
+
+        let input = [
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}).to_string(),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}).to_string(),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"charset_read","arguments":{"path":"note.txt"}}}).to_string(),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"enpin_apply_patch","arguments":{"patch":"*** Begin Patch\n*** Update File: note.txt\n@@\n-hello\n+world\n*** End Patch"}}}).to_string(),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"patch","arguments":{"patch":"*** Begin Patch\n*** Update File: note.txt\n@@\n-world\n+final\n*** End Patch"}}}).to_string(),
+            json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"enpin_fix","arguments":{"action":"bogus"}}}).to_string(),
+        ]
+        .join("\n")
+            + "\n";
+
+        let out_buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        struct SharedVecWriter(Arc<Mutex<Vec<u8>>>);
+        impl Write for SharedVecWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().write(buf)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.0.lock().flush()
+            }
+        }
+
+        serve_session(
+            Cursor::new(input.into_bytes()),
+            Box::new(SharedVecWriter(Arc::clone(&out_buf))),
+            state,
+            pools,
+        );
+
+        let raw_out = String::from_utf8(out_buf.lock().clone()).expect("utf8 output");
+        let mut by_id: HashMap<u64, Value> = HashMap::new();
+        for line in raw_out.lines().filter(|l| !l.trim().is_empty()) {
+            let v: Value = serde_json::from_str(line).expect("valid jsonrpc line");
+            let id = v["id"].as_u64().expect("numeric id");
+            by_id.insert(id, v);
+        }
+
+        let listed: Vec<&str> = by_id[&2]["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(listed, vec!["read", "write", "edit", "patch", "grep", "check", "fix"]);
+
+        assert_ne!(by_id[&3]["result"]["isError"], true);
+        assert!(by_id[&3]["result"]["content"][0]["text"].as_str().unwrap().contains("hello"));
+        assert_ne!(by_id[&4]["result"]["isError"], true);
+        assert_ne!(by_id[&5]["result"]["isError"], true);
+        assert_eq!(fs::read_to_string(ws.root.join("note.txt")).unwrap(), "final\n");
+        assert_eq!(by_id[&6]["result"]["isError"], true);
+        assert_eq!(by_id[&6]["result"]["structuredContent"]["code"], "INVALID_INPUT");
     }
 }

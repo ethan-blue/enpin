@@ -8,6 +8,13 @@
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-14
+
+### 变更
+
+- **MCP 工具改为短名称（`tools/list`）**：`enpin-mcp` 的 `tools/list` 现仅公开短名 `read`、`write`、`edit`、`grep`、`patch`、`check` 与 `fix`（其中 `patch` 对应多文件 `apply_patch`）。
+- **隐藏调用兼容与权限迁移**：旧版 `enpin_*` 与 `charset_*` 工具名仍作为隐藏兼容别名在 `tools/call` 中保留支持。已有 MCP 客户端升级后可能需要重新连接或刷新工具发现，宿主权限规则也需同步迁移至短名（例如 `mcp__enpin__read`）。Pi 自身工具（`read`、`write`、`edit`、`apply_patch`、`grep`）保持不变。
+
 ## [0.3.0] - 2026-12-14
 
 - 项目更名为 Enpin。独立 MCP 服务和 CLI 无需安装 Pi。旧命令、配置和工具调用的兼容规则见[迁移指南](docs/zh-CN/INSTALL.md)。

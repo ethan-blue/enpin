@@ -140,7 +140,7 @@ async function loadEditableTarget(absPath: string): Promise<{ raw: Buffer; encod
     throw new CharsetFault(`[GATE3_REJECTED; not_applied] Refused to modify ${plan.verdict.kind.toUpperCase()} file: ${absPath}`, {
       code: plan.verdict.kind === "binary" ? "BINARY_FILE" : "UNKNOWN_ENCODING",
       category: "policy", phase: "detect", outcome: "not_applied", retryable: false,
-      actionHint: "Inspect the file with enpin_check before attempting conversion.", fileBytes: raw.length,
+      actionHint: "Inspect the file with Enpin MCP check before attempting conversion.", fileBytes: raw.length,
     });
   }
   // Maintenance decodes the existing bytes, not the configured target for future writes.
@@ -486,7 +486,7 @@ export async function convertFileEncoding(
         `[MIXED_EOL; not_applied] Refused to convert ${absPath}: file has mixed CRLF/LF. Run /enpin-normalize-eol first.`,
         {
           code: "MIXED_EOL", category: "policy", phase: "validate", outcome: "not_applied", retryable: false,
-          actionHint: "Normalize line endings via enpin_fix(action='normalize_eol') before converting encoding.",
+          actionHint: "Normalize line endings via Enpin MCP fix(action='normalize_eol') before converting encoding.",
           eol: "MIXED",
         },
       );

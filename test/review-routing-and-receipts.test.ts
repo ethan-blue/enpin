@@ -184,7 +184,7 @@ describe("Shared-MCP per-caller read receipts & multi-file expectedVersions", ()
     const dispatcher = createMcpDispatcher(dir);
 
     // Agent A reads v1 with callerId="agent-a" and receives a structured readReceipt.
-    const readA = await callMcp(dispatcher, "enpin_read", { path: "shared.c", callerId: "agent-a" }, 1);
+    const readA = await callMcp(dispatcher, "read", { path: "shared.c", callerId: "agent-a" }, 1);
     expect(readA.isError).toBeFalsy();
     const v1 = readA.structuredContent?.version as string;
     expect(v1).toMatch(/^[a-f0-9]{40}$/);
@@ -195,30 +195,30 @@ describe("Shared-MCP per-caller read receipts & multi-file expectedVersions", ()
     });
 
     // Agent B reads v1 and writes v2 using callerId="agent-b".
-    const readB = await callMcp(dispatcher, "enpin_read", { path: "shared.c", callerId: "agent-b" }, 2);
+    const readB = await callMcp(dispatcher, "read", { path: "shared.c", callerId: "agent-b" }, 2);
     expect(readB.isError).toBeFalsy();
     const writeB = await callMcp(
       dispatcher,
-      "enpin_write",
+      "write",
       { path: "shared.c", content: "// 代理B修改\r\nint x = 2;\r\n", callerId: "agent-b" },
       3,
     );
     expect(writeB.isError).toBeFalsy();
 
-    // Agent A attempts enpin_write WITHOUT expectedVersion (only callerId="agent-a") -> MUST be rejected!
+    // Agent A attempts write WITHOUT expectedVersion (only callerId="agent-a") -> MUST be rejected!
     const writeA = await callMcp(
       dispatcher,
-      "enpin_write",
+      "write",
       { path: "shared.c", content: "// 代理A覆盖\r\nint x = 99;\r\n", callerId: "agent-a" },
       4,
     );
     expect(writeA.isError).toBe(true);
     expect(errorCodeOf(writeA)).toBe("STALE_VERSION");
 
-    // Agent A attempts enpin_edit WITHOUT expectedVersion (only callerId="agent-a") -> MUST also be rejected!
+    // Agent A attempts edit WITHOUT expectedVersion (only callerId="agent-a") -> MUST also be rejected!
     const editA = await callMcp(
       dispatcher,
-      "enpin_edit",
+      "edit",
       { path: "shared.c", edits: [{ oldText: "int x = 2;", newText: "int x = 100;" }], callerId: "agent-a" },
       5,
     );
@@ -231,7 +231,7 @@ describe("Shared-MCP per-caller read receipts & multi-file expectedVersions", ()
     // Agent B's own chained write still succeeds because B's own receipt advanced to v2.
     const writeB2 = await callMcp(
       dispatcher,
-      "enpin_write",
+      "write",
       { path: "shared.c", content: "// 代理B二次修改\r\nint x = 3;\r\n", callerId: "agent-b" },
       6,
     );
@@ -239,7 +239,7 @@ describe("Shared-MCP per-caller read receipts & multi-file expectedVersions", ()
     expect(iconv.decode(readFileSync(file), "GBK")).toBe("// 代理B二次修改\r\nint x = 3;\r\n");
   });
 
-  it("enforces per-file expectedVersions (including 'absent') and callerId atomically in enpin_apply_patch", async () => {
+  it("enforces per-file expectedVersions (including 'absent') and callerId atomically in patch", async () => {
     const dir = makeTempDir("enpin-patch-versions-");
     writeFileSync(path.join(dir, ".enpin.json"), JSON.stringify({ sourceEncoding: "GBK" }), "utf8");
     const fileA = path.join(dir, "a.c");
@@ -248,8 +248,8 @@ describe("Shared-MCP per-caller read receipts & multi-file expectedVersions", ()
     writeFileSync(fileB, iconv.encode("// 文件B\r\nint b = 1;\r\n", "GBK"));
 
     const dispatcher = createMcpDispatcher(dir);
-    const rA = await callMcp(dispatcher, "enpin_read", { path: "a.c", callerId: "agent-a" }, 1);
-    const rB = await callMcp(dispatcher, "enpin_read", { path: "b.c", callerId: "agent-a" }, 2);
+    const rA = await callMcp(dispatcher, "read", { path: "a.c", callerId: "agent-a" }, 1);
+    const rB = await callMcp(dispatcher, "read", { path: "b.c", callerId: "agent-a" }, 2);
     const vA = rA.structuredContent?.version as string;
     const vB = rB.structuredContent?.version as string;
 
@@ -272,7 +272,7 @@ describe("Shared-MCP per-caller read receipts & multi-file expectedVersions", ()
     // 1. Stale version on b.c must reject the ENTIRE multi-file patch (0 files mutated, c.c not created).
     const staleRes = await callMcp(
       dispatcher,
-      "enpin_apply_patch",
+      "patch",
       {
         patch,
         expectedVersions: {
@@ -288,16 +288,16 @@ describe("Shared-MCP per-caller read receipts & multi-file expectedVersions", ()
     expect(iconv.decode(readFileSync(fileB), "GBK")).toContain("int b = 1;");
     expect(() => readFileSync(path.join(dir, "c.c"))).toThrow();
 
-    // 2. Agent B edits a.c -> Agent A's apply_patch with callerId="agent-a" (even without expectedVersions) fails preflight cleanly.
+    // 2. Agent B edits a.c -> Agent A's patch with callerId="agent-a" (even without expectedVersions) fails preflight cleanly.
     await callMcp(
       dispatcher,
-      "enpin_edit",
+      "edit",
       { path: "a.c", edits: [{ oldText: "int a = 1;", newText: "int a = 2;" }], callerId: "agent-b" },
       4,
     );
     const callerConflict = await callMcp(
       dispatcher,
-      "enpin_apply_patch",
+      "patch",
       { patch, callerId: "agent-a" },
       5,
     );
@@ -305,12 +305,12 @@ describe("Shared-MCP per-caller read receipts & multi-file expectedVersions", ()
     expect(iconv.decode(readFileSync(fileB), "GBK")).toContain("int b = 1;");
 
     // 3. Re-read a.c, pass exact expectedVersions + "absent" for c.c -> succeeds atomically!
-    const rA2 = await callMcp(dispatcher, "enpin_read", { path: "a.c", callerId: "agent-a" }, 6);
+    const rA2 = await callMcp(dispatcher, "read", { path: "a.c", callerId: "agent-a" }, 6);
     const vA2 = rA2.structuredContent?.version as string;
     const patch2 = patch.replace("-int a = 1;", "-int a = 2;");
     const okRes = await callMcp(
       dispatcher,
-      "enpin_apply_patch",
+      "patch",
       {
         patch: patch2,
         callerId: "agent-a",
@@ -330,7 +330,7 @@ describe("Shared-MCP per-caller read receipts & multi-file expectedVersions", ()
     // 4. Attempting to add an already-existing file with expectedVersions["c.c"] = "absent" returns STALE_VERSION/STALE_READ conflict.
     const addExisting = await callMcp(
       dispatcher,
-      "enpin_apply_patch",
+      "patch",
       {
         patch: "*** Begin Patch\n*** Add File: c.c\n+int dup = 1;\n*** End Patch",
         expectedVersions: { "c.c": "absent" },
@@ -343,18 +343,18 @@ describe("Shared-MCP per-caller read receipts & multi-file expectedVersions", ()
 
   it("keeps all 7 MCP tools discoverable, compacts upfront schema size, and keeps alwaysLoad on the 3 core tools", () => {
     expect(MCP_TOOLS.map((t) => t.name)).toEqual([
-      "enpin_read",
-      "enpin_write",
-      "enpin_edit",
-      "enpin_apply_patch",
-      "enpin_grep",
-      "enpin_check",
-      "enpin_fix",
+      "read",
+      "write",
+      "edit",
+      "patch",
+      "grep",
+      "check",
+      "fix",
     ]);
     const alwaysLoad = MCP_TOOLS.filter((t) => (t as { _meta?: Record<string, unknown> })._meta?.["antigravity/alwaysLoad"] === true).map(
       (t) => t.name,
     );
-    expect(alwaysLoad).toEqual(["enpin_read", "enpin_edit", "enpin_grep"]);
+    expect(alwaysLoad).toEqual(["read", "edit", "grep"]);
     // Compact JSON stayed strictly below the v0.1.12 baseline (8,448 B) even after adding callerId & expectedVersions.
     expect(Buffer.byteLength(JSON.stringify(MCP_TOOLS), "utf8")).toBeLessThan(8000);
   });
@@ -410,12 +410,38 @@ describe("CLI check fail-closed, doctor .agents shadowing & protectionLayers, an
         client: string;
         readOnlyReference: boolean;
         officialBoundaries: string[];
-        snippet: { hooks: { PreToolUse: unknown[] } };
+        permissionAllowExample?: { permissions: { allow: string[] } };
+        snippet: { hooks: { PreToolUse: Array<{ hooks: Array<{ command: string }> }> } };
       };
       expect(parsed.client).toBe(client);
       expect(parsed.readOnlyReference).toBe(true);
       expect(parsed.officialBoundaries.length).toBeGreaterThanOrEqual(2);
       expect(Array.isArray(parsed.snippet.hooks.PreToolUse)).toBe(true);
+      const serialized = JSON.stringify(parsed);
+      expect(serialized).not.toMatch(/\benpin_(?:read|write|edit|apply_patch|grep|check|fix)\b/);
+      if (client === "claude") {
+        expect(parsed.permissionAllowExample?.permissions.allow).toEqual([
+          "mcp__enpin__read",
+          "mcp__enpin__grep",
+          "mcp__enpin__check",
+        ]);
+        expect(parsed.snippet.hooks.PreToolUse[0].hooks[0].command).toContain("mcp__enpin__read");
+        expect(parsed.officialBoundaries.join("\n")).toContain("mcp__enpin__patch");
+      }
+      if (client === "agy") {
+        expect(parsed.officialBoundaries.join("\n")).toContain("(read, edit, grep)");
+        expect(parsed.officialBoundaries.join("\n")).toContain("(read, write, edit, grep, patch, check, fix)");
+        expect(parsed.snippet.hooks.PreToolUse[0].hooks[0].command).toContain("mcp__enpin__read");
+      }
+      if (client === "codex") {
+        expect(parsed.officialBoundaries.join("\n")).toContain("patch (corresponding to apply_patch)");
+      }
     }
+
+    const claudeMcp = runCli(["mcp-config", "--client", "claude", "--local"], dir);
+    expect(claudeMcp.status).toBe(0);
+    expect(claudeMcp.stdout).toContain("mcp__enpin__read");
+    expect(claudeMcp.stdout).toContain("mcp__enpin__patch");
+    expect(claudeMcp.stdout).not.toMatch(/\benpin_(?:read|write|edit|apply_patch|grep|check|fix)\b/);
   });
 });

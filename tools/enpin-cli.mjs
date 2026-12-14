@@ -740,6 +740,8 @@ function runMcpConfig(args) {
     blocks.push([
       "# Claude Code CLI (no .enpin.json needed):",
       `claude mcp add enpin -- ${cliLine}`,
+      '# Optional read-only permission allowlist (.claude/settings.json): "permissions": { "allow": ["mcp__enpin__read", "mcp__enpin__grep", "mcp__enpin__check"] }',
+      "# All 7 Enpin MCP tools (never confuse with host built-in Read/Edit/Write/Grep): mcp__enpin__read, mcp__enpin__write, mcp__enpin__edit, mcp__enpin__grep, mcp__enpin__patch, mcp__enpin__check, mcp__enpin__fix",
     ].join("\n"));
   }
   if (blocks.length === 0) {
@@ -923,6 +925,7 @@ function buildHookConfigTemplate(client) {
       targetFile: ".codex/hooks.json (or ~/.codex/hooks.json)",
       officialBoundaries: [
         "Codex hooks only run in trusted projects; enpin never alters Codex trust state or overwrites user hooks.",
+        "Enpin MCP exposes read, write, edit, grep, patch (corresponding to apply_patch), check, fix; route source operations to Enpin MCP tools rather than host built-in apply_patch or shell commands.",
         "External Node hook commands incur ~80ms+ process startup; keep hooks scoped to write/commit boundaries rather than every read.",
         "Pair with `enpin install-hook` so Git pre-commit enforces fail-closed encoding/EOL checks on staged blobs.",
       ],
@@ -950,9 +953,19 @@ function buildHookConfigTemplate(client) {
       targetFile: ".claude/settings.json (or ~/.claude/settings.json)",
       officialBoundaries: [
         "Claude Code PreToolUse hooks exit 2 (or return permissionDecision: 'deny') to block native Edit/Write/MultiEdit calls; confirm failure-mode flags (`onFailure`) against your installed Claude Code version.",
+        "Claude Code exposes Enpin MCP short names as mcp__enpin__read, mcp__enpin__write, mcp__enpin__edit, mcp__enpin__grep, mcp__enpin__patch (formerly apply_patch), mcp__enpin__check, mcp__enpin__fix; migrate legacy mcp__enpin__enpin_* / mcp__charset__* permission rules and do not confuse with built-in Read/Edit/Write/Grep.",
         "This starter guard checks full-file bytes for invalid UTF-8, UTF-8/UTF-16 BOM, or CRLF; pure-ASCII files in legacy repos still rely on MCP tools and `enpin install-hook`.",
         "External Node hook commands incur ~80ms+ process startup; never forge expectedVersion by reading live disk inside a hook.",
       ],
+      permissionAllowExample: {
+        permissions: {
+          allow: [
+            "mcp__enpin__read",
+            "mcp__enpin__grep",
+            "mcp__enpin__check",
+          ],
+        },
+      },
       snippet: {
         hooks: {
           PreToolUse: [
@@ -962,7 +975,7 @@ function buildHookConfigTemplate(client) {
                 {
                   type: "command",
                   command:
-                    'node -e "const fs=require(\'fs\');const d=JSON.parse(fs.readFileSync(0,\'utf8\'));const p=d.tool_input?.file_path||d.tool_input?.path;if(p&&fs.existsSync(p)){const b=fs.readFileSync(p);const hasBom=(b.length>=3&&b[0]===0xef&&b[1]===0xbb&&b[2]===0xbf)||(b.length>=2&&((b[0]===0xff&&b[1]===0xfe)||(b[0]===0xfe&&b[1]===0xff)));const hasCrlf=b.includes(0x0d);const badUtf8=b.some(x=>x>0x7f)&&Buffer.from(b.toString(\'utf8\'),\'utf8\').compare(b)!==0;if(hasBom||hasCrlf||badUtf8){console.error(\'[enpin] Non-UTF-8/BOM/CRLF file detected; use enpin_read / enpin_edit / enpin_write MCP tools.\');process.exit(2);}}"',
+                    'node -e "const fs=require(\'fs\');const d=JSON.parse(fs.readFileSync(0,\'utf8\'));const p=d.tool_input?.file_path||d.tool_input?.path;if(p&&fs.existsSync(p)){const b=fs.readFileSync(p);const hasBom=(b.length>=3&&b[0]===0xef&&b[1]===0xbb&&b[2]===0xbf)||(b.length>=2&&((b[0]===0xff&&b[1]===0xfe)||(b[0]===0xfe&&b[1]===0xff)));const hasCrlf=b.includes(0x0d);const badUtf8=b.some(x=>x>0x7f)&&Buffer.from(b.toString(\'utf8\'),\'utf8\').compare(b)!==0;if(hasBom||hasCrlf||badUtf8){console.error(\'[enpin] Non-UTF-8/BOM/CRLF file detected; use enpin MCP tools (read / edit / write, e.g. mcp__enpin__read / mcp__enpin__edit / mcp__enpin__write).\');process.exit(2);}}"',
                 },
               ],
             },
@@ -980,7 +993,7 @@ function buildHookConfigTemplate(client) {
         "Project-level .agents/mcp_config.json or .agents/config/mcp_config.json shallowly overrides user-level mcpServers['enpin']; run `enpin doctor` to detect shadowing.",
         "This starter guard checks full-file bytes for invalid UTF-8, UTF-8/UTF-16 BOM, or CRLF; pure-ASCII files in legacy repos still rely on MCP tools and `enpin install-hook`.",
         "Antigravity command hooks spawn an external process per trigger (~80ms+ for Node); keep hooks focused on non-UTF-8 write guards or commit gates.",
-        "Only 3 core MCP tools (enpin_read, enpin_edit, enpin_grep) set antigravity/alwaysLoad: true; all 7 tools remain stably discoverable.",
+        "Only 3 core MCP tools (read, edit, grep) set antigravity/alwaysLoad: true; all 7 tools (read, write, edit, grep, patch, check, fix) remain stably discoverable (never confuse with host built-in file tools).",
       ],
       snippet: {
         hooks: {
@@ -991,7 +1004,7 @@ function buildHookConfigTemplate(client) {
                 {
                   type: "command",
                   command:
-                    'node -e "const fs=require(\'fs\');const d=JSON.parse(fs.readFileSync(0,\'utf8\'));const p=d.tool_input?.TargetFile||d.tool_input?.path;if(p&&fs.existsSync(p)){const b=fs.readFileSync(p);const hasBom=(b.length>=3&&b[0]===0xef&&b[1]===0xbb&&b[2]===0xbf)||(b.length>=2&&((b[0]===0xff&&b[1]===0xfe)||(b[0]===0xfe&&b[1]===0xff)));const hasCrlf=b.includes(0x0d);const badUtf8=b.some(x=>x>0x7f)&&Buffer.from(b.toString(\'utf8\'),\'utf8\').compare(b)!==0;if(hasBom||hasCrlf||badUtf8){console.error(\'[enpin] Non-UTF-8/BOM/CRLF file detected; use enpin_read / enpin_edit / enpin_write MCP tools.\');process.exit(2);}}"',
+                    'node -e "const fs=require(\'fs\');const d=JSON.parse(fs.readFileSync(0,\'utf8\'));const p=d.tool_input?.TargetFile||d.tool_input?.path;if(p&&fs.existsSync(p)){const b=fs.readFileSync(p);const hasBom=(b.length>=3&&b[0]===0xef&&b[1]===0xbb&&b[2]===0xbf)||(b.length>=2&&((b[0]===0xff&&b[1]===0xfe)||(b[0]===0xfe&&b[1]===0xff)));const hasCrlf=b.includes(0x0d);const badUtf8=b.some(x=>x>0x7f)&&Buffer.from(b.toString(\'utf8\'),\'utf8\').compare(b)!==0;if(hasBom||hasCrlf||badUtf8){console.error(\'[enpin] Non-UTF-8/BOM/CRLF file detected; use enpin MCP tools (read / edit / write, e.g. mcp__enpin__read / mcp__enpin__edit / mcp__enpin__write).\');process.exit(2);}}"',
                 },
               ],
             },
@@ -1031,6 +1044,15 @@ function runHookConfig(args) {
     ...tpl.officialBoundaries.map((b) => `# - ${b}`),
     "",
     JSON.stringify(tpl.snippet, null, 2),
+    ...(tpl.permissionAllowExample
+      ? [
+          "",
+          "# Optional read-only permission allowlist (merge into .claude/settings.json):",
+          ...JSON.stringify(tpl.permissionAllowExample, null, 2)
+            .split("\n")
+            .map((line) => `# ${line}`),
+        ]
+      : []),
   ].join("\n"));
   process.exit(0);
 }

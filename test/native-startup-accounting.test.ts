@@ -19,7 +19,7 @@ class FakeChild extends EventEmitter {
   stderr = new PassThrough();
   exitCode: number | null = null;
   signalCode: NodeJS.Signals | null = null;
-  requests: Array<{ id?: number; method: string }> = [];
+  requests: Array<{ id?: number; method: string; params?: { name?: string; arguments?: Record<string, unknown> } }> = [];
   ref() {}
   unref() {}
   constructor() {
@@ -246,4 +246,55 @@ describe("native Pi startup failure accounting", () => {
       });
     },
   );
+
+  it("normalizes short, enpin_*, and charset_* tool names on the wire and preserves apply_patch incident operation", async () => {
+    const ready = client.ensureReady();
+    const child = current();
+    child.handshake();
+    await expect(ready).resolves.toBe(true);
+
+    const pairs: Array<[string, string, string]> = [
+      ["read", "read", "read"],
+      ["enpin_read", "read", "read"],
+      ["charset_read", "read", "read"],
+      ["write", "write", "write"],
+      ["enpin_write", "write", "write"],
+      ["charset_write", "write", "write"],
+      ["edit", "edit", "edit"],
+      ["enpin_edit", "edit", "edit"],
+      ["charset_edit", "edit", "edit"],
+      ["patch", "patch", "apply_patch"],
+      ["enpin_apply_patch", "patch", "apply_patch"],
+      ["charset_apply_patch", "patch", "apply_patch"],
+      ["grep", "grep", "grep"],
+      ["enpin_grep", "grep", "grep"],
+      ["charset_grep", "grep", "grep"],
+      ["check", "check", "check"],
+      ["enpin_check", "check", "check"],
+      ["charset_check", "check", "check"],
+      ["fix", "fix", "fix"],
+      ["enpin_fix", "fix", "fix"],
+      ["charset_fix", "fix", "fix"],
+    ];
+
+    for (const [inputName, expectedWireName, expectedOp] of pairs) {
+      const pending = client.callTool(inputName, {});
+      await vi.advanceTimersByTimeAsync(0);
+      const req = child.requests.at(-1)!;
+      expect(req.method).toBe("tools/call");
+      expect(req.params?.name).toBe(expectedWireName);
+      child.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        id: req.id,
+        error: { code: -32603, message: "synthetic error" },
+      }) + "\n");
+      const res = await pending;
+      expect(res).toEqual({ isError: true, text: "synthetic error" });
+      expect(hooks.incident.mock.calls.at(-1)?.[0]).toMatchObject({
+        code: "MCP_PROTOCOL_ERROR",
+        operation: expectedOp,
+        phase: "transport",
+      });
+    }
+  });
 });

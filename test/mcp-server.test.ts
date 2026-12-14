@@ -11,8 +11,10 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import iconv from "iconv-lite";
 import { clearConfigCache } from "../src/config";
+import { IncidentRecorder } from "../src/diagnostics/incidents";
 import { classifyBuffer, clearClassifyCache } from "../src/encoding/classify";
 import { clearJournal } from "../src/journal";
+import { createMcpDispatcher, MCP_TOOLS } from "../src/mcp/server";
 import { clearDecodedReadCache, clearReadBaselines } from "../src/operations";
 import { resolveReadPlan, resolveWritePlan } from "../src/resolve";
 
@@ -175,8 +177,8 @@ describe("Same-core stdio MCP server (enpin-mcp)", () => {
         ...(title === undefined ? {} : { title }),
       });
       expect((await client.request("tools/list")).result.tools.map((tool: any) => tool.name)).toEqual([
-        "enpin_read", "enpin_write", "enpin_edit", "enpin_apply_patch",
-        "enpin_grep", "enpin_check", "enpin_fix",
+        "read", "write", "edit", "patch",
+        "grep", "check", "fix",
       ]);
     } finally {
       await client.close();
@@ -216,18 +218,18 @@ describe("Same-core stdio MCP server (enpin-mcp)", () => {
       const listRes = await client.request("tools/list");
       const names = listRes.result.tools.map((t: any) => t.name);
       expect(names).toEqual([
-        "enpin_read",
-        "enpin_write",
-        "enpin_edit",
-        "enpin_apply_patch",
-        "enpin_grep",
-        "enpin_check",
-        "enpin_fix",
+        "read",
+        "write",
+        "edit",
+        "patch",
+        "grep",
+        "check",
+        "fix",
       ]);
       // Every tool declares standard MCP annotations with openWorldHint: false (100% local, zero-network).
       for (const tool of listRes.result.tools) {
         expect(tool.annotations?.openWorldHint).toBe(false);
-        const isReadOnly = ["enpin_read", "enpin_grep", "enpin_check"].includes(tool.name);
+        const isReadOnly = ["read", "grep", "check"].includes(tool.name);
         expect(tool.annotations?.readOnlyHint).toBe(isReadOnly);
         if (isReadOnly) expect(tool.annotations?.destructiveHint).toBe(false);
       }
@@ -862,5 +864,242 @@ describe("CLI install-hook and mcp-config helpers", () => {
     const agCfg = execFileSync(process.execPath, [CLI_BIN, "mcp-config", "--client", "antigravity"], { encoding: "utf8" });
     expect(agCfg).toContain('"mcpServers"');
     expect(agCfg).toContain("enpin-mcp");
+  });
+});
+
+describe("MCP 0.3.1 seven-tool surface, hidden legacy aliases, and unchanged protections", () => {
+  it("exposes strictly the 7 new tools in tools/list while hiding all legacy enpin_*/charset_* names", async () => {
+    const client = new StdioMcpClient(dir);
+    try {
+      const init = await client.request("initialize", {
+        protocolVersion: "2025-03-26",
+        capabilities: {},
+        clientInfo: { name: "codex", version: "1.0" },
+      });
+      expect(init.result.instructions).toContain("read, write, edit, grep, patch, check, fix");
+
+      const list = await client.request("tools/list");
+      const tools = list.result.tools as Array<{ name: string; _meta?: Record<string, unknown> }>;
+      expect(tools).toHaveLength(7);
+      expect(tools.map((t) => t.name)).toEqual(["read", "write", "edit", "patch", "grep", "check", "fix"]);
+      for (const name of tools.map((t) => t.name)) {
+        expect(name).not.toMatch(/^(?:enpin|charset)_/);
+      }
+      expect(tools.filter((t) => t._meta?.["antigravity/alwaysLoad"] === true).map((t) => t.name)).toEqual([
+        "read",
+        "edit",
+        "grep",
+      ]);
+      expect(MCP_TOOLS.map((t) => t.name)).toEqual(["read", "write", "edit", "patch", "grep", "check", "fix"]);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it.each(["new", "enpin", "charset"] as const)(
+    "executes all 7 tools via %s names over stdio with unchanged read/write protection and structuredContent",
+    async (family) => {
+      const toolName = (canonical: "read" | "write" | "edit" | "patch" | "grep" | "check" | "fix"): string => {
+        if (family === "new") return canonical;
+        const suffix = canonical === "patch" ? "apply_patch" : canonical;
+        return `${family}_${suffix}`;
+      };
+
+      const seedPath = path.join(dir, "seed.c");
+      writeFileSync(seedPath, iconv.encode("// 电机初始\r\nint rpm = 100;\r\n", "GBK"));
+
+      const client = new StdioMcpClient(dir);
+      try {
+        await client.request("initialize", { protocolVersion: "2025-03-26", capabilities: {} });
+
+        // 1. write (creates new file, returns structuredContent + version)
+        const w = await client.request("tools/call", {
+          name: toolName("write"),
+          arguments: { path: "app.c", expectedVersion: "absent", content: "// 驱动\nint v = 1;\n// enpin_read literal\n" },
+        });
+        expect(w.result.isError).toBeUndefined();
+        expect(w.result.structuredContent).toMatchObject({
+          applied: true,
+          verified: true,
+          encoding: "GBK",
+          eol: "CRLF",
+          version: expect.stringMatching(/^[0-9a-f]{40}$/),
+        });
+        const v1 = w.result.structuredContent.version as string;
+
+        // 2. read (reads literal content verbatim without rewriting 'enpin_read' inside file text)
+        const r = await client.request("tools/call", {
+          name: toolName("read"),
+          arguments: { path: "app.c", hashlines: false },
+        });
+        expect(r.result.isError).toBeUndefined();
+        expect(r.result.content[0].text).toContain("// enpin_read literal");
+        expect(r.result.structuredContent).toMatchObject({
+          version: v1,
+          encoding: "GBK",
+          eol: "CRLF",
+          readReceipt: { version: v1 },
+        });
+
+        // 3. edit (enforces expectedVersion, rejects stale version, succeeds with valid version)
+        const staleEdit = await client.request("tools/call", {
+          name: toolName("edit"),
+          arguments: {
+            path: "app.c",
+            expectedVersion: "0".repeat(40),
+            edits: [{ oldText: "int v = 1;", newText: "int v = 2;" }],
+          },
+        });
+        expect(staleEdit.result.isError).toBe(true);
+        expect(staleEdit.result.structuredContent.error.code).toBe("STALE_VERSION");
+        expect(staleEdit.result.structuredContent.actionHint).not.toMatch(/\benpin_(?:read|write|edit|apply_patch|grep|check|fix)\b/);
+
+        const e = await client.request("tools/call", {
+          name: toolName("edit"),
+          arguments: {
+            path: "app.c",
+            expectedVersion: v1,
+            edits: [{ oldText: "int v = 1;", newText: "int v = 2;" }],
+          },
+        });
+        expect(e.result.isError).toBeUndefined();
+        expect(e.result.structuredContent).toMatchObject({
+          applied: true,
+          verified: true,
+          encoding: "GBK",
+          eol: "CRLF",
+          mode: "edits",
+        });
+        const v2 = e.result.structuredContent.version as string;
+
+        // 4. patch (new 'patch' / legacy '*_apply_patch') with expectedVersions protection
+        const p = await client.request("tools/call", {
+          name: toolName("patch"),
+          arguments: {
+            expectedVersions: { "app.c": v2 },
+            patch: [
+              "*** Begin Patch",
+              "*** Update File: app.c",
+              "@@",
+              "-int v = 2;",
+              "+int v = 3;",
+              "*** End Patch",
+            ].join("\n"),
+          },
+        });
+        expect(p.result.isError).toBeUndefined();
+        expect(p.result.structuredContent).toMatchObject({
+          applied: true,
+          changed: true,
+          verified: true,
+          batchId: expect.any(Number),
+        });
+        expect(iconv.decode(readFileSync(path.join(dir, "app.c")), "GBK")).toContain("int v = 3;\r\n");
+
+        // 5. grep
+        const g = await client.request("tools/call", {
+          name: toolName("grep"),
+          arguments: { pattern: "驱动", literal: true },
+        });
+        expect(g.result.isError).toBeUndefined();
+        expect(g.result.content[0].text).toContain("app.c:1:");
+        expect(g.result.structuredContent.status).toBe("ok");
+
+        // 6. check
+        const c = await client.request("tools/call", {
+          name: toolName("check"),
+          arguments: { path: "app.c" },
+        });
+        expect(c.result.isError).toBeUndefined();
+        expect(c.result.structuredContent).toMatchObject({ ok: true, engine: "node" });
+
+        // 7. fix (undo)
+        const f = await client.request("tools/call", {
+          name: toolName("fix"),
+          arguments: { action: "undo", target: "app.c" },
+        });
+        expect(f.result.isError).toBeUndefined();
+        expect(f.result.structuredContent).toMatchObject({ ok: true, action: "undo", applied: true });
+        expect(iconv.decode(readFileSync(path.join(dir, "app.c")), "GBK")).toContain("int v = 2;\r\n");
+      } finally {
+        await client.close();
+      }
+    },
+  );
+
+  it("preserves legacy tool names inside user paths in errors", async () => {
+    const { handleRequest } = createMcpDispatcher(dir);
+    const res = await handleRequest({
+      jsonrpc: "2.0", id: 1, method: "tools/call",
+      params: { name: "read", arguments: { path: "enpin_read.c" } },
+    });
+    const out = res?.result as { isError?: boolean; content: Array<{ text: string }> };
+    expect(out.isError).toBe(true);
+    expect(out.content[0].text).toContain("enpin_read.c");
+  });
+
+  it("rejects non-existent tool aliases, updates MIXED/symbol hints to short names, and records 'apply_patch' operation for patch faults", async () => {
+    const diagDir = path.join(dir, ".diag");
+    const rec = new IncidentRecorder({ root: diagDir, runtime: { client: "codex", packageVersion: "0.3.1" } });
+    const { handleRequest } = createMcpDispatcher(dir, undefined, { client: "codex", recorder: rec });
+
+    // Non-existent aliases (enpin_patch, charset_patch, bare apply_patch) must fail cleanly.
+    for (const badName of ["enpin_patch", "charset_patch", "apply_patch"]) {
+      const res = await handleRequest({
+        jsonrpc: "2.0",
+        id: badName,
+        method: "tools/call",
+        params: { name: badName, arguments: { patch: "*** Begin Patch\n*** End Patch" } },
+      });
+      const out = res?.result as { isError?: boolean; content: Array<{ text: string }>; structuredContent: any };
+      expect(out.isError).toBe(true);
+      expect(out.content[0].text).toContain(`Unknown tool: ${badName}`);
+      expect(out.structuredContent.error.code).toBe("INVALID_INPUT");
+    }
+
+    // MIXED_EOL read note and missing symbol hint reference short tool names (`fix`, `grep`).
+    writeFileSync(path.join(dir, "mixed.c"), Buffer.from("int a = 1;\r\nint b = 2;\n", "utf8"));
+    const mixedRead = await handleRequest({
+      jsonrpc: "2.0",
+      id: "mixed",
+      method: "tools/call",
+      params: { name: "read", arguments: { path: "mixed.c" } },
+    });
+    expect((mixedRead?.result as any).content[0].text).toContain("fix(action='normalize_eol')");
+    expect((mixedRead?.result as any).content[0].text).not.toContain("enpin_fix");
+
+    const symMiss = await handleRequest({
+      jsonrpc: "2.0",
+      id: "sym",
+      method: "tools/call",
+      params: { name: "read", arguments: { path: "mixed.c", symbol: "Missing_Fn" } },
+    });
+    expect((symMiss?.result as any).content[0].text).toContain("or grep to locate it");
+    expect((symMiss?.result as any).content[0].text).not.toContain("enpin_grep");
+
+    // A reportable INTERNAL fault on `patch` must still record `operation: "apply_patch"` in diagnostics.
+    writeFileSync(path.join(dir, "blocker"), "not a directory\n");
+    const faultRes = await handleRequest({
+      jsonrpc: "2.0",
+      id: "patch-fault",
+      method: "tools/call",
+      params: {
+        name: "patch",
+        arguments: {
+          patch: [
+            "*** Begin Patch",
+            "*** Add File: blocker/target.c",
+            "+int x = 2;",
+            "*** End Patch",
+          ].join("\n"),
+        },
+      },
+    });
+    expect((faultRes?.result as any).isError).toBe(true);
+    expect((faultRes?.result as any).structuredContent.error.code).toBe("INTERNAL");
+    await rec.flush();
+    const incidents = await rec.list();
+    expect(incidents).toHaveLength(1);
+    expect(incidents[0].report).toMatchObject({ code: "INTERNAL", operation: "apply_patch" });
   });
 });

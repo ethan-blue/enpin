@@ -2,7 +2,7 @@
 
 本文档定义 `enpin` 所有修改路径（`write`、`edit`、`apply_patch`、`normalize_eol`、`auto_fix_eol`、`convert`、`undo`）的精确安全边界与信任模型。
 
-使用 `--client agy` 时，`enpin_read` 会在文本中显示 `[expectedVersion=<SHA-1>]`，方便无法显示结构化结果的客户端将摘要传给下一次编辑。此行是元数据，不属于文件正文。
+使用 `--client agy` 时，MCP `read` 会在文本中显示 `[expectedVersion=<SHA-1>]`，方便无法显示结构化结果的客户端将摘要传给下一次编辑。此行是元数据，不属于文件正文。
 
 MCP 撤销操作优先使用 `target`，支持文件路径、`#<undoId>` 和 `batch:<batchId>`。省略时使用 `path` 或 `file_path`，都未提供才撤销最近的记录。请勿用裸数字表示撤销编号。
 
@@ -75,7 +75,7 @@ POSIX 与 NTFS 均不提供跨多个文件的硬件级原子事务。当 `apply_
 
 - **MCP 协议与多 Agent 并发版本绑定**：
   - **取消与准入控制**：`startMcpStdioServer` 在入队瞬间即登记 `AbortController`（永不取消 `initialize`），将 `signal` 透传到所有写/改/维护/撤销路径；拒绝重复活跃请求 ID（`-32600`）且不覆盖原请求取消权；按 batch 成员数（`<= 64`）与总字节数（`<= 32 MiB`）限流，超限通知零响应。
-  - **按调用方隔离的读回执与多文件 `expectedVersions`**：`enpin_read` 返回结构化 `readReceipt`（`{ path, version, callerId? }`）并在 `ReadScope.callerBaselines` 中按 `callerId` 独立维护基线，确保共享同一 MCP 进程的另一逻辑 Agent 写入后不会静默刷新当前调用方的基线；`enpin_apply_patch` 支持逐文件 `expectedVersions`（SHA-1 或 `"absent"`）与 `callerId`，在预检阶段全量校验，任一冲突零文件改动。
+  - **按调用方隔离的读回执与多文件 `expectedVersions`**：MCP `read` 返回结构化 `readReceipt`（`{ path, version, callerId? }`）并在 `ReadScope.callerBaselines` 中按 `callerId` 独立维护基线，确保共享同一 MCP 进程的另一逻辑 Agent 写入后不会静默刷新当前调用方的基线；MCP `patch`（对应 `apply_patch`）支持逐文件 `expectedVersions`（SHA-1 或 `"absent"`）与 `callerId`，在预检阶段全量校验，任一冲突零文件改动。
   - **三态路由判定（`src/routing.ts`）**：`evaluateEncodingRoute` 基于完整文件字节与项目规则返回 `native_safe`、`protected_required` 或 `insufficient_evidence`（绝不做定长前缀嗅探），确保 4 KiB/64 KiB ASCII 前缀 + GBK 尾注释、`preferSourceOverUtf8` 下的 `0xC2 0xA9` 双重合法序列，以及 GBK/CRLF 仓库中的纯 ASCII/空/新建文件均稳定走受保护路径。
   - **CLI 失败关闭与 `doctor` 三层防护拆分**：`enpin check` 遇到不可读或缺失路径时记录 `READ_FAILED`（`unchecked: true`）并以退出码 `1` 失败关闭；`enpin doctor` 检测 AGY 项目级 `.agents` 配置覆盖并拆分输出 `protectionLayers`（`mcpRegistered`、`mcpPackageSmokePassed`、`liveHostVerification: "not_checked"`、`gitPreCommitEnforced`、`nativeToolGuard: "not_enforced_by_mcp"`）。
   - **包自检本地反馈**：启用诊断时，`doctor` 包自检失败只写本地记录；同一运行环境、同一天、同阶段的重复故障会去重；不代表已检查宿主。不记录命令、参数、路径或子进程输出；`feedback preview` 只在本地生成预览，不自动提交。

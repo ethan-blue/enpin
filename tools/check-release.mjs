@@ -286,9 +286,11 @@ if (!skipPack) {
       const rpcInput = [
         JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "release-gate", version: "1.0" } } }),
         JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
-        JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "enpin_read", arguments: { path: "motor.c" } } }),
-        JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "enpin_edit", arguments: { path: "motor.c", edits: [{ oldText: "int x = 1;", newText: "int x = 2;" }] } } }),
-        JSON.stringify({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "enpin_write", arguments: { path: "new.c", content: "// 电机\nint y = 3;\n" } } }),
+        JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "read", arguments: { path: "motor.c" } } }),
+        JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "edit", arguments: { path: "motor.c", edits: [{ oldText: "int x = 1;", newText: "int x = 2;" }] } } }),
+        JSON.stringify({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "write", arguments: { path: "new.c", content: "// 电机\nint y = 3;\n" } } }),
+        JSON.stringify({ jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "enpin_read", arguments: { path: "motor.c" } } }),
+        JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "charset_read", arguments: { path: "new.c" } } }),
       ].join("\n") + "\n";
 
       const run = spawnSync(process.execPath, [mcpBin, "--cwd", workDir], {
@@ -301,17 +303,34 @@ if (!skipPack) {
         throw new Error(`Installed node_modules MCP exited with status ${run.status}: ${run.stderr}`);
       }
       const replies = run.stdout.trim().split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l));
-      if (replies.length !== 5) throw new Error(`Expected 5 MCP JSON-RPC responses, got ${replies.length}`);
-      if (replies[0].result?.serverInfo?.version !== pkg.version) throw new Error("MCP initialize version mismatch");
-      if (!Array.isArray(replies[1].result?.tools) || replies[1].result.tools.length < 7) throw new Error("MCP tools/list incomplete");
-      if (!replies[2].result?.content?.[0]?.text?.includes("电机")) throw new Error("MCP enpin_read failed to decode GBK");
-      if (replies[3].result?.isError || replies[4].result?.isError) throw new Error(`MCP write/edit failed: ${JSON.stringify([replies[3], replies[4]])}`);
+      const byId = new Map(replies.map((r) => [r.id, r]));
+      if (byId.size !== 7) throw new Error(`Expected 7 MCP JSON-RPC responses, got ${byId.size}`);
+      if (byId.get(1)?.result?.serverInfo?.version !== pkg.version) throw new Error("MCP initialize version mismatch");
+      const expectedTools = ["read", "write", "edit", "grep", "patch", "check", "fix"];
+      const listedTools = Array.isArray(byId.get(2)?.result?.tools) ? byId.get(2).result.tools.map((t) => t?.name) : [];
+      if (
+        listedTools.length !== expectedTools.length ||
+        !expectedTools.every((name) => listedTools.includes(name)) ||
+        listedTools.some((name) => typeof name !== "string" || /^(?:enpin|charset)_/.test(name) || name === "apply_patch")
+      ) {
+        throw new Error(`MCP tools/list contract mismatch: ${JSON.stringify(listedTools)}`);
+      }
+      if (!byId.get(3)?.result?.content?.[0]?.text?.includes("电机")) throw new Error("MCP read failed to decode GBK");
+      if (byId.get(4)?.result?.isError || byId.get(5)?.result?.isError) {
+        throw new Error(`MCP write/edit failed: ${JSON.stringify([byId.get(4), byId.get(5)])}`);
+      }
+      if (byId.get(6)?.result?.isError || !byId.get(6)?.result?.content?.[0]?.text?.includes("int x = 2;")) {
+        throw new Error("MCP hidden compatibility alias enpin_read failed");
+      }
+      if (byId.get(7)?.result?.isError || !byId.get(7)?.result?.content?.[0]?.text?.includes("int y = 3;")) {
+        throw new Error("MCP hidden compatibility alias charset_read failed");
+      }
       const expectedEdited = Buffer.from([
         0x2f, 0x2f, 0x20, 0xb5, 0xe7, 0xbb, 0xfa, 0x0d, 0x0a,
         0x69, 0x6e, 0x74, 0x20, 0x78, 0x20, 0x3d, 0x20, 0x32, 0x3b, 0x0d, 0x0a,
       ]);
       if (!fs.readFileSync(sampleFile).equals(expectedEdited)) {
-        throw new Error("Installed MCP enpin_edit did not preserve exact GBK+CRLF bytes");
+        throw new Error("Installed MCP edit did not preserve exact GBK+CRLF bytes");
       }
       const cliBin = path.join(installedPkg, "tools", "enpin-cli.mjs");
       const cliRun = spawnSync(process.execPath, [cliBin, "check", "--json", workDir], { encoding: "utf8", windowsHide: true, timeout: 10000 });

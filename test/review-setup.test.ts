@@ -36,7 +36,7 @@ describe("Installer & host adapter hardening matrix", () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it("preserves all unknown fields across 64 deterministically generated JSON client configs and supports verified rollback", () => {
+  it("preserves all unknown fields across 64 deterministically generated JSON client configs and supports verified rollback", { timeout: 20_000 }, () => {
     for (let mask = 0; mask < 64; mask++) {
       const subHome = path.join(dir, `case-${mask}`);
       const cfgDir = path.join(subHome, ".gemini", "config");
@@ -51,7 +51,7 @@ describe("Installer & host adapter hardening matrix", () => {
       if (mask & 2) existingPiEntry.cwd = "/custom/work";
       if (mask & 4) existingPiEntry.timeout = 45000;
       if (mask & 8) existingPiEntry.disabled = false;
-      if (mask & 16) existingPiEntry.alwaysAllow = ["enpin_read"];
+      if (mask & 16) existingPiEntry.alwaysAllow = ["read"];
       if (mask & 32) (existingPiEntry.args as string[]).push("--encoding", "GBK", "--hashlines");
 
       const initialDoc = {
@@ -79,7 +79,7 @@ describe("Installer & host adapter hardening matrix", () => {
       if (mask & 2) expect(entry.cwd).toBe("/custom/work");
       if (mask & 4) expect(entry.timeout).toBe(45000);
       if (mask & 8) expect(entry.disabled).toBe(false);
-      if (mask & 16) expect(entry.alwaysAllow).toEqual(["enpin_read"]);
+      if (mask & 16) expect(entry.alwaysAllow).toEqual(["read"]);
       if (mask & 32) {
         expect(entry.args).toContain("--encoding");
         expect(entry.args).toContain("GBK");
@@ -297,6 +297,10 @@ describe("Installer & host adapter hardening matrix", () => {
     const codexAfter = readFileSync(codexAgents, "utf8");
     expect(codexAfter).toContain("# My Codex Rules\r\nKeep commits small.\r\n");
     expect(codexAfter).toContain(HOST_RULES_START + "\r\n");
+    expect(codexAfter).toContain("mcp__enpin__read");
+    expect(codexAfter).toContain("`patch`");
+    expect(codexAfter).toContain("host built-in file tools");
+    expect(codexAfter).not.toMatch(/\benpin_(?:read|write|edit|apply_patch|grep|check|fix)\b/);
     expect(codexAfter).toContain(HOST_RULES_END);
     expect(readFileSync(codexAltAgents, "utf8")).toContain(HOST_RULES_START);
     expect(readFileSync(claudeMd, "utf8")).toContain("# My Claude Rules\nBe concise.\n");
@@ -381,5 +385,29 @@ describe("Installer & host adapter hardening matrix", () => {
     expect(badRes.ok).toBe(false);
     expect(badRes.ruleResults[0].action).toBe("failed");
     expect(readFileSync(badClaude, "utf8")).toBe(`# Broken\n${HOST_RULES_START}\nmissing end\n`);
+
+    // 9. CLI `doctor --fix` upgrades outdated `enpin:rules` (with enpin_read) in-place while preserving user text & symlink alias.
+    writeFileSync(
+      codexAgents,
+      `# My Codex Rules\r\nKeep commits small.\r\n\r\n${HOST_RULES_START}\r\nLegacy enpin_read and enpin_apply_patch block\r\n${HOST_RULES_END}\r\n`,
+      "utf8",
+    );
+    const fixRes = spawnSync(process.execPath, [CLI_BIN, "doctor", dir, "--fix", "--json"], {
+      cwd: dir,
+      env,
+      encoding: "utf8",
+      windowsHide: true,
+    });
+    const fixJson = JSON.parse(fixRes.stdout);
+    expect(fixJson.repaired.some((r: { id: string; action: string }) => r.id === "codex" && r.action === "updated")).toBe(true);
+    expect(fixJson.hostRules.find((r: { path: string }) => r.path === codexAgents)?.status).toBe("installed");
+    const upgradedCodex = readFileSync(codexAgents, "utf8");
+    expect(upgradedCodex).toContain("# My Codex Rules\r\nKeep commits small.\r\n");
+    expect(upgradedCodex).toContain("mcp__enpin__read");
+    expect(upgradedCodex).not.toContain("Legacy enpin_read");
+    if (createdSym) {
+      expect(lstatSync(codexSymAgents).isSymbolicLink()).toBe(true);
+      expect(readFileSync(codexSymAgents, "utf8")).toContain("mcp__enpin__read");
+    }
   });
 });

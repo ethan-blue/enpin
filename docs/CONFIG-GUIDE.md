@@ -79,7 +79,7 @@ Keep `verifyWrite: true` for normal use. Verification adds an in-memory conversi
 
 ### 3.2 Write Target Resolution Matrix
 
-The table below describes configuration intent, not identical behavior across `enpin_edit` backends. For portable configuration, set `force` on a matching `overrides` entry. Use explicit `enpin_fix` conversion for deliberate migration of an existing file; see [MCP edit previews and encoding policies](./MCP-AND-MULTI-AGENT.md).
+The table below describes configuration intent, not identical behavior across MCP `edit` backends. For portable configuration, set `force` on a matching `overrides` entry. Use explicit MCP `fix` conversion for deliberate migration of an existing file; see [MCP edit previews and encoding policies](./MCP-AND-MULTI-AGENT.md).
 
 | On-Disk File State | No Transcode Intent (`writeEncoding == readEncoding`) | Explicit Transcode Intent (`writeEncoding != readEncoding`) |
 |---|---|---|

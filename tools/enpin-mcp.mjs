@@ -67,7 +67,7 @@ for (let i = 0; i < argv.length; i++) {
         "  --locale <auto|en|zh-CN> Diagnostic language",
         "  -v, --version            Print version and exit",
         "  -h, --help               Show this help message",
-        "Tools: enpin_read, enpin_write, enpin_edit, enpin_apply_patch, enpin_grep, enpin_check, enpin_fix",
+        "Tools: read, write, edit, grep, patch, check, fix (patch corresponds to apply_patch)",
       ].join("\n") + "\n",
     );
     process.exit(0);

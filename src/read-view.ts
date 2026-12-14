@@ -1248,7 +1248,7 @@ export function extractSymbolView(
 
   if (candidates.length === 0) {
     return {
-      text: `[symbol: "${symbolName}" not found${encTag}. Use outline=true or enpin_grep to locate it.]`,
+      text: `[symbol: "${symbolName}" not found${encTag}. Use outline=true or grep to locate it.]`,
       found: false,
       candidates: [],
       truncated: false,

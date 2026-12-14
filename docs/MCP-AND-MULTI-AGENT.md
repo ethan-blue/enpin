@@ -87,19 +87,21 @@ All 7 tools share one in-memory session `ReadScope` (SHA-1 read baselines + boun
 
 | Tool | Purpose |
 | --- | --- |
-| `enpin_read` | Encoding-safe read with `outline`, `ranges`, `offset`/`limit`, `hashlines`, strict byte budgets (including single giant lines), and SHA-1 `version` in `structuredContent` |
-| `enpin_write` | Full-file write through Gate 1/2/3 (pre-write NUL guard, Gate 2 before `autoCommit`), optional `expectedVersion`, atomic Windows retry, undo, and structured status (`applied`/`verified`/`committed`/`undoId`/`version`/`encoding`/`eol`/`bytesOnDisk`) |
-| `enpin_edit` | Exact edit supporting `edits` (S/R), `hashlines`, `patch`, and `wholeFile` with optional `expectedVersion`, updated anchors, and structured status; may advertise `dryRun` and `expectedPlanVersion` |
-| `enpin_apply_patch` | Pre-validated multi-file patch (`*** Begin Patch`, Aider S/R, unified diff) with deadlock-free path locks, move source re-verification before unlink, and batch undo |
-| `enpin_grep` | Multi-encoding ripgrep (`UTF-8`, `GB18030`, `GBK`, `Big5`, `Shift_JIS`, `EUC-KR`, `EUC-JP`, `UTF-16`) with explicit failure propagation (`isError: true` on invalid regex) |
-| `enpin_check` | Read-only file rule trace (`path` provided) or workspace health scan (`path` omitted) |
-| `enpin_fix` | Controlled `normalize_eol`, `auto_fix_eol`, `convert`, and `undo` (with zero-side-effect `dryRun: true` preview) without touching shell scripts |
+| `read` | Encoding-safe read with `outline`, `ranges`, `offset`/`limit`, `hashlines`, strict byte budgets (including single giant lines), and SHA-1 `version` in `structuredContent` |
+| `write` | Full-file write through Gate 1/2/3 (pre-write NUL guard, Gate 2 before `autoCommit`), optional `expectedVersion`, atomic Windows retry, undo, and structured status (`applied`/`verified`/`committed`/`undoId`/`version`/`encoding`/`eol`/`bytesOnDisk`) |
+| `edit` | Exact edit supporting `edits` (S/R), `hashlines`, `patch`, and `wholeFile` with optional `expectedVersion`, updated anchors, and structured status; may advertise `dryRun` and `expectedPlanVersion` |
+| `patch` | Pre-validated multi-file patch (corresponds to `apply_patch`: `*** Begin Patch`, Aider S/R, unified diff) with deadlock-free path locks, move source re-verification before unlink, and batch undo |
+| `grep` | Multi-encoding ripgrep (`UTF-8`, `GB18030`, `GBK`, `Big5`, `Shift_JIS`, `EUC-KR`, `EUC-JP`, `UTF-16`) with explicit failure propagation (`isError: true` on invalid regex) |
+| `check` | Read-only file rule trace (`path` provided) or workspace health scan (`path` omitted) |
+| `fix` | Controlled `normalize_eol`, `auto_fix_eol`, `convert`, and `undo` (with zero-side-effect `dryRun: true` preview) without touching shell scripts |
 
-`enpin_read` and `enpin_grep` include the displayed text in `structuredContent.text` as well as in the standard MCP text block. Clients that prefer structured output can still see source text and matching lines. A file edit should use the `version` returned by the read as `expectedVersion`.
+`tools/list` exposes only these 7 short names (`read`, `write`, `edit`, `grep`, `patch`, `check`, `fix`, where `patch` corresponds to `apply_patch`). Legacy `enpin_*` and `charset_*` names remain accepted on `tools/call` as hidden compatibility aliases. Clients upgrading from `0.3.0` or earlier may need to reconnect or refresh tool discovery. For host tool prefixes and permission rules, migrate from legacy names (such as `mcp__enpin__enpin_*` or `mcp__charset__*`) to the short names (for example, `mcp__enpin__read`). Pi's own built-in tools (`read`, `write`, `edit`, `apply_patch`, `grep`) remain unchanged.
 
-**Preview a single-file edit.** Use this only when the active MCP server advertises `enpin_edit.dryRun` in `tools/list`. With `dryRun: true`, the tool does not stage a replacement, replace the file, or create an undo entry. Review `structuredContent.plan`: current and proposed primary-byte SHA-1 digests (`observedVersion` and `plannedVersion`), encoding, BOM, line endings and byte counts. The text excerpt is bounded and may be omitted; it is not a full diff.
+`read` and `grep` include the displayed text in `structuredContent.text` as well as in the standard MCP text block. Clients that prefer structured output can still see source text and matching lines. A file edit should use the `version` returned by the read as `expectedVersion`.
 
-**Check the reviewed plan when applying.** For an existing file, if the server advertises `expectedPlanVersion`, send the same edit and set it to the reviewed `plan.plannedVersion`. When you supply this optional parameter, you must also set `expectedVersion` explicitly to the `version` returned by `enpin_read` for that file; both digests in this request must be 40 lowercase SHA-1 hex digits. A stale file is rejected as `STALE_VERSION`; if the file still matches but freshly planned output bytes differ, the request is rejected as `STALE_PLAN` before writing. Re-read or preview again and review the change before retrying.
+**Preview a single-file edit.** Use this only when the active MCP server advertises `edit.dryRun` in `tools/list`. With `dryRun: true`, the tool does not stage a replacement, replace the file, or create an undo entry. Review `structuredContent.plan`: current and proposed primary-byte SHA-1 digests (`observedVersion` and `plannedVersion`), encoding, BOM, line endings and byte counts. The text excerpt is bounded and may be omitted; it is not a full diff.
+
+**Check the reviewed plan when applying.** For an existing file, if the server advertises `expectedPlanVersion`, send the same edit and set it to the reviewed `plan.plannedVersion`. When you supply this optional parameter, you must also set `expectedVersion` explicitly to the `version` returned by `read` for that file; both digests in this request must be 40 lowercase SHA-1 hex digits. A stale file is rejected as `STALE_VERSION`; if the file still matches but freshly planned output bytes differ, the request is rejected as `STALE_PLAN` before writing. Re-read or preview again and review the change before retrying.
 
 Neither a preview nor a matching digest authorizes a write or proves that Windows alternate data streams (ADS) are absent or will be preserved, including streams added after preview. Some native Rust mutation paths refuse when they detect named streams; this does not cover every native operation or establish equivalent Node/Pi protection.
 
@@ -109,7 +111,7 @@ In native files-only search, `limit` bounds the number of returned files. Each r
 
 Multi-file patches preflight their inputs, then apply operations one at a time. Each replacement is atomic for that file, not for the batch. An error or cancellation can leave partial changes on disk. Re-read the affected paths before retrying. If a batch undo target or ID is returned, it covers only the operations or substeps recorded in that session, not necessarily the entire request.
 
-For a `enpin_fix` undo, use `target: "batch:1"` for the exact batch or `target: "./b1"` for the file. Bare `"b1"` is shorthand when only the batch is journaled. If both selectors match undo entries, the native backend refuses instead of guessing; Node keeps its existing literal-first behavior. Dry runs use the same selection.
+For a `fix` undo, use `target: "batch:1"` for the exact batch or `target: "./b1"` for the file. Bare `"b1"` is shorthand when only the batch is journaled. If both selectors match undo entries, the native backend refuses instead of guessing; Node keeps its existing literal-first behavior. Dry runs use the same selection.
 
 ---
 
@@ -121,7 +123,7 @@ Keep three distinct policy concepts clear when configuring a repository:
 - **Default**: `--encoding` / `sourceEncoding` and `--eol` / `newFileLineEnding` choose the encoding/EOL for new files, pure-ASCII files, or tie-breaking when no stronger byte evidence exists.
 - **Force**: For portable, schema-valid configuration, put `"force": true` inside the matching `overrides` entry in `.enpin.json`, not at the top level. Single-byte codepages such as `windows-1252` require it; it does not make ordinary edits transcode identically across backends.
 
-Do not rely on ordinary editing to migrate existing files between GBK and UTF-8. In Windows previews with the same files and rules, Node retained existing GBK or UTF-8 BOM under a forced cross-encoding rule, while Rust could plan the target encoding; pure ASCII could also yield different plans. For an intentional migration use `enpin_fix` with `action: "convert"` and explicit `to`; first inspect its separate `dryRun: true` summary. A convert preview does not return the `enpin_edit` plan digest.
+Do not rely on ordinary editing to migrate existing files between GBK and UTF-8. In Windows previews with the same files and rules, Node retained existing GBK or UTF-8 BOM under a forced cross-encoding rule, while Rust could plan the target encoding; pure ASCII could also yield different plans. For an intentional migration use `fix` with `action: "convert"` and explicit `to`; first inspect its separate `dryRun: true` summary. A convert preview does not return the `edit` plan digest.
 
 > **Scope `--prefer-legacy` / `preferSourceOverUtf8` carefully on mixed repos**: Whenever BOM-less UTF-8 bytes also decode losslessly as GBK (for example `# 你好` in UTF-8 is also valid GBK bytes `# 浣犲ソ`), `preferSourceOverUtf8: true` resolves the overlap in favor of GBK. For mixed repos containing both legacy C/H files and UTF-8 Markdown/JSON docs, scope `"preferSourceOverUtf8": true` to legacy source overrides (e.g. `src/**/*.c`, `include/**/*.h`) and keep `docs/**` / `*.md` / `*.json` on UTF-8, rather than passing `--prefer-legacy` globally.
 
@@ -147,7 +149,7 @@ Do not rely on ordinary editing to migrate existing files between GBK and UTF-8.
 
 Know what each safety layer guarantees:
 
-- **Request-level `expectedVersion`**: Pass the SHA-1 `version` returned by `enpin_read` (or `"absent"` for new files) to `enpin_write` / `enpin_edit`. Even when two logical agents share one MCP process, a stale writer is rejected with `[STALE_VERSION; not_applied]` instead of overwriting the other agent's edit.
+- **Request-level `expectedVersion`**: Pass the SHA-1 `version` returned by `read` (or `"absent"` for new files) to `write` / `edit`. Even when two logical agents share one MCP process, a stale writer is rejected with `[STALE_VERSION; not_applied]` instead of overwriting the other agent's edit.
 - **Atomic replacement per file + cooperative path locks**: Replacement avoids exposing a partially written file. Path locks coordinate participating enpin processes under the same OS user and shared private lock root; they neither lock out external editors nor make a batch transactional.
 - **Isolate concurrent agents with `git worktree`**: Give Pi, Codex, and Antigravity separate worktrees (e.g. main checkout for Keil + Pi, secondary worktree for Codex/Antigravity) so parallel writers never collide.
 - **Install the Git pre-commit hard gate once** (honors `core.hooksPath` and automatically shares across linked worktrees via `git rev-parse --git-common-dir`):

@@ -52,10 +52,50 @@ const MAX_BATCH_READ_PATHS = 16;
 const MAX_PENDING_REQUESTS = 64;
 const MAX_PENDING_BYTES = 32 * 1024 * 1024;
 const MAX_CONCURRENT_READS = 16;
-const READ_ONLY_TOOLS = new Set(["enpin_read", "enpin_grep", "enpin_check"]);
+const READ_ONLY_TOOLS = new Set(["read", "grep", "check"]);
 const MCP_INSTRUCTIONS =
-  "Zero-config encoding-safe tools (no .enpin.json needed; preserves GBK/GB18030/Big5/Shift_JIS/EUC-KR/UTF-16/UTF-8, BOM, CRLF/LF). " +
-  "Use paths[]/outline/ranges to minimize tokens; pass version as expectedVersion + optional callerId.";
+  "Zero-config encoding-safe tools (read, write, edit, grep, patch, check, fix; no .enpin.json needed; preserves GBK/GB18030/Big5/Shift_JIS/EUC-KR/UTF-16/UTF-8, BOM, CRLF/LF). " +
+  "Use read(paths[]/outline/symbol/ranges) to minimize tokens; pass version as expectedVersion + optional callerId.";
+
+const SHORT_TOOL_ALIASES: Record<string, string> = {
+  read: "read",
+  enpin_read: "read",
+  charset_read: "read",
+  write: "write",
+  enpin_write: "write",
+  charset_write: "write",
+  edit: "edit",
+  enpin_edit: "edit",
+  charset_edit: "edit",
+  patch: "patch",
+  enpin_apply_patch: "patch",
+  charset_apply_patch: "patch",
+  grep: "grep",
+  enpin_grep: "grep",
+  charset_grep: "grep",
+  check: "check",
+  enpin_check: "check",
+  charset_check: "check",
+  fix: "fix",
+  enpin_fix: "fix",
+  charset_fix: "fix",
+};
+
+function normalizeMcpToolName(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  return Object.hasOwn(SHORT_TOOL_ALIASES, raw) ? SHORT_TOOL_ALIASES[raw] : raw;
+}
+
+const LEGACY_TOOL_HINT_RE = /\b(?:enpin|charset)_(read|write|edit|apply_patch|grep|check|fix)\b/g;
+function preferShortToolNames(text: string): string {
+  return text.replace(LEGACY_TOOL_HINT_RE, (_, op: string) => (op === "apply_patch" ? "patch" : op));
+}
+
+function normalizeFaultForMcp(fault: FaultMetadata): FaultMetadata {
+  return fault.actionHint
+    ? { ...fault, actionHint: preferShortToolNames(fault.actionHint) }
+    : fault;
+}
 
 class InputValidationError extends CharsetFault {
   constructor(message: string) {
@@ -86,14 +126,14 @@ function mapClientName(raw: unknown): string {
 }
 
 function toolToOperation(toolName: string): string {
-  switch (toolName) {
-    case "enpin_read": return "read";
-    case "enpin_write": return "write";
-    case "enpin_edit": return "edit";
-    case "enpin_apply_patch": return "apply_patch";
-    case "enpin_grep": return "grep";
-    case "enpin_check": return "check";
-    case "enpin_fix": return "fix";
+  switch (normalizeMcpToolName(toolName)) {
+    case "read": return "read";
+    case "write": return "write";
+    case "edit": return "edit";
+    case "patch": return "apply_patch";
+    case "grep": return "grep";
+    case "check": return "check";
+    case "fix": return "fix";
     default: return "unknown";
   }
 }
@@ -232,7 +272,7 @@ const HASHLINE_ITEM_SCHEMA = {
 
 export const MCP_TOOLS = [
   {
-    name: "enpin_read",
+    name: "read",
     description:
       "Read mixed encodings with SHA-1 version/readReceipt.",
     annotations: {
@@ -266,7 +306,7 @@ export const MCP_TOOLS = [
     },
   },
   {
-    name: "enpin_write",
+    name: "write",
     description: "Gate-1/2/3 encoding-safe write (preserves encoding/BOM/EOL, atomic replace, expectedVersion/callerId guard, undo).",
     annotations: {
       title: "Write File (Encoding-Safe)",
@@ -290,8 +330,8 @@ export const MCP_TOOLS = [
     },
   },
   {
-    name: "enpin_edit",
-    description: "Preserve encoding/BOM/EOL. Use edits, hashlines, patch or wholeFile.",
+    name: "edit",
+    description: "Preserve encoding/BOM/EOL for one file. Use edits, hashlines, patch or wholeFile.",
     annotations: {
       title: "Edit File (Encoding-Safe)",
       readOnlyHint: false,
@@ -330,7 +370,7 @@ export const MCP_TOOLS = [
     },
   },
   {
-    name: "enpin_apply_patch",
+    name: "patch",
     description: "Preflighted multi-file patch (Codex/Aider/diff) with atomic replacement per file, version checks, and batch undo.",
     annotations: {
       title: "Apply Multi-File Patch (Encoding-Safe)",
@@ -352,7 +392,7 @@ export const MCP_TOOLS = [
     },
   },
   {
-    name: "enpin_grep",
+    name: "grep",
     description: "Search UTF-8/GBK/CJK/UTF-16.",
     annotations: {
       title: "Search Files (Multi-Encoding)",
@@ -387,7 +427,7 @@ export const MCP_TOOLS = [
     },
   },
   {
-    name: "enpin_check",
+    name: "check",
     description: "Read-only encoding/BOM/EOL (path) or workspace health (no path); returns engine and serverVersion.",
     annotations: {
       title: "Check Encoding & Health",
@@ -407,7 +447,7 @@ export const MCP_TOOLS = [
     },
   },
   {
-    name: "enpin_fix",
+    name: "fix",
     description: "Gate-1/2 maintenance: normalize_eol, auto_fix_eol, convert, or undo (supports dryRun).",
     annotations: {
       title: "Fix Encoding / EOL / Undo",
@@ -490,7 +530,7 @@ export function createMcpDispatcher(
     return {
       text: message,
       isError: true,
-      structuredContent: toMcpErrorEnvelope(fault) as unknown as Record<string, unknown>,
+      structuredContent: toMcpErrorEnvelope(normalizeFaultForMcp(fault)) as unknown as Record<string, unknown>,
     };
   };
 
@@ -502,7 +542,7 @@ export function createMcpDispatcher(
   async function callTool(name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<ToolCallOutcome> {
     const baseCwd = resolveCwd(args);
 
-    if (name === "enpin_read") {
+    if (name === "read") {
       const pathArg = coercePathArg(args);
       const rawPaths = args.paths !== undefined ? coerceArrayArg<unknown>(args.paths, "paths", false) : undefined;
       if (pathArg && rawPaths !== undefined) {
@@ -573,7 +613,7 @@ export function createMcpDispatcher(
           ? `${badgeLine}[expectedVersion=${observed.version}]\n`
           : badgeLine;
         const mixedNote = meta?.lineEnding === "MIXED"
-          ? "\n[EOL: MIXED (CRLF+LF) — edits/writes refused until normalized via enpin_fix(action='normalize_eol')]"
+          ? "\n[EOL: MIXED (CRLF+LF) — edits/writes refused until normalized via fix(action='normalize_eol')]"
           : "";
         const suffix = notesToSuffix(notes) + mixedNote;
         const overheadBytes = Buffer.byteLength(header, "utf8") + Buffer.byteLength(suffix, "utf8");
@@ -761,7 +801,7 @@ export function createMcpDispatcher(
       };
     }
 
-    if (name === "enpin_write") {
+    if (name === "write") {
       const pathArg = coercePathArg(args);
       if (!pathArg || typeof args.content !== "string") {
         return failTool(
@@ -785,7 +825,7 @@ export function createMcpDispatcher(
       };
     }
 
-    if (name === "enpin_edit") {
+    if (name === "edit") {
       const pathArg = coercePathArg(args);
       if (!pathArg) {
         return failTool(
@@ -890,7 +930,7 @@ export function createMcpDispatcher(
       }, { signal });
     }
 
-    if (name === "enpin_apply_patch") {
+    if (name === "patch") {
       if (typeof args.patch !== "string" || !args.patch.trim()) {
         return failTool(
           "[INVALID_INPUT; not_applied] patch is required.",
@@ -917,7 +957,7 @@ export function createMcpDispatcher(
       };
     }
 
-    if (name === "enpin_grep") {
+    if (name === "grep") {
       const literals = Array.isArray(args.patterns) ? args.patterns as string[] : undefined;
       const pattern = typeof args.pattern === "string" ? args.pattern : undefined;
       if (literals ? pattern !== undefined || literals.some((part) => !part) : !pattern) {
@@ -994,7 +1034,7 @@ export function createMcpDispatcher(
       };
     }
 
-    if (name === "enpin_check") {
+    if (name === "check") {
       const pathArg = coercePathArg(args);
       if (pathArg) {
         const absPath = resolveEditPath(pathArg, baseCwd);
@@ -1012,7 +1052,7 @@ export function createMcpDispatcher(
       };
     }
 
-    if (name === "enpin_fix") {
+    if (name === "fix") {
       const action = coerceOptionalString(args, "action") ?? "";
       const dryRun = coerceOptionalBoolean(args, "dryRun") ?? false;
       const bom = coerceOptionalBoolean(args, "bom");
@@ -1202,7 +1242,7 @@ export function createMcpDispatcher(
       return isNotification ? null : { jsonrpc: "2.0", id: id ?? null, result: { tools: MCP_TOOLS } };
     }
     if (req.method === "tools/call") {
-      const toolName = typeof req.params?.name === "string" ? req.params.name.replace(/^charset_/, "enpin_") : "";
+      const toolName = normalizeMcpToolName(req.params?.name);
       if (!toolName) {
         return isNotification ? null : { jsonrpc: "2.0", id: id ?? null, error: { code: -32602, message: "Invalid params: tool name is required." } };
       }
@@ -1227,7 +1267,7 @@ export function createMcpDispatcher(
               result: {
                 content: [{ type: "text", text: res.text }],
                 ...(res.structuredContent ? {
-                  structuredContent: !res.isError && (toolName === "enpin_read" || toolName === "enpin_grep")
+                  structuredContent: !res.isError && (toolName === "read" || toolName === "grep")
                     ? { ...res.structuredContent, text: res.text }
                     : res.structuredContent,
                 } : {}),
@@ -1236,7 +1276,7 @@ export function createMcpDispatcher(
             };
       } catch (err) {
         const fault = faultFromCaught(err);
-        const editPreview = toolName === "enpin_edit" &&
+        const editPreview = toolName === "edit" &&
           (rawArgs as Record<string, unknown> | undefined)?.dryRun === true;
         // Preview cannot enter the write/journal path; it must not spool diagnostics either.
         if (!editPreview) recordFault(fault, toolToOperation(toolName));
@@ -1255,7 +1295,7 @@ export function createMcpDispatcher(
               id: id ?? null,
               result: {
                 content: [{ type: "text", text: msg }],
-                structuredContent: toMcpErrorEnvelope(reportedFault),
+                structuredContent: toMcpErrorEnvelope(normalizeFaultForMcp(reportedFault)),
                 isError: true,
               },
             };
@@ -1287,7 +1327,7 @@ function classifyDispatchLane(parsed: unknown, defaultCwd: string): DispatchLane
   }
   if (method !== "tools/call") return { kind: "write_global" };
   const params = req.params as Record<string, unknown> | undefined;
-  const toolName = typeof params?.name === "string" ? params.name.replace(/^charset_/, "enpin_") : "";
+  const toolName = normalizeMcpToolName(params?.name);
   const rawArgs = params?.arguments;
   const args = rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs) ? (rawArgs as Record<string, unknown>) : {};
   const cwdArg = typeof args.cwd === "string" && args.cwd.trim() ? path.resolve(defaultCwd, args.cwd) : defaultCwd;
@@ -1302,7 +1342,7 @@ function classifyDispatchLane(parsed: unknown, defaultCwd: string): DispatchLane
   };
 
   if (READ_ONLY_TOOLS.has(toolName)) {
-    if (toolName === "enpin_read" && args.paths !== undefined) {
+    if (toolName === "read" && args.paths !== undefined) {
       let rawPaths: unknown = args.paths;
       if (typeof rawPaths === "string") {
         try { rawPaths = JSON.parse(rawPaths); } catch { rawPaths = undefined; }
@@ -1320,17 +1360,17 @@ function classifyDispatchLane(parsed: unknown, defaultCwd: string): DispatchLane
       }
       return { kind: "read_global" };
     }
-    if ((toolName === "enpin_read" || toolName === "enpin_check") && rawPath) {
+    if ((toolName === "read" || toolName === "check") && rawPath) {
       const k = tryKey(rawPath);
       if (k) return { kind: "read_paths", pathKeys: [k] };
     }
     return { kind: "read_global" };
   }
-  if (toolName === "enpin_write" || toolName === "enpin_edit") {
+  if (toolName === "write" || toolName === "edit") {
     const k = rawPath ? tryKey(rawPath) : null;
     if (k) return { kind: "write_paths", pathKeys: [k] };
   }
-  if (toolName === "enpin_apply_patch" && typeof args.patch === "string" && args.patch.trim()) {
+  if (toolName === "patch" && typeof args.patch === "string" && args.patch.trim()) {
     try {
       const ops = parseMultiFilePatch(args.patch);
       if (ops.length > 0) {
@@ -1350,7 +1390,7 @@ function classifyDispatchLane(parsed: unknown, defaultCwd: string): DispatchLane
       }
     } catch { /* malformed patch falls back safely to write_global */ }
   }
-  if (toolName === "enpin_fix") {
+  if (toolName === "fix") {
     const action = typeof args.action === "string" ? args.action : "";
     if ((action === "normalize_eol" || action === "convert") && rawPath) {
       const k = tryKey(rawPath);

@@ -9,6 +9,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-14
+
+### Changed
+
+- **Short MCP Tool Names (`tools/list`)**: `enpin-mcp` now advertises only short tool names in `tools/list`: `read`, `write`, `edit`, `grep`, `patch`, `check`, and `fix` (`patch` corresponds to multi-file `apply_patch`).
+- **Hidden Call Compatibility & Migration**: Legacy `enpin_*` and `charset_*` tool names remain supported as hidden compatibility aliases on `tools/call`. Upgrading MCP clients may require reconnecting or refreshing tool discovery, and host permission rules should be migrated to the new short names (for example, `mcp__enpin__read`). Pi's own built-in tools (`read`, `write`, `edit`, `apply_patch`, `grep`) remain unchanged.
+
 ## [0.3.0] - 2026-12-14
 
 - Renamed the project to Enpin. The standalone MCP server and CLI run without Pi. See the [migration guide](docs/INSTALL.md) for command, configuration and tool compatibility.

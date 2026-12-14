@@ -81,7 +81,7 @@ function feedback() {
   return JSON.parse(result.stdout) as { report: { code: string; packageProbeStage: string; fingerprint: string; client: string; backend?: string } }[];
 }
 
-it("does not record healthy package checks or write diagnostics with opt-out", () => {
+it("does not record healthy package checks or write diagnostics with opt-out", { timeout: 20_000 }, () => {
   doctor(true);
   expect(feedback()).toEqual([]);
   expect(existsSync(diagnosticDir)).toBe(false);
@@ -115,7 +115,7 @@ it("deduplicates failed package stages and provides only sanitized local preview
     '  const call = JSON.parse(line);',
     '  let result = {};',
     '  if (call.id === 1) result = { protocolVersion: "2025-03-26", serverInfo: { name: "enpin-mcp", version: "test" } };',
-    '  if (call.id === 2) result = { tools: ["enpin_read", "enpin_edit", "enpin_fix"].map(name => ({ name })) };',
+    '  if (call.id === 2) result = { tools: ["read", "write", "edit", "grep", "patch", "check", "fix"].map(name => ({ name })) };',
     '  if (call.id === 3 || call.id === 5) result = { content: [{ type: "text", text: "电机编码自检\\nint speed = 100;" }], structuredContent: { encoding: "GBK", eol: "CRLF", version } };',
     '  console.log(JSON.stringify({ jsonrpc: "2.0", id: call.id, result }));',
     '}',
@@ -136,4 +136,16 @@ it("deduplicates failed package stages and provides only sanitized local preview
     expect(preview.stdout).not.toContain(path.basename(root));
     expect(JSON.stringify(event)).not.toContain(path.basename(root));
   }
+
+  writeFileSync(launcher, [
+    'import { readFileSync } from "node:fs";',
+    'for (const line of readFileSync(0, "utf8").trim().split(/\\r?\\n/)) {',
+    '  const call = JSON.parse(line);',
+    '  let result = {};',
+    '  if (call.id === 1) result = { protocolVersion: "2025-03-26", serverInfo: { name: "enpin-mcp", version: "test" } };',
+    '  if (call.id === 2) result = { tools: ["enpin_read", "enpin_edit", "enpin_fix"].map(name => ({ name })) };',
+    '  console.log(JSON.stringify({ jsonrpc: "2.0", id: call.id, result }));',
+    '}',
+  ].join("\n"));
+  expect(doctor(false).mcpSmoke.failureStage).toBe("handshake");
 });

@@ -69,6 +69,41 @@ function makeAbortError(message = "Operation aborted"): Error {
   return err;
 }
 
+const NATIVE_TOOL_ALIASES: Record<string, string> = {
+  read: "read",
+  enpin_read: "read",
+  charset_read: "read",
+  write: "write",
+  enpin_write: "write",
+  charset_write: "write",
+  edit: "edit",
+  enpin_edit: "edit",
+  charset_edit: "edit",
+  patch: "patch",
+  enpin_apply_patch: "patch",
+  charset_apply_patch: "patch",
+  grep: "grep",
+  enpin_grep: "grep",
+  charset_grep: "grep",
+  check: "check",
+  enpin_check: "check",
+  charset_check: "check",
+  fix: "fix",
+  enpin_fix: "fix",
+  charset_fix: "fix",
+};
+
+function normalizeNativeToolName(name: string): string {
+  return Object.hasOwn(NATIVE_TOOL_ALIASES, name) ? NATIVE_TOOL_ALIASES[name] : name;
+}
+
+function nativeToolToOperation(name: string): string {
+  const canonical = normalizeNativeToolName(name);
+  if (canonical === "patch") return "apply_patch";
+  if (Object.hasOwn(NATIVE_TOOL_ALIASES, name)) return canonical;
+  return name.replace(/^(?:enpin|charset)_/, "");
+}
+
 /** Resolve the native Rust binary, honoring `ENPIN_ENGINE=node` and explicit `ENPIN_RUST_MCP_BIN`. */
 export function resolvePiNativeBinary(packageRoot?: string): string | null {
   if (((process.env.ENPIN_ENGINE ?? process.env.PI_CHARSET_ENGINE) ?? "").trim().toLowerCase() === "node") return null;
@@ -348,10 +383,13 @@ export class NativeCharsetClient {
     if (signal?.aborted) throw makeAbortError();
     if (!(await this.ensureReady())) return null;
 
+    const wireName = normalizeNativeToolName(name);
+    const operation = nativeToolToOperation(name);
+
     try {
-      const msg = await this.sendRawRequest("tools/call", { name, arguments: args }, signal);
+      const msg = await this.sendRawRequest("tools/call", { name: wireName, arguments: args }, signal);
       if (msg.error && typeof msg.error === "object") {
-        recordNativeIncident("MCP_PROTOCOL_ERROR", name.replace(/^(?:enpin|charset)_/, ""), "transport");
+        recordNativeIncident("MCP_PROTOCOL_ERROR", operation, "transport");
         const em = (msg.error as { message?: string }).message ?? "Native JSON-RPC error";
         return { isError: true, text: em };
       }
@@ -374,7 +412,7 @@ export class NativeCharsetClient {
       if (err instanceof Error && err.name === "AbortError") throw err;
       if (!this.closed && !(err instanceof NativeProcessFailure)
           && !(err instanceof Error && err.message.endsWith("client reset"))) {
-        recordNativeIncident("MCP_PROTOCOL_ERROR", name.replace(/^(?:enpin|charset)_/, ""), "transport");
+        recordNativeIncident("MCP_PROTOCOL_ERROR", operation, "transport");
       }
       return null;
     }

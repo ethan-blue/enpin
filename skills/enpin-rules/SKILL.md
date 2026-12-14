@@ -10,7 +10,7 @@ Follow these rules whenever working in a repository with non-UTF-8 files (`GBK`,
 
 ## 1. File Tool Boundaries
 
-- **Always read, edit, and write source files via Pi's `read`, `edit`, `apply_patch`, and `write` tools**, and search via `grep`. On large files, prefer `read(outline=true)` / `read(ranges=[[a,b],...])` and `grep(filesOnly=true)` / `grep(hashlines=true)` paired with `edit(hashlines=...)` or `apply_patch` (`*** Hashline File:`) to minimize tokens and round-trips.
+- **Always read, edit, and write source files via Pi's `read`, `edit`, `apply_patch`, and `write` tools**, and search via `grep`. When running through `enpin-mcp`, `tools/list` exposes the short names `read`, `write`, `edit`, `grep`, `patch` (`apply_patch`), `check`, and `fix` (for example `mcp__enpin__read` in host permission rules; migrate legacy `mcp__enpin__enpin_*` / `mcp__charset__*` rules and reconnect if cached), while Pi's built-in tools remain unchanged. On large files, prefer `read(outline=true)` / `read(ranges=[[a,b],...])` and `grep(filesOnly=true)` / `grep(hashlines=true)` paired with `edit(hashlines=...)` or `apply_patch` (`*** Hashline File:`) to minimize tokens and round-trips.
 - **Never write or rewrite source files through shell commands** (`echo >`, `cat <<EOF >`, `sed -i`, `perl -pi`, `Set-Content`, `Out-File`, or one-off Python/Node scripts). Shell writes bypass `enpin`'s byte classifier, line-ending preservation, and write safety gates, silently converting `GBK` files to `UTF-8` or corrupting non-ASCII bytes.
 - **Never run `iconv` or manually convert file encodings** unless the user explicitly asks to migrate a file's encoding.
 

@@ -129,6 +129,51 @@ dependencies = [
 ]
 
 [[package]]
+name = "enpin-core"
+version = "0.3.1"
+dependencies = [
+ "aho-corasick",
+ "encoding_rs",
+ "globset",
+ "ignore",
+ "libc",
+ "memchr",
+ "notify",
+ "parking_lot",
+ "rayon",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2",
+ "tempfile",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "enpin-mcp"
+version = "0.3.1"
+dependencies = [
+ "enpin-core",
+ "ignore",
+ "parking_lot",
+ "rayon",
+ "regex",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "enpin-napi"
+version = "0.3.1"
+dependencies = [
+ "enpin-core",
+ "parking_lot",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "errno"
 version = "0.3.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -345,51 +390,6 @@ dependencies = [
  "redox_syscall",
  "smallvec",
  "windows-link",
-]
-
-[[package]]
-name = "enpin-core"
-version = "0.3.0"
-dependencies = [
- "aho-corasick",
- "encoding_rs",
- "globset",
- "ignore",
- "libc",
- "memchr",
- "notify",
- "parking_lot",
- "rayon",
- "regex",
- "serde",
- "serde_json",
- "sha1",
- "sha2",
- "tempfile",
- "windows-sys 0.59.0",
-]
-
-[[package]]
-name = "enpin-mcp"
-version = "0.3.0"
-dependencies = [
- "ignore",
- "parking_lot",
- "enpin-core",
- "rayon",
- "regex",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "enpin-napi"
-version = "0.3.0"
-dependencies = [
- "parking_lot",
- "enpin-core",
- "serde",
- "serde_json",
 ]
 
 [[package]]

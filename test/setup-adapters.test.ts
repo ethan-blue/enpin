@@ -358,3 +358,79 @@ it("rolls back legacy pi-charset JSON backups without serverKey via sibling back
   expect(Object.keys(doc.mcpServers).sort()).toEqual(["keep", "pi-charset"]);
   expect(doc.mcpServers["pi-charset"]).toEqual(prevEntry);
 });
+
+it("doctor --fix upgrades existing enpin:rules blocks containing old enpin_read in place while preserving user text, BOM, and EOL", () => {
+  const codexDir = path.join(fakeHome, ".codex");
+  const claudeDir = path.join(fakeHome, ".claude");
+  const geminiDir = path.join(fakeHome, ".gemini");
+  mkdirSync(codexDir, { recursive: true });
+  mkdirSync(claudeDir, { recursive: true });
+  mkdirSync(geminiDir, { recursive: true });
+
+  // 1. Codex AGENTS.md has CRLF + user header/footer + outdated 0.3.0 enpin:rules block referencing enpin_read / enpin_apply_patch.
+  const codexRules = path.join(codexDir, "AGENTS.md");
+  const oldEnpinBlock = [
+    "<!-- enpin:rules:start -->",
+    "## Encoding-Safe File Operations (`enpin` MCP)",
+    "",
+    "When `enpin` MCP tools (`enpin_read`, `enpin_grep`, `enpin_edit`, `enpin_apply_patch`, `enpin_write`, `enpin_check`, `enpin_fix`) are available:",
+    "- Use `enpin_read` and `enpin_edit` instead of shell.",
+    "<!-- enpin:rules:end -->",
+  ].join("\r\n");
+  writeFileSync(
+    codexRules,
+    `# Codex User Header\r\nDo not alter this header.\r\n\r\n${oldEnpinBlock}\r\n\r\n# Codex User Footer\r\nKeep this footer intact.\r\n`,
+    "utf8",
+  );
+
+  // 2. Claude CLAUDE.md has UTF-8 BOM + LF + user text + outdated enpin:rules block.
+  const claudeRules = path.join(claudeDir, "CLAUDE.md");
+  writeFileSync(
+    claudeRules,
+    `\uFEFF# Claude Project Rules\nPreserve BOM and LF.\n\n<!-- enpin:rules:start -->\nUse enpin_read and enpin_write.\n<!-- enpin:rules:end -->\n\n# Extra User Notes\nStay unchanged.\n`,
+    "utf8",
+  );
+
+  // 3. Gemini GEMINI.md has custom un-marked guidance referencing mcp__enpin__read without standalone `enpin`.
+  const geminiRules = path.join(geminiDir, "GEMINI.md");
+  const customGemini = "# Custom Antigravity Rules\nAlways call mcp__enpin__read before editing C sources.\n";
+  writeFileSync(geminiRules, customGemini, "utf8");
+
+  const before = inspectHostRules({ homeDir: fakeHome, skipCliProbe: true });
+  expect(before.find((r) => r.client === "codex")?.status).toBe("missing");
+  expect(before.find((r) => r.client === "codex")?.detail).toContain("doctor --fix");
+  expect(before.find((r) => r.client === "claude")?.status).toBe("missing");
+  expect(before.find((r) => r.client === "agy")?.status).toBe("installed");
+
+  const repaired = repairDegradedRegistrations({ homeDir: fakeHome, stateDir, mcpEntryPath: MCP_ENTRY });
+  expect(repaired.some((r) => r.id === "codex" && r.action === "updated")).toBe(true);
+  expect(repaired.some((r) => r.id === "claude" && r.action === "updated")).toBe(true);
+  expect(repaired.some((r) => r.id === "agy")).toBe(false);
+
+  const codexAfter = readFileSync(codexRules, "utf8");
+  expect(codexAfter).toContain("# Codex User Header\r\nDo not alter this header.\r\n");
+  expect(codexAfter).toContain("# Codex User Footer\r\nKeep this footer intact.\r\n");
+  expect(codexAfter).toContain("<!-- enpin:rules:start -->\r\n");
+  expect(codexAfter).toContain("mcp__enpin__read");
+  expect(codexAfter).toContain("`patch`");
+  expect(codexAfter).toContain("host built-in file tools");
+  expect(codexAfter).not.toMatch(/\benpin_(?:read|write|edit|apply_patch|grep|check|fix)\b/);
+
+  const claudeAfter = readFileSync(claudeRules, "utf8");
+  expect(claudeAfter.startsWith("\uFEFF# Claude Project Rules\nPreserve BOM and LF.\n")).toBe(true);
+  expect(claudeAfter).toContain("\n# Extra User Notes\nStay unchanged.\n");
+  expect(claudeAfter).not.toContain("\r\n");
+  expect(claudeAfter).toContain("mcp__enpin__read");
+  expect(claudeAfter).not.toMatch(/\benpin_(?:read|write|edit|apply_patch|grep|check|fix)\b/);
+
+  expect(readFileSync(geminiRules, "utf8")).toBe(customGemini);
+
+  const after = inspectHostRules({ homeDir: fakeHome, skipCliProbe: true });
+  expect(after.find((r) => r.client === "codex")?.status).toBe("installed");
+  expect(after.find((r) => r.client === "claude")?.status).toBe("installed");
+  expect(after.find((r) => r.client === "agy")?.status).toBe("installed");
+
+  // Re-running repair is strictly idempotent.
+  const second = repairDegradedRegistrations({ homeDir: fakeHome, stateDir, mcpEntryPath: MCP_ENTRY });
+  expect(second).toEqual([]);
+});

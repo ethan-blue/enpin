@@ -1665,7 +1665,7 @@ fn require_existing_standard_patch(patch: &str) -> Result<(), String> {
     }
     while let Some(line) = lines.peek().copied() {
         if git && (line.starts_with("rename from ") || line.starts_with("rename to ")) {
-            return Err("[INVALID_INPUT; not_applied] Single-file edit does not support a Git rename; use enpin_apply_patch.".into());
+            return Err("[INVALID_INPUT; not_applied] Single-file edit does not support a Git rename; use patch.".into());
         }
         if line.trim().is_empty() || line.starts_with("index ") || (git &&
             ["old mode ", "new mode ", "new file mode ", "deleted file mode ", "similarity index ", "dissimilarity index "]
@@ -1679,7 +1679,7 @@ fn require_existing_standard_patch(patch: &str) -> Result<(), String> {
     let new = lines.next().and_then(|line| line.strip_prefix("+++ "));
     if let (Some(old), Some(new)) = (old, new) {
         if [old, new].iter().any(|field| field.split('\t').next() == Some("/dev/null")) {
-            return Err("[INVALID_INPUT; not_applied] Single-file edit does not support a /dev/null create/delete header; use enpin_apply_patch.".into());
+            return Err("[INVALID_INPUT; not_applied] Single-file edit does not support a /dev/null create/delete header; use patch.".into());
         }
     }
     Ok(())
@@ -1694,10 +1694,10 @@ fn plan_single_patch(before: &str, patch: &str) -> Result<String, String> {
     match parse_multi_file_patch(patch)?.as_slice() {
         [PatchFileOp::Update { move_to: None, hunks, .. }] => dispatch_patch_hunks(before, hunks),
         [PatchFileOp::Update { move_to: Some(_), .. }] => Err(
-            "[INVALID_INPUT; not_applied] Single-file edit does not support a Move; use enpin_apply_patch.".into(),
+            "[INVALID_INPUT; not_applied] Single-file edit does not support a Move; use patch.".into(),
         ),
         _ => Err(
-            "[INVALID_INPUT; not_applied] Single-file edit patch must contain exactly one Update File entry; use enpin_apply_patch.".into(),
+            "[INVALID_INPUT; not_applied] Single-file edit patch must contain exactly one Update File entry; use patch.".into(),
         ),
     }
 }

@@ -320,7 +320,7 @@ export default function (pi: ExtensionAPI) {
           args[2],
         );
         if (nativeRes?.isError && !["BINARY_FILE", "UNKNOWN_ENCODING"].includes(String(nativeRes.structuredContent?.code))) {
-          throw new Error(nativeRes.text || "Native enpin_read view failed");
+          throw new Error(nativeRes.text || "Native Enpin MCP read view failed");
         }
         if (nativeRes && !nativeRes.isError) {
           const ver = typeof nativeRes.structuredContent?.version === "string" ? nativeRes.structuredContent.version : null;

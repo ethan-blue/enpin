@@ -251,7 +251,7 @@ export function mapRustCoreError(rawMessage: string): Error {
         phase: "detect",
         outcome: outcome === "applied" ? "uncertain" : outcome,
         retryable: false,
-        actionHint: "Normalize line endings explicitly with /enpin-normalize-eol or enpin_fix(action='normalize_eol').",
+        actionHint: "Normalize line endings explicitly with /enpin-normalize-eol or Enpin MCP fix(action='normalize_eol').",
       },
     );
   }

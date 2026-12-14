@@ -104,7 +104,7 @@ export function createEncodingGrepDefinition(
         const nativeRes = await nativeClient.callTool("enpin_grep", nativeArgs, signal);
         if (nativeRes) {
           if (nativeRes.isError) {
-            throw new Error(nativeRes.text || "Native enpin_grep failed");
+            throw new Error(nativeRes.text || "Native Enpin MCP grep failed");
           }
           const truncated = nativeRes.structuredContent?.truncated === true;
           const matchLimitReached = nativeRes.structuredContent?.matchLimitReached === true;

@@ -1026,7 +1026,7 @@ pub fn extract_symbol_view_from_symbols(
     if candidates.is_empty() {
         return SymbolViewResult {
             text: format!(
-                "[symbol: \"{symbol_name}\" not found{enc_tag}. Use outline=true or enpin_grep to locate it.]"
+                "[symbol: \"{symbol_name}\" not found{enc_tag}. Use outline=true or grep to locate it.]"
             ),
             found: false,
             candidates: Vec::new(),

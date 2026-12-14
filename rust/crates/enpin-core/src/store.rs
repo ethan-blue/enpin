@@ -1924,7 +1924,7 @@ impl CharsetStore {
                 }
                 if snap.eol == LineEndingKind::MIXED {
                     return Err(format!(
-                        "[MIXED_EOL; not_applied] Refused to write {}: file contains mixed CRLF and LF line endings. Normalize via enpin_fix(action='normalize_eol') first.",
+                        "[MIXED_EOL; not_applied] Refused to write {}: file contains mixed CRLF and LF line endings. Normalize via Enpin MCP fix(action='normalize_eol') first.",
                         validated.display()
                     ));
                 }

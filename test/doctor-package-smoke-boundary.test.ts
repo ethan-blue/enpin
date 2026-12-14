@@ -53,12 +53,12 @@ describe("package probe does not imply live host verification", () => {
         let result;
         const name = req.params?.name;
         if (req.method === "initialize") result = { protocolVersion: "2025-03-26", serverInfo: { name: "enpin-mcp", version: "test" } };
-        else if (req.method === "tools/list") result = { tools: ["enpin_read", "enpin_edit", "enpin_fix"].map(name => ({ name })) };
-        else if (name === "enpin_read") result = {
+        else if (req.method === "tools/list") result = { tools: ["read", "write", "edit", "grep", "patch", "check", "fix"].map(name => ({ name })) };
+        else if (name === "read") result = {
           content: [{ type: "text", text: "// 电机编码自检\\nint speed = 100;" }],
           structuredContent: { version, encoding: "GBK", eol: "CRLF" },
         };
-        else if (name === "enpin_edit" && ${mode === "rpc_error"}) {
+        else if (name === "edit" && ${mode === "rpc_error"}) {
           console.log(JSON.stringify({ jsonrpc: "2.0", id: req.id, error: { code: -32603, message: "synthetic error" } }));
           continue;
         }
@@ -69,5 +69,60 @@ describe("package probe does not imply live host verification", () => {
     const res = verifyMcpSmoke(process.execPath, stub);
     expect(res.ok).toBe(false);
     expect(res.detail).toMatch(mode === "rpc_error" ? /JSON-RPC/ : /edit readback/);
+  });
+
+  it("enforces the 0.3.1 short public tool contract in verifyMcpSmoke", () => {
+    const okStub = path.join(scratch, "ok-031.mjs");
+    writeFileSync(okStub, `
+      import { readFileSync, writeFileSync } from "node:fs";
+      import { createHash } from "node:crypto";
+      import path from "node:path";
+      const dir = process.argv[process.argv.indexOf("--cwd") + 1];
+      const sample = path.join(dir, "smoke.c");
+      const orig = readFileSync(sample);
+      const edited = Buffer.from(orig);
+      const idx = edited.indexOf(Buffer.from("100"));
+      if (idx !== -1) Buffer.from("200").copy(edited, idx);
+      for (const line of readFileSync(0, "utf8").trim().split(/\\r?\\n/)) {
+        const req = JSON.parse(line);
+        const name = req.params?.name;
+        let result;
+        if (req.method === "initialize") result = { protocolVersion: "2025-03-26", serverInfo: { name: "enpin-mcp", version: "0.3.1" } };
+        else if (req.method === "tools/list") result = { tools: ["read", "write", "edit", "grep", "patch", "check", "fix"].map(n => ({ name: n })) };
+        else if (name === "read") {
+          const cur = readFileSync(sample);
+          const speed = cur.includes(Buffer.from("200")) ? 200 : 100;
+          result = {
+            content: [{ type: "text", text: "// 电机编码自检\\nint speed = " + speed + ";" }],
+            structuredContent: { version: createHash("sha1").update(cur).digest("hex"), encoding: "GBK", eol: "CRLF" },
+          };
+        } else if (name === "edit") {
+          writeFileSync(sample, edited);
+          result = { content: [{ type: "text", text: "applied" }] };
+        } else if (name === "fix") {
+          writeFileSync(sample, orig);
+          result = { content: [{ type: "text", text: "restored" }] };
+        }
+        console.log(JSON.stringify({ jsonrpc: "2.0", id: req.id, result }));
+      }
+    `, "utf8");
+    const okRes = verifyMcpSmoke(process.execPath, okStub);
+    expect(okRes.ok, okRes.detail).toBe(true);
+    expect(okRes.toolCount).toBe(7);
+
+    const legacyStub = path.join(scratch, "legacy-list.mjs");
+    writeFileSync(legacyStub, `
+      import { readFileSync } from "node:fs";
+      for (const line of readFileSync(0, "utf8").trim().split(/\\r?\\n/)) {
+        const req = JSON.parse(line);
+        let result = { content: [] };
+        if (req.method === "initialize") result = { protocolVersion: "2025-03-26", serverInfo: { name: "enpin-mcp", version: "0.3.1" } };
+        else if (req.method === "tools/list") result = { tools: ["read", "write", "edit", "grep", "enpin_apply_patch", "check", "fix"].map(n => ({ name: n })) };
+        console.log(JSON.stringify({ jsonrpc: "2.0", id: req.id, result }));
+      }
+    `, "utf8");
+    const legacyRes = verifyMcpSmoke(process.execPath, legacyStub);
+    expect(legacyRes.ok).toBe(false);
+    expect(legacyRes.failureStage).toBe("handshake");
   });
 });

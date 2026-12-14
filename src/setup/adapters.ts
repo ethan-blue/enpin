@@ -948,12 +948,12 @@ export const HOST_RULES_BLOCK = [
   HOST_RULES_START,
   "## Encoding-Safe File Operations (`enpin` MCP)",
   "",
-  "When `enpin` MCP tools (`enpin_read`, `enpin_grep`, `enpin_edit`, `enpin_apply_patch`, `enpin_write`, `enpin_check`, `enpin_fix`) are available:",
+  "When the `enpin` MCP server exposes `read`, `grep`, `edit`, `patch`, `write`, `check`, `fix` (prefixed by some hosts as `mcp__enpin__read`, `mcp__enpin__grep`, `mcp__enpin__edit`, `mcp__enpin__patch`, `mcp__enpin__write`, `mcp__enpin__check`, `mcp__enpin__fix` — where `patch` corresponds to multi-file `apply_patch`), always route source/text file operations to the `enpin` MCP tools rather than host built-in file tools (`Read`/`Edit`/`Write`/`Grep`/`read_file`/`write_to_file`/`replace_file_content`/`apply_patch`):",
   "",
-  "- **Search**: Use `enpin_grep` instead of raw `rg`/`Select-String`/`grep` whenever searching non-ASCII text (e.g., Chinese comments/identifiers) or repositories containing GBK/GB18030/Big5/Shift_JIS/EUC-KR/UTF-16 files — raw `rg` silently misses GBK Chinese matches.",
-  "- **Read**: Use `enpin_read` instead of `Get-Content`/`cat`/Python to inspect source, header, or config text files (especially `.c`, `.h`, `.cpp`, `.md`, `.txt`, `.xml`, `.uvprojx`), and record the returned `version` (SHA-1).",
-  "- **Edit / Write**: Use `enpin_edit`, `enpin_apply_patch`, or `enpin_write` instead of PowerShell `Set-Content`/`Out-File`, `sed -i`, or Python scripts when modifying source/text files, so exact file encoding (GBK/UTF-8/UTF-16), BOM, and CRLF/LF line endings are preserved atomically. Pass `expectedVersion` (or `expectedVersions`) from `enpin_read` when multiple agents share a workspace.",
-  "- **Shell is still fine** for `git`, compilers/Keil/Make/CMake, directory listings, and binary build artifacts — never use shell/Python to read/search/rewrite text source files when `enpin_*` tools are available.",
+  "- **Search (`enpin` `grep` / `mcp__enpin__grep`)**: Use `enpin` MCP `grep` instead of host built-in `Grep` or raw `rg`/`Select-String`/`grep` whenever searching non-ASCII text (e.g., Chinese comments/identifiers) or repositories containing GBK/GB18030/Big5/Shift_JIS/EUC-KR/UTF-16 files — raw `rg` silently misses GBK Chinese matches.",
+  "- **Read (`enpin` `read` / `mcp__enpin__read`)**: Use `enpin` MCP `read` instead of host built-in `Read`/`read_file` or `Get-Content`/`cat`/Python to inspect source, header, or config text files (especially `.c`, `.h`, `.cpp`, `.md`, `.txt`, `.xml`, `.uvprojx`), and record the returned `version` (SHA-1).",
+  "- **Edit / Write (`enpin` `edit`, `patch`, `write` / `mcp__enpin__edit`, `mcp__enpin__patch`, `mcp__enpin__write`)**: Use `enpin` MCP `edit`, `patch`, or `write` instead of host built-in `Edit`/`Write`/`apply_patch` or PowerShell `Set-Content`/`Out-File`, `sed -i`, or Python scripts when modifying source/text files, so exact file encoding (GBK/UTF-8/UTF-16), BOM, and CRLF/LF line endings are preserved atomically. Pass `expectedVersion` (or `expectedVersions`) from `enpin` MCP `read` when multiple agents share a workspace.",
+  "- **Shell is still fine** for `git`, compilers/Keil/Make/CMake, directory listings, and binary build artifacts — never use host built-in file tools or shell/Python to read/search/rewrite text source files when `enpin` MCP tools are available.",
   HOST_RULES_END,
 ].join("\n");
 
@@ -1094,15 +1094,6 @@ function updateHostRuleFile(
   const eol = body.includes("\r\n") ? "\r\n" : "\n";
   const blockNorm = eol === "\r\n" ? HOST_RULES_BLOCK.replace(/\n/g, "\r\n") : HOST_RULES_BLOCK;
 
-  if (legacyOnly && !body.includes("<!-- pi-charset:rules:start -->") && !body.includes("<!-- pi-charset:rules:end -->")) {
-    return {
-      client: target.client,
-      path: target.targetPath,
-      ...(aliases ? { aliases } : {}),
-      action: "unchanged",
-      detail: "No legacy rules to migrate",
-    };
-  }
   const { sIdx, eIdx, endLength } = ruleBounds(body);
   if ((sIdx !== -1) !== (eIdx !== -1) || (sIdx !== -1 && eIdx < sIdx)) {
     return {
@@ -1112,6 +1103,26 @@ function updateHostRuleFile(
       action: "failed",
       detail: `Malformed enpin rule markers in ${target.targetPath}; fix manually before running setup.`,
     };
+  }
+  if (legacyOnly) {
+    if (sIdx === -1) {
+      return {
+        client: target.client,
+        path: target.targetPath,
+        ...(aliases ? { aliases } : {}),
+        action: "unchanged",
+        detail: "No managed rules to upgrade",
+      };
+    }
+    if (body.slice(sIdx, eIdx + endLength) === blockNorm) {
+      return {
+        client: target.client,
+        path: target.targetPath,
+        ...(aliases ? { aliases } : {}),
+        action: "unchanged",
+        detail: `Managed enpin rules already up to date in ${target.targetPath}`,
+      };
+    }
   }
 
   if (!desired) {
@@ -1323,14 +1334,24 @@ export function inspectHostRules(opts: { homeDir?: string; skipCliProbe?: boolea
       }
       try {
         const text = fs.readFileSync(target.targetPath, "utf8");
-        const { sIdx, eIdx } = ruleBounds(text);
+        const { sIdx, eIdx, endLength } = ruleBounds(text);
         if (sIdx !== -1 && eIdx !== -1 && eIdx > sIdx) {
+          const managedBlock = text.slice(sIdx, eIdx + endLength).replace(/\r\n/g, "\n");
+          const isLegacyPiCharset = text.includes("<!-- pi-charset:rules:start -->");
+          const isOutdatedEnpin = !isLegacyPiCharset && managedBlock !== HOST_RULES_BLOCK;
+          const hasLegacyToolNames = /\b(?:enpin|charset)_(?:read|write|edit|apply_patch|grep|check|fix)\b|(?:enpin|charset)_\*/.test(managedBlock);
           out.push({
             client: c.id,
             path: target.targetPath,
             ...(aliases ? { aliases } : {}),
-            status: text.includes("<!-- pi-charset:rules:start -->") ? "missing" : "installed",
-            detail: text.includes("<!-- pi-charset:rules:start -->") ? "Legacy pi-charset rules. Run enpin doctor --fix." : `Managed enpin rules installed${aliases ? ` (shared via ${aliases.length} symlink alias(es))` : ""}`,
+            status: isLegacyPiCharset || isOutdatedEnpin ? "missing" : "installed",
+            detail: isLegacyPiCharset
+              ? "Legacy pi-charset rules. Run enpin doctor --fix."
+              : isOutdatedEnpin
+                ? hasLegacyToolNames
+                  ? "Outdated enpin rules referencing legacy tool names (enpin_*). Run enpin doctor --fix."
+                  : "Outdated managed enpin rules. Run enpin doctor --fix."
+                : `Managed enpin rules installed${aliases ? ` (shared via ${aliases.length} symlink alias(es))` : ""}`,
           });
         } else if ((sIdx !== -1) !== (eIdx !== -1) || (sIdx !== -1 && eIdx < sIdx)) {
           out.push({
@@ -1340,7 +1361,7 @@ export function inspectHostRules(opts: { homeDir?: string; skipCliProbe?: boolea
             status: "malformed",
             detail: `Malformed enpin rule markers in ${target.targetPath}`,
           });
-        } else if (/\b(enpin|enpin_read|enpin_grep|enpin_edit)\b/.test(text)) {
+        } else if (/\b(enpin|enpin_read|enpin_grep|enpin_edit)\b|mcp__enpin__(?:read|write|edit|grep|patch|check|fix)\b/.test(text)) {
           out.push({
             client: c.id,
             path: target.targetPath,
@@ -1406,10 +1427,10 @@ export function verifyMcpSmoke(commandPath: string, mcpEntryPath?: string | null
     const r1 = runRpc([
       { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "enpin-setup", version: PLUGIN_VERSION } } },
       { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} },
-      { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "enpin_read", arguments: { path: "smoke.c" } } },
-      { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "enpin_edit", arguments: { path: "smoke.c", expectedVersion: origVersion, edits: [{ oldText: "int speed = 100;", newText: "int speed = 200;" }] } } },
-      { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "enpin_read", arguments: { path: "smoke.c" } } },
-      { jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "enpin_fix", arguments: { action: "undo", target: "smoke.c" } } },
+      { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "read", arguments: { path: "smoke.c" } } },
+      { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "edit", arguments: { path: "smoke.c", expectedVersion: origVersion, edits: [{ oldText: "int speed = 100;", newText: "int speed = 200;" }] } } },
+      { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "read", arguments: { path: "smoke.c" } } },
+      { jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "fix", arguments: { action: "undo", target: "smoke.c" } } },
     ]);
     const latencyMs = Math.round(performance.now() - t0);
     if (r1.status !== 0) {
@@ -1440,9 +1461,13 @@ export function verifyMcpSmoke(commandPath: string, mcpEntryPath?: string | null
     const engine: "rust-native" | "node" = serverInfo?.engine === "rust-native" ? "rust-native" : "node";
     const tools = byId.get(2)?.result?.tools;
     const toolCount = Array.isArray(tools) ? tools.length : 0;
+    const toolNames = Array.isArray(tools)
+      ? tools.map((tool) => tool?.name).filter((name): name is string => typeof name === "string")
+      : [];
+    const hasPublicTools = ["read", "write", "edit", "grep", "patch", "check", "fix"].every((name) => toolNames.includes(name));
+    const leaksLegacyTool = toolNames.some((name) => name === "apply_patch" || /^(?:enpin|charset)_/.test(name));
     if (typeof protocolVersion !== "string" || serverInfo?.name !== "enpin-mcp"
-        || !Array.isArray(tools) || !["enpin_read", "enpin_edit", "enpin_fix"].every((name) =>
-          tools.some((tool) => tool?.name === name))) {
+        || !Array.isArray(tools) || !hasPublicTools || leaksLegacyTool) {
       return failure("handshake", "JSON-RPC handshake or required package tools missing");
     }
     const readMatches = (id: number, version: string, speed: number) => {

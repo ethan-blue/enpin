@@ -8,14 +8,14 @@ Enpin provides a standalone MCP server and CLI for UTF-8 and legacy encodings. T
 
 ```sh
 # Download the release archive and check SHA256SUMS first.
-npm install -g ./enpin-0.3.0.tgz
+npm install -g ./enpin-0.3.1.tgz
 enpin-mcp --help
 ```
 
 ## Migrating from pi-charset
 
 - Use `enpin` and `enpin-mcp` after installing Enpin. The old commands remain aliases. Avoid installing both packages in the same global directory because their command names overlap.
-- Preview client changes with `enpin setup --dry-run`, then run `enpin setup`. New registrations use `enpin`. Existing `pi-charset` registrations are updated in place. Update manual absolute paths and keep one registration. Reconnect to discover `enpin_*` tools. The server also accepts legacy `charset_*` calls.
+- Preview client changes with `enpin setup --dry-run`, then run `enpin setup`. New registrations use `enpin`. Existing `pi-charset` registrations are updated in place. Update manual absolute paths and keep one registration. Reconnect or refresh tool discovery in your client to pick up the short MCP tool names (`read`, `write`, `edit`, `grep`, `patch`, `check`, `fix`, where `patch` corresponds to `apply_patch`). Migrate any host permission rules (for example, to `mcp__enpin__read`). The server still accepts legacy `enpin_*` and `charset_*` calls as hidden compatibility aliases, and Pi's own tools (`read`, `write`, `edit`, `apply_patch`, `grep`) remain unchanged.
 - The nearest configuration wins. Within each directory, `.enpin.json` takes precedence over `.pi-charset.json`. Each `ENPIN_*` variable overrides its `PI_CHARSET_*` equivalent.
 - Recovery uses `.enpin-recovery` first and falls back to an existing `.pi-charset-recovery`. Keep a single vault. Both versions share file locks.
 - Run `pi remove npm:pi-charset` before installing Enpin in Pi to avoid duplicate extensions. Before global npm installation, run `npm uninstall -g pi-charset` to free the old command names.
@@ -52,7 +52,7 @@ pi update --extensions
 pi install git:github.com/ethan-blue/enpin
 
 # Pin a specific release tag
-pi install git:github.com/ethan-blue/enpin@v0.3.0 -l
+pi install git:github.com/ethan-blue/enpin@v0.3.1 -l
 ```
 
 When installing from a `git:` source, Pi clones the repository under `.pi/git/github.com/ethan-blue/enpin` (or `~/.pi/agent/git/...`) and runs `npm install` automatically.

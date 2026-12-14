@@ -79,7 +79,7 @@ node tools/scan-encoding.mjs D:/path/to/project --init
 
 ### 3.2 写入目标编码决策表
 
-下表描述配置意图，不保证各后端的 `enpin_edit` 行为相同。为兼容各后端，请把 `force` 放在命中的 `overrides` 项里。既有文件的编码迁移请显式使用 `enpin_fix` 的 `convert`；参见 [MCP 编辑预览与编码规则](./MCP-AND-MULTI-AGENT.md)。
+下表描述配置意图，不保证各后端的 MCP `edit` 行为相同。为兼容各后端，请把 `force` 放在命中的 `overrides` 项里。既有文件的编码迁移请显式使用 MCP `fix` 的 `convert`；参见 [MCP 编辑预览与编码规则](./MCP-AND-MULTI-AGENT.md)。
 
 | 磁盘文件状态 | 无转码意图（`writeEncoding == 读编码`） | 有转码意图（`writeEncoding != 读编码`） |
 |---|---|---|

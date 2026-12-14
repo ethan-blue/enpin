@@ -389,7 +389,7 @@ function hasEditPayload(args: CharsetEditInput | undefined): boolean {
 
 const MCP_ONLY_EDIT_FIELDS = ["dryRun", "expectedVersion", "expectedPlanVersion"] as const;
 const MCP_ONLY_EDIT_MESSAGE =
-  "Pi's local edit does not support dryRun, expectedVersion, or expectedPlanVersion. Use MCP enpin_edit on a server that advertises the requested field.";
+  "Pi's local edit does not support dryRun, expectedVersion, or expectedPlanVersion. Use Enpin MCP edit on a server that advertises the requested field.";
 
 function hasMcpOnlyEditField(input: unknown): boolean {
   return input !== null && typeof input === "object" &&
