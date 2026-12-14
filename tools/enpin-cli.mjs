@@ -867,7 +867,12 @@ function detectProjectMcpShadowing(workspaceDir) {
     }).trim();
     if (top) {
       const absTop = path.resolve(top);
-      if (!roots.some((r) => r.toLowerCase() === absTop.toLowerCase())) roots.push(absTop);
+      // Git and the caller may spell one Windows directory as long and 8.3 paths.
+      const key = (dir) => {
+        const real = fs.realpathSync.native(dir);
+        return process.platform === "win32" ? real.toLowerCase() : real;
+      };
+      if (key(roots[0]) !== key(absTop)) roots.push(absTop);
     }
   } catch { /* not a git repo */ }
 
