@@ -667,6 +667,70 @@ fn extract_generic_symbol_name(trimmed: &str, lang: LangFamily) -> Option<String
     }
 }
 
+/// Match declaration prefixes only. A callback passed to a call does not name the result.
+fn js_alias_or_arrow(line: &str) -> bool {
+    static DECL: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    DECL.get_or_init(|| {
+        regex::Regex::new(concat!(
+            r"^(?:export\s+)?(?:declare\s+)?(?:",
+            r"type\s+[A-Za-z_$][\w$]*(?:<[^>]+>)?\s*=",
+            r"|const\s+[A-Za-z_$][\w$]*(?:\s*:\s*[^=]+)?\s*=\s*(?:async\s*)?",
+            r"(?:<[^>]+>\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*(?::[^=;]+)?=>)",
+        )).expect("valid JS declaration pattern")
+    }).is_match(line)
+}
+
+/// JS-only regex-literal gate (port of the Node scanner's `canStartJsRegex`): a `/` starts
+/// a regex literal after an operator, `(`/`[`/`{`, a regex-position keyword, or at line
+/// start — never after a plain identifier, where `/` is division.
+fn can_start_js_regex(bytes: &[u8], slash_idx: usize, prev_non_space: u8, prev_non_space_idx: i64) -> bool {
+    if matches!(
+        prev_non_space,
+        0 | b'(' | b'[' | b'{' | b',' | b';' | b':' | b'=' | b'!' | b'&' | b'|' | b'?' | b'~' | b'^' | b'+' | b'-'
+            | b'*' | b'%' | b'<' | b'>'
+    ) {
+        return true;
+    }
+    if prev_non_space_idx >= 0 && is_ident_char(prev_non_space) {
+        let mut start = prev_non_space_idx as usize;
+        while start > 0 && is_ident_char(bytes[start - 1]) {
+            start -= 1;
+        }
+        // Only these keywords are followed by a regex literal rather than an operand.
+        matches!(
+            &bytes[start..prev_non_space_idx as usize + 1],
+            b"return" | b"case" | b"throw" | b"typeof" | b"void" | b"delete" | b"in" | b"of" | b"await"
+                | b"yield" | b"else"
+        )
+    } else {
+        slash_idx == 0
+    }
+}
+
+/// JS-only regex-literal skip (port of `skipJsRegexLiteral`): find the closing `/` while
+/// honoring `\` escapes and `[...]` classes; returns `start_slash` when unclosed, so the
+/// caller falls back to treating the `/` as an ordinary character.
+fn skip_js_regex_literal(bytes: &[u8], start_slash: usize) -> usize {
+    let mut in_class = false;
+    let mut i = start_slash + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'[' => {
+                in_class = true;
+                i += 1;
+            }
+            b']' => {
+                in_class = false;
+                i += 1;
+            }
+            b'/' if !in_class => return i,
+            _ => i += 1,
+        }
+    }
+    start_slash
+}
+
 /// Fast comment/string/brace-aware structural symbol extractor shared by `outline`, `read_symbol`, and the hot Symbol Index.
 pub fn extract_all_symbols(text: &str, file_path: &Path) -> (usize, Vec<SymbolEntry>) {
     let clean = strip_leading_bom(text);
@@ -687,6 +751,10 @@ pub fn extract_all_symbols(text: &str, file_path: &Path) -> (usize, Vec<SymbolEn
     let mut open_braces: Vec<(usize, i32, bool)> = Vec::new(); // (sym_idx, target_depth, opened)
     let mut brace_depth: i32 = 0;
     let mut in_block_comment = false;
+    // JS template-literal state: inside a backtick template (spans lines), plus the brace
+    // depths where its `${...}` interpolations opened so the matching `}` resumes the template.
+    let mut in_template = false;
+    let mut template_braces: Vec<i32> = Vec::new();
 
     for (idx, &body) in lines.iter().enumerate() {
         let ln = idx + 1;
@@ -709,12 +777,16 @@ pub fn extract_all_symbols(text: &str, file_path: &Path) -> (usize, Vec<SymbolEn
 
         let brace_before = brace_depth;
         let started_in_comment = in_block_comment;
+        let started_in_template = in_template;
         let mut has_code = false;
 
         if c_like {
             let bytes = body.as_bytes();
             let mut i = 0;
             let mut in_str: u8 = 0;
+            // Previous non-space byte on this line (0 = none yet); drives the JS regex-vs-division call.
+            let mut prev_non_space: u8 = 0;
+            let mut prev_non_space_idx: i64 = -1;
             while i < bytes.len() {
                 if in_block_comment {
                     if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
@@ -725,12 +797,39 @@ pub fn extract_all_symbols(text: &str, file_path: &Path) -> (usize, Vec<SymbolEn
                     }
                     continue;
                 }
+                // Inside a JS template literal: only `\` escapes, `${` interpolations, and the
+                // closing backtick are significant; everything else (including `//` and `/*`)
+                // is template text and never touches comment, string, or brace state.
+                if in_template {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                        template_braces.push(brace_depth);
+                        brace_depth += 1;
+                        in_template = false;
+                        prev_non_space = b'{';
+                        prev_non_space_idx = i as i64 + 1;
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'`' {
+                        in_template = false;
+                        prev_non_space = b'"';
+                        prev_non_space_idx = i as i64;
+                    }
+                    i += 1;
+                    continue;
+                }
                 if in_str != 0 {
                     if bytes[i] == b'\\' {
                         i += 2;
                         continue;
                     }
                     if bytes[i] == in_str {
+                        prev_non_space = in_str;
+                        prev_non_space_idx = i as i64;
                         in_str = 0;
                     }
                     i += 1;
@@ -745,6 +844,30 @@ pub fn extract_all_symbols(text: &str, file_path: &Path) -> (usize, Vec<SymbolEn
                     continue;
                 }
                 let b = bytes[i];
+                // JS regex literals: skip the whole `/.../` so braces, quotes, and `//`/`/*`
+                // sequences inside the pattern never corrupt string/brace state.
+                if lang == LangFamily::Js
+                    && b == b'/'
+                    && can_start_js_regex(bytes, i, prev_non_space, prev_non_space_idx)
+                {
+                    let end = skip_js_regex_literal(bytes, i);
+                    if end > i {
+                        has_code = true;
+                        i = end;
+                        prev_non_space = b'/';
+                        prev_non_space_idx = i as i64;
+                        i += 1;
+                        continue;
+                    }
+                    // Unclosed: not a regex literal; treat the `/` as ordinary code.
+                }
+                // JS template literals: backtick strings span lines and nest `${...}` code.
+                if lang == LangFamily::Js && b == b'`' {
+                    in_template = true;
+                    has_code = true;
+                    i += 1;
+                    continue;
+                }
                 if b == b'"' || b == b'\'' {
                     in_str = b;
                     has_code = true;
@@ -752,10 +875,20 @@ pub fn extract_all_symbols(text: &str, file_path: &Path) -> (usize, Vec<SymbolEn
                     brace_depth += 1;
                     has_code = true;
                 } else if b == b'}' {
-                    brace_depth -= 1;
+                    if brace_depth > 0 {
+                        brace_depth -= 1;
+                    }
                     has_code = true;
+                    if template_braces.last().is_some_and(|&d| d == brace_depth) {
+                        template_braces.pop();
+                        in_template = true;
+                    }
                 } else if !b.is_ascii_whitespace() {
                     has_code = true;
+                }
+                if !b.is_ascii_whitespace() {
+                    prev_non_space = b;
+                    prev_non_space_idx = i as i64;
                 }
                 i += 1;
             }
@@ -779,7 +912,7 @@ pub fn extract_all_symbols(text: &str, file_path: &Path) -> (usize, Vec<SymbolEn
                 }
             }
 
-            if started_in_comment || !has_code {
+            if started_in_comment || started_in_template || !has_code {
                 continue;
             }
         }
@@ -829,7 +962,8 @@ pub fn extract_all_symbols(text: &str, file_path: &Path) -> (usize, Vec<SymbolEn
                     && (trimmed.contains("function ")
                         || trimmed.contains("class ")
                         || trimmed.contains("interface ")
-                        || trimmed.starts_with("export "))
+                        || trimmed.starts_with("export ")
+                        || js_alias_or_arrow(trimmed))
             }
             LangFamily::Go => trimmed.starts_with("func ") || trimmed.starts_with("type "),
             LangFamily::Java => {
