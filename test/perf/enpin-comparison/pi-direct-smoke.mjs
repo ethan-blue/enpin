@@ -70,8 +70,8 @@ const ENPIN_INSTRUCTIONS_PHRASE = "Zero-config encoding-safe tools";
 // tools/enpin-mcp.mjs, Pi SDK 1.10.0, --client pi). They are reported separately from new failures.
 const KNOWN_BASELINE_FAILURES = {
   "0.3.1": {
-    "rust-native": ["text-expected-version"],
-    node: ["text-expected-version"],
+    "rust-native": ["text-expected-version", "read-long-utf8-full"],
+    node: ["text-expected-version", "read-long-utf8-full"],
   },
 };
 
@@ -92,7 +92,7 @@ function printHelp() {
       "  --timeout-ms <ms>          Per MCP tool call timeout (default: 30000)",
       "  --connect-timeout-ms <ms>  Wait for the server's direct tools to register (default: 30000)",
       "  --exit-watchdog-ms <ms>    Force exit code 3 if the process is still alive this long after dispose (default: 15000)",
-      "  --fail-on any|new          Exit 1 on any failed check (default) or only on failures not known on the baseline",
+      "  --fail-on any|new          Exit 1 on any failed check (default) or ignore known failures only for the auto-detected Pi baseline",
       "  -h, --help                 Show this help",
     ].join("\n") + "\n",
   );
@@ -836,7 +836,9 @@ async function run(opts) {
       check(
         "read-long-utf8-full",
         !full.isError && full.meta?.version === longSha && full.meta?.truncated === true && serverPage.notice !== null &&
-          savedLinesMatchFile && modelTextBytes <= HOST_TRUNCATION_MAX_BYTES + 1024 && !full.text.includes("\uFFFD")
+          !hostTruncated && !hostPath && savedLinesMatchFile && serverPage.notice.from === 1 &&
+          serverPage.notice.to === serverPage.lines.length && serverPage.notice.total === totalLines &&
+          modelTextBytes <= HOST_TRUNCATION_MAX_BYTES && !full.text.includes("\uFFFD")
           ? "pass" : "fail",
         full.ms,
         {
@@ -847,7 +849,7 @@ async function run(opts) {
           serverTextBytes: Buffer.byteLength(serverText, "utf8"),
           hostTruncated,
           hostFullOutputSaved: Boolean(hostPath),
-          modelSeesContiguousWindow: !hostTruncated,
+          modelSeesContiguousWindow: !hostTruncated && !hostPath && savedLinesMatchFile,
           modelFacingTextBytes: modelTextBytes,
           structuredContentBytes: Buffer.byteLength(JSON.stringify(full.result?.structuredContent ?? null), "utf8"),
           containsReplacementChar: full.text.includes("\uFFFD"),
@@ -884,7 +886,7 @@ async function run(opts) {
         pageSize,
         pageCount: Math.ceil(totalLines / pageSize),
         maxPageTextBytes: maxPageBytes,
-        hostTruncationAvoided: maxPageBytes < HOST_TRUNCATION_MAX_BYTES,
+        hostTruncationAvoided: maxPageBytes <= HOST_TRUNCATION_MAX_BYTES,
         reassembledLines: reassembled.length,
         reassembledMatchesFile: reassembledOk,
         ...(pages.length ? { failedPages: pages } : {}),
@@ -1031,7 +1033,9 @@ async function run(opts) {
 
   // ---- Summary ----------------------------------------------------------------------------------------
   const failed = checks.filter((c) => c.status === "fail").map((c) => c.id);
-  const knownFor = KNOWN_BASELINE_FAILURES[serverVersion] ?? {};
+  // Explicit candidates can share the installed release version. Never waive their failures.
+  const baseline = server.source.startsWith("installed-") && opts.client === "pi";
+  const knownFor = baseline ? KNOWN_BASELINE_FAILURES[serverVersion] ?? {} : {};
   const known = new Set([...(knownFor[engine ?? "unknown"] ?? []), ...(knownFor["*"] ?? [])]);
   const knownFailures = failed.filter((id) => known.has(id));
   const newFailures = failed.filter((id) => !known.has(id));
