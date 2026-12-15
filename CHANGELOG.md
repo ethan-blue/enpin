@@ -9,6 +9,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-15
+
+- Pi direct batch reads, outlines, symbols and ranges respect the 20 KiB text budget. Verified writes expose the new version. Oversized lines produce an explicit notice.
+- Rust searches that bypass the index can switch to parallel scanning for sparse matches at small result limits while retaining early exit for dense matches.
+
+- Fixed missing JavaScript and TypeScript symbols after regular expressions and template literals in Rust outlines and symbol reads. Added recognition of local arrow functions and type aliases.
+- Shortened managed routing rules and MCP descriptions. With `--client pi`, ordinary text reads now show the SHA-1 version and paginate single-file output within Pi’s 20 KiB limit.
+
 ## [0.3.1] - 2026-12-14
 
 ### Changed

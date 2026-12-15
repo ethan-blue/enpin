@@ -42,6 +42,12 @@ npx enpin mcp-config --client antigravity
 npx enpin mcp-config --client claude
 ```
 
+### Pi direct MCP
+
+Start the server with `--client pi` for either backend. The Pi 1.10 direct client also identifies itself during initialization. Each successful text read shows `[expectedVersion=…]`. Pass that SHA-1 as `expectedVersion` for the next edit and use the new version returned after a verified write. Dry runs do not issue a new write version.
+
+Pi limits model-visible text to 20 KiB. Batch reads share that budget. Headers use `paths[i]` for paths longer than 512 UTF-8 bytes, where `i` starts at zero. Follow the `offset` hint for ordinary windows. If an outline, symbol or range is truncated, read narrower line windows. For a line that cannot fit, use `grep` to locate the relevant text. These rules apply to direct MCP connections, not the built-in Pi extension.
+
 ### Share a local diagnostic
 
 Review `feedback preview <fingerprint>` locally, then open the [plain GitHub issue page](https://github.com/ethan-blue/enpin/issues/new) and paste only the text you choose to share. The preview does not submit anything.

@@ -1,6 +1,6 @@
 {
   "name": "enpin",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Enpin: encoding-aware file tools for UTF-8 and legacy encodings via MCP and Pi",
   "type": "module",
   "license": "MIT",

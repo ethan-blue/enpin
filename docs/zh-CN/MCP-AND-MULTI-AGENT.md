@@ -42,6 +42,12 @@ npx enpin mcp-config --client antigravity
 npx enpin mcp-config --client claude
 ```
 
+### Pi 直连 MCP
+
+两种后端均可通过 `--client pi` 启动。Pi 1.10 直连时也会在初始化阶段表明身份。成功读取文本后，每个文件都会显示 `[expectedVersion=…]`。下次编辑时将该 SHA-1 作为 `expectedVersion` 传入。写入并校验成功后，使用返回的新版本号。预演不会返回新的写入版本号。
+
+Pi 向模型展示的文本上限为 20 KiB，批量读取共享这一额度。路径超过 512 个 UTF-8 字节时，标题用 `paths[i]` 标识请求中的文件，序号从零开始。普通读取按 `offset` 提示翻页。大纲、符号或多区间内容被截断时，请改用更小的行窗口。单行过长时，可用 `grep` 定位相关文本。以上行为仅适用于 MCP 直连，Pi 内置扩展保持原有行为。
+
 ### 分享本地故障报告
 
 先在本地看过 `feedback preview <fingerprint>`，再打开[不带报告内容的 GitHub 新建问题页](https://github.com/ethan-blue/enpin/issues/new)，仅粘贴你愿意分享的文字。预览不会提交内容。

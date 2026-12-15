@@ -8,7 +8,7 @@ Enpin 提供独立的 MCP 服务和命令行工具，支持 UTF-8 与传统编�
 
 ```sh
 # 从 GitHub Releases 下载并核对 SHA256SUMS 后安装。
-npm install -g ./enpin-0.3.1.tgz
+npm install -g ./enpin-0.3.2.tgz
 enpin-mcp --help
 ```
 
@@ -52,7 +52,7 @@ pi update --extensions
 pi install git:github.com/ethan-blue/enpin
 
 # 指定版本标签安装
-pi install git:github.com/ethan-blue/enpin@v0.3.1 -l
+pi install git:github.com/ethan-blue/enpin@v0.3.2 -l
 ```
 
 使用 `git:` 源安装时，Pi 会将仓库克隆至 `.pi/git/github.com/ethan-blue/enpin`（或 `~/.pi/agent/git/...`）并自动执行 `npm install`。
