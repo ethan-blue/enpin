@@ -48,6 +48,11 @@ import { PLUGIN_VERSION } from "../version";
 const SUPPORTED_PROTOCOLS = new Set(["2025-06-18", "2025-03-26", "2024-11-05"]);
 const DEFAULT_READ_LIMIT = 2000;
 const MAX_READ_BYTES = 50 * 1024;
+// Pi's MCP client (`--client pi`, direct exposure) shows the model only the text blocks and cuts
+// text over 20 KiB in the middle (@earendil-works/pi-mcp MCP_OUTPUT_MAX_BYTES); its
+// structuredContent never reaches the model. A regular single-file read for Pi is therefore sized
+// so header, body, and the existing "[Showing lines ...] Use offset=" hint all stay under that limit.
+const PI_OUTPUT_MAX_BYTES = 20 * 1024;
 const MAX_BATCH_READ_PATHS = 16;
 const MAX_PENDING_REQUESTS = 64;
 const MAX_PENDING_BYTES = 32 * 1024 * 1024;
@@ -606,11 +611,15 @@ export function createMcpDispatcher(
         const cfgHashlines = hashlinesOpt ?? (meta?.hashlines ?? getRuntimeDefaults()?.hashlines) === true;
         const decoded = buf.toString("utf8");
         const badge = formatBadge(meta);
+        const windowView = !outlineArg && !symbolArg && rangesArg === undefined;
         const badgeLine = badge && !outlineArg && !symbolArg ? `[${badge}]\n` : "";
-        // Antigravity may expose only MCP text to the model.
-        const header = observed && (activeClient === "agy" || activeClient.startsWith("antigravity-"))
-          ? `${badgeLine}[expectedVersion=${observed.version}]\n`
-          : badgeLine;
+        // Antigravity may expose only MCP text to the model. Pi's direct MCP tools likewise see only
+        // text, so its regular (window) reads carry the exact version for the next expectedVersion edit.
+        // Outline/symbol/ranges views are left alone: the Pi package's native bridge reuses
+        // `--client pi` for exactly those views and its own edit tool refuses expectedVersion.
+        const textOnlyClient = activeClient === "agy" || activeClient.startsWith("antigravity-") ||
+          (activeClient === "pi" && windowView);
+        const header = observed && textOnlyClient ? `${badgeLine}[expectedVersion=${observed.version}]\n` : badgeLine;
         const mixedNote = meta?.lineEnding === "MIXED"
           ? "\n[EOL: MIXED (CRLF+LF) — edits/writes refused until normalized via fix(action='normalize_eol')]"
           : "";
@@ -792,7 +801,9 @@ export function createMcpDispatcher(
         };
       }
 
-      const single = await readOne(pathArg!, MAX_READ_BYTES);
+      // Batches keep the shared 50 KiB budget; only Pi's regular single-file read is sized for its limit.
+      const piWindow = activeClient === "pi" && !outlineArg && !symbolArg && rangesArg === undefined;
+      const single = await readOne(pathArg!, piWindow ? PI_OUTPUT_MAX_BYTES : MAX_READ_BYTES);
       return {
         text: single.text,
         ...(single.isError ? { isError: true } : {}),

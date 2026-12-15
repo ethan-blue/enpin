@@ -34,6 +34,11 @@ use std::sync::{Arc, OnceLock};
 
 pub(crate) const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_READ_BYTES: usize = 50 * 1024;
+// Pi's MCP client (`--client pi`, direct exposure) shows the model only the text blocks and cuts
+// text over 20 KiB in the middle (@earendil-works/pi-mcp MCP_OUTPUT_MAX_BYTES); its
+// structuredContent never reaches the model. A regular single-file read for Pi is therefore sized
+// so header, body, and the existing "[Showing lines ...] Use offset=" hint all stay under that limit.
+const PI_OUTPUT_MAX_BYTES: usize = 20 * 1024;
 const MAX_BATCH_READ_PATHS: usize = 16;
 const DEFAULT_READ_LIMIT: usize = 2000;
 const MAX_FRAME_BODY_BYTES: usize = 32 * 1024 * 1024;
@@ -630,10 +635,15 @@ fn read_one_file(
     } else {
         String::new()
     };
-    // Some Antigravity sessions expose only MCP text to the model.
+    let window_view = symbol.is_none() && !outline && ranges.is_none();
+    // Some Antigravity sessions expose only MCP text to the model. Pi's direct MCP tools likewise
+    // see only text, so its regular (window) reads carry the exact version for the next expectedVersion
+    // edit. Outline/symbol/ranges views are left alone: the Pi package's native bridge reuses
+    // `--client pi` for exactly those views and its own edit tool refuses expectedVersion.
     let header = match state.client.to_ascii_lowercase().as_str() {
         "agy" | "antigravity" | "antigravity-ide" | "antigravity-app" =>
             format!("{header}[expectedVersion={}]\n", snap.sha1),
+        "pi" if window_view => format!("{header}[expectedVersion={}]\n", snap.sha1),
         _ => header,
     };
     let mixed_note = if snap.eol == LineEndingKind::MIXED {
@@ -874,11 +884,13 @@ fn handle_tool_call(state: &ServerState, name: &str, args: &Value, cancel: Optio
                 return resp;
             }
 
+            // Batches keep the shared 50 KiB budget; only Pi's regular single-file read is sized for its limit.
+            let pi_window = state.client.eq_ignore_ascii_case("pi") && symbol.is_none() && !outline && ranges.is_none();
             match read_one_file(
                 state,
                 &base_cwd,
                 path_opt.unwrap(),
-                MAX_READ_BYTES,
+                if pi_window { PI_OUTPUT_MAX_BYTES } else { MAX_READ_BYTES },
                 outline,
                 symbol,
                 ranges.as_deref(),
