@@ -15,10 +15,11 @@ use enpin_core::edit::{execute_apply_patch_with_receipt, ApplyPatchError, execut
 use enpin_core::encoding::{
     detect_line_ending, normalize_encoding, FileKind, LineEndingKind,
 };
+use enpin_core::hashline::line_hash;
 use enpin_core::lock::normalize_path_key;
 use enpin_core::read_view::{
     build_file_outline_from_symbols, extract_symbol_view_from_symbols, format_line_ranges,
-    slice_lines_bounded,
+    slice_lines_bounded, ViewResult,
 };
 use enpin_core::search::{SearchCursor, SearchEngine, SearchQuery};
 use enpin_core::store::CharsetStore;
@@ -34,11 +35,13 @@ use std::sync::{Arc, OnceLock};
 
 pub(crate) const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_READ_BYTES: usize = 50 * 1024;
-// Pi's MCP client (`--client pi`, direct exposure) shows the model only the text blocks and cuts
-// text over 20 KiB in the middle (@earendil-works/pi-mcp MCP_OUTPUT_MAX_BYTES); its
-// structuredContent never reaches the model. A regular single-file read for Pi is therefore sized
-// so header, body, and the existing "[Showing lines ...] Use offset=" hint all stay under that limit.
+// Pi's MCP client (direct exposure) shows the model only the text blocks and middle-cuts text
+// over 20 KiB (@earendil-works/pi-mcp MCP_OUTPUT_MAX_BYTES); structuredContent never reaches the
+// model. All Pi direct reads (window, paths[], outline, symbol, ranges, hashlines, wide lines)
+// stay strictly <= 20 KiB and carry [expectedVersion=...] in model-facing text.
 const PI_OUTPUT_MAX_BYTES: usize = 20 * 1024;
+const PI_NOTICE_RESERVE: usize = 240;
+const PI_BATCH_DISPLAY_PATH_MAX_BYTES: usize = 512;
 const MAX_BATCH_READ_PATHS: usize = 16;
 const DEFAULT_READ_LIMIT: usize = 2000;
 const MAX_FRAME_BODY_BYTES: usize = 32 * 1024 * 1024;
@@ -605,8 +608,273 @@ fn undo_tool_error(error: enpin_core::store::UndoError) -> Value {
     result
 }
 
-fn read_one_file(
+fn is_pi_direct_client(client: &str) -> bool {
+    client.trim().eq_ignore_ascii_case("pi")
+}
+
+fn pi_batch_display_label(req: &str, idx: usize, pi_direct: bool) -> std::borrow::Cow<'_, str> {
+    if pi_direct && req.len() > PI_BATCH_DISPLAY_PATH_MAX_BYTES {
+        std::borrow::Cow::Owned(format!("paths[{idx}]"))
+    } else {
+        std::borrow::Cow::Borrowed(req)
+    }
+}
+
+fn is_agy_client(client: &str) -> bool {
+    matches!(
+        client.trim().to_ascii_lowercase().as_str(),
+        "agy" | "antigravity" | "antigravity-ide" | "antigravity-app"
+    )
+}
+
+fn resolve_session_client(cli_client: &str, client_info_name: Option<&str>) -> String {
+    let trimmed_cli = cli_client.trim();
+    let info = client_info_name.map(str::trim).filter(|s| !s.is_empty());
+    // Built-in Pi package bridge (`enpin-extension`) spawns `--client pi` but must keep
+    // non-Pi-direct behavior (no version header on outline/symbol/ranges, 50 KiB budget).
+    if info.is_some_and(|n| n.eq_ignore_ascii_case("enpin-extension"))
+        && (trimmed_cli.is_empty() || trimmed_cli.eq_ignore_ascii_case("pi"))
+    {
+        return "enpin-extension".to_string();
+    }
+    if !trimmed_cli.is_empty() {
+        return trimmed_cli.to_string();
+    }
+    if info.is_some_and(|n| n.eq_ignore_ascii_case("pi")) {
+        return "pi".to_string();
+    }
+    "generic".to_string()
+}
+
+fn effective_incident_client(client: &str) -> &str {
+    let trimmed = client.trim();
+    if trimmed.is_empty() { "generic" } else { trimmed }
+}
+
+fn is_sha1_hex(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn has_trustworthy_post_write_version(out: &enpin_core::store::WriteOutcome) -> bool {
+    out.verified && (out.applied || !out.changed) && is_sha1_hex(&out.version)
+}
+
+/// Pi-safe bounded line slicer: never breaks lines, hashlines, or UTF-8 characters, and reports
+/// oversized lines explicitly with grep guidance instead of cutting mid-line and claiming offset=2.
+fn slice_lines_bounded_pi(
+    text: &str,
+    offset: usize,
+    limit: usize,
+    hashlines: bool,
+    max_bytes: usize,
+) -> ViewResult {
+    let clean = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+    let mut lines: Vec<&str> = if clean.is_empty() {
+        Vec::new()
+    } else {
+        let mut v: Vec<&str> = clean.split('\n').collect();
+        if clean.ends_with('\n') && v.last() == Some(&"") {
+            v.pop();
+        }
+        for l in &mut v {
+            if let Some(stripped) = l.strip_suffix('\r') {
+                *l = stripped;
+            }
+        }
+        v
+    };
+    let total_lines = lines.len();
+    if total_lines == 0 {
+        return ViewResult {
+            text: String::new(),
+            total_lines: 0,
+            truncated: false,
+        };
+    }
+
+    let start_line = offset.max(1);
+    if start_line > total_lines {
+        return ViewResult {
+            text: format!("[Offset {start_line} exceeds file length ({total_lines} lines)]"),
+            total_lines,
+            truncated: false,
+        };
+    }
+
+    let max_lines = limit.max(1);
+    let end_idx = (start_line - 1 + max_lines).min(total_lines);
+    let body_budget = max_bytes.saturating_sub(PI_NOTICE_RESERVE);
+    let mut out = String::with_capacity(body_budget.min(32 * 1024));
+    let mut emitted = 0usize;
+    let mut stopped_oversized: Option<(usize, usize)> = None;
+
+    for idx in (start_line - 1)..end_idx {
+        let ln = idx + 1;
+        let raw_line = lines.get(idx).copied().unwrap_or("");
+        let formatted = if hashlines {
+            format!("{ln}:{}|{raw_line}", line_hash(raw_line))
+        } else {
+            raw_line.to_string()
+        };
+        let extra = formatted.len() + usize::from(emitted > 0);
+        if out.len() + extra > body_budget {
+            if formatted.len() > body_budget {
+                stopped_oversized = Some((ln, formatted.len()));
+            }
+            break;
+        }
+        if emitted > 0 {
+            out.push('\n');
+        }
+        out.push_str(&formatted);
+        emitted += 1;
+    }
+
+    // Clear lines borrow early; we only need total_lines and metrics below.
+    lines.clear();
+
+    if emitted == 0 {
+        let line_bytes = stopped_oversized.map(|(_, len)| len).unwrap_or(0);
+        let long_msg = if start_line < total_lines {
+            format!(
+                "[Line {start_line} of {total_lines} is {line_bytes} bytes, exceeds the {max_bytes}-byte output limit and was omitted (not truncated mid-line). Use grep to search within line {start_line}, or pass offset={} for remaining lines.]",
+                start_line + 1
+            )
+        } else {
+            format!(
+                "[Line {start_line} of {total_lines} is {line_bytes} bytes, exceeds the {max_bytes}-byte output limit and was omitted (not truncated mid-line). Use grep to search within this line or split it into smaller lines.]"
+            )
+        };
+        let msg = if long_msg.len() <= max_bytes {
+            long_msg
+        } else {
+            let short_msg = if start_line < total_lines {
+                format!(
+                    "[Line {start_line} is {line_bytes}B, exceeds {max_bytes}B limit; use grep or offset={}.]",
+                    start_line + 1
+                )
+            } else {
+                format!("[Line {start_line} is {line_bytes}B, exceeds {max_bytes}B limit; use grep.]")
+            };
+            if short_msg.len() <= max_bytes {
+                short_msg
+            } else {
+                "[Line exceeds limit; use grep.]".to_string()
+            }
+        };
+        return ViewResult {
+            text: msg,
+            total_lines,
+            truncated: true,
+        };
+    }
+
+    let last_shown = start_line - 1 + emitted;
+    let mut truncated = false;
+    if last_shown < total_lines {
+        truncated = true;
+        let notice = if let Some((next_ln, next_len)) = stopped_oversized {
+            if next_ln < total_lines {
+                format!(
+                    "\n\n[Showing lines {start_line}-{last_shown} of {total_lines}. Line {next_ln} is {next_len} bytes and exceeds the {max_bytes}-byte output limit; use grep to search line {next_ln}, or offset={} to continue after it.]",
+                    next_ln + 1
+                )
+            } else {
+                format!(
+                    "\n\n[Showing lines {start_line}-{last_shown} of {total_lines}. Line {next_ln} is {next_len} bytes and exceeds the {max_bytes}-byte output limit; use grep to search it.]"
+                )
+            }
+        } else {
+            format!(
+                "\n\n[Showing lines {start_line}-{last_shown} of {total_lines}. Use offset={} or ranges=[[a,b],...] to continue.]",
+                last_shown + 1
+            )
+        };
+        if out.len() + notice.len() <= max_bytes {
+            out.push_str(&notice);
+        } else {
+            let fallback = format!(
+                "\n\n[Showing lines {start_line}-{last_shown} of {total_lines}. Use offset={} or ranges=[[a,b],...] to continue.]",
+                last_shown + 1
+            );
+            if out.len() + fallback.len() <= max_bytes {
+                out.push_str(&fallback);
+            }
+        }
+    }
+
+    ViewResult {
+        text: out,
+        total_lines,
+        truncated,
+    }
+}
+
+fn enrich_pi_empty_range_truncation(body: String, truncated: bool) -> String {
+    const RANGE_NOTICE: &str = "\n[truncated to view budget; request narrower ranges]";
+    if !truncated || !body.ends_with(RANGE_NOTICE) {
+        return body;
+    }
+    let prefix = &body[..body.len() - RANGE_NOTICE.len()];
+    let only_headers = prefix.lines().all(|line| {
+        line.is_empty()
+            || line == "---"
+            || line.starts_with("[L")
+            || line.starts_with("[symbol:")
+            || line.starts_with("[guards:")
+    });
+    if only_headers {
+        format!("{prefix}\n[truncated to view budget: line exceeds Pi output limit; use grep or narrower ranges]")
+    } else {
+        body
+    }
+}
+
+fn clamp_pi_read_output(
+    header: &str,
+    body: &str,
+    mixed_note: &str,
+    per_file_budget: usize,
+    truncated: &mut bool,
+) -> String {
+    if header.len() + body.len() + mixed_note.len() <= per_file_budget {
+        return format!("{header}{body}{mixed_note}");
+    }
+    *truncated = true;
+    let max_body = per_file_budget.saturating_sub(header.len() + mixed_note.len());
+    let notice = "\n[truncated to Pi 20KB output limit; use grep, offset, or narrower ranges]";
+    let notice = if notice.len() <= max_body {
+        notice
+    } else {
+        "\n[truncated; use grep]"
+    };
+    let line_cap = max_body.saturating_sub(notice.len());
+    let mut kept_end = 0usize;
+    let mut pos = 0usize;
+    for line in body.split('\n') {
+        let end = pos + line.len();
+        if end > line_cap {
+            break;
+        }
+        kept_end = end;
+        pos = end + 1;
+    }
+    let clamped_body = if kept_end > 0 {
+        format!("{}{notice}", &body[..kept_end])
+    } else {
+        let trimmed = notice.trim_start_matches('\n');
+        if trimmed.len() <= max_body {
+            trimmed.to_string()
+        } else {
+            String::new()
+        }
+    };
+    format!("{header}{clamped_body}{mixed_note}")
+}
+
+fn read_one_file_for_client(
     state: &ServerState,
+    client: &str,
     base_cwd: &Path,
     target_path: &str,
     per_file_budget: usize,
@@ -635,32 +903,38 @@ fn read_one_file(
     } else {
         String::new()
     };
-    let window_view = symbol.is_none() && !outline && ranges.is_none();
-    // Some Antigravity sessions expose only MCP text to the model. Pi's direct MCP tools likewise
-    // see only text, so its regular (window) reads carry the exact version for the next expectedVersion
-    // edit. Outline/symbol/ranges views are left alone: the Pi package's native bridge reuses
-    // `--client pi` for exactly those views and its own edit tool refuses expectedVersion.
-    let header = match state.client.to_ascii_lowercase().as_str() {
-        "agy" | "antigravity" | "antigravity-ide" | "antigravity-app" =>
-            format!("{header}[expectedVersion={}]\n", snap.sha1),
-        "pi" if window_view => format!("{header}[expectedVersion={}]\n", snap.sha1),
-        _ => header,
+    let pi_direct = is_pi_direct_client(client);
+    // Antigravity and Pi direct MCP sessions expose only text blocks to the model, so all views
+    // carry [expectedVersion=...] in text. The Pi package bridge (`enpin-extension`) keeps its
+    // version-free outline/symbol/ranges shape.
+    let header = if is_agy_client(client) || pi_direct {
+        format!("{header}[expectedVersion={}]\n", snap.sha1)
+    } else {
+        header
     };
     let mixed_note = if snap.eol == LineEndingKind::MIXED {
         "\n[EOL: MIXED (CRLF+LF) — edits/writes refused until normalized via fix(action='normalize_eol')]"
     } else {
         ""
     };
-    let view_budget = per_file_budget
-        .saturating_sub(header.len() + mixed_note.len())
-        .max(512);
+    let view_budget = if pi_direct {
+        per_file_budget.saturating_sub(header.len() + mixed_note.len())
+    } else {
+        per_file_budget
+            .saturating_sub(header.len() + mixed_note.len())
+            .max(512)
+    };
 
-    let (body, truncated, view_kind, extra_meta) = if let Some(sym_name) = symbol {
+    let (body, mut truncated, view_kind, extra_meta) = if let Some(sym_name) = symbol {
         // Zero-reparse fast path: reuse version-validated cached snapshot symbol table!
         let syms = snap.symbols();
         let sym_res = extract_symbol_view_from_symbols(&snap.text, &syms, sym_name, hashlines, Some(&badge), view_budget);
         let sym_text = if sym_res.found {
-            sym_res.text
+            if pi_direct {
+                enrich_pi_empty_range_truncation(sym_res.text, sym_res.truncated)
+            } else {
+                sym_res.text
+            }
         } else {
             prefer_short_tool_names(sym_res.text)
         };
@@ -676,27 +950,52 @@ fn read_one_file(
     } else if outline {
         let syms = snap.symbols();
         let total_lines = snap.text.as_bytes().iter().filter(|&&b| b == b'\n').count() + usize::from(!snap.text.ends_with('\n') && !snap.text.is_empty());
-        let outline_badge = if snap.encoding == "UTF-8" && !snap.bom && matches!(snap.eol, LineEndingKind::LF | LineEndingKind::NONE) {
-            None
-        } else if snap.eol == LineEndingKind::NONE {
-            Some(badge)
+        let view = if pi_direct && syms.is_empty() && offset.unwrap_or(1) <= 1 && total_lines > 0 {
+            slice_lines_bounded_pi(&snap.text, 1, 10, true, view_budget)
         } else {
-            Some(format!("{}{} · {}", snap.encoding, if snap.bom { " BOM" } else { "" }, snap.eol.as_str()))
+            let outline_badge = if snap.encoding == "UTF-8" && !snap.bom && matches!(snap.eol, LineEndingKind::LF | LineEndingKind::NONE) {
+                None
+            } else if snap.eol == LineEndingKind::NONE {
+                Some(badge)
+            } else {
+                Some(format!("{}{} · {}", snap.encoding, if snap.bom { " BOM" } else { "" }, snap.eol.as_str()))
+            };
+            build_file_outline_from_symbols(&snap.text, total_lines, &syms, offset, limit, outline_badge.as_deref(), view_budget)
         };
-        let view = build_file_outline_from_symbols(&snap.text, total_lines, &syms, offset, limit, outline_badge.as_deref(), view_budget);
         (view.text, view.truncated, "outline", None)
     } else if let Some(r) = ranges {
         let view = format_line_ranges(&snap.text, r, hashlines, view_budget)?;
-        (view.text, view.truncated, "ranges", None)
+        let range_text = if pi_direct {
+            enrich_pi_empty_range_truncation(view.text, view.truncated)
+        } else {
+            view.text
+        };
+        (range_text, view.truncated, "ranges", None)
     } else {
-        let view = slice_lines_bounded(
-            &snap.text,
-            offset.unwrap_or(1),
-            limit.unwrap_or(DEFAULT_READ_LIMIT),
-            hashlines,
-            view_budget,
-        );
+        let view = if pi_direct {
+            slice_lines_bounded_pi(
+                &snap.text,
+                offset.unwrap_or(1),
+                limit.unwrap_or(DEFAULT_READ_LIMIT),
+                hashlines,
+                view_budget,
+            )
+        } else {
+            slice_lines_bounded(
+                &snap.text,
+                offset.unwrap_or(1),
+                limit.unwrap_or(DEFAULT_READ_LIMIT),
+                hashlines,
+                view_budget,
+            )
+        };
         (view.text, view.truncated, "window", None)
+    };
+
+    let assembled = if pi_direct {
+        clamp_pi_read_output(&header, &body, mixed_note, per_file_budget, &mut truncated)
+    } else {
+        format!("{header}{body}{mixed_note}")
     };
 
     let mut receipt = json!({
@@ -728,10 +1027,16 @@ fn read_one_file(
         }
     }
 
-    Ok((format!("{header}{body}{mixed_note}"), sc))
+    Ok((assembled, sc))
 }
 
-fn handle_tool_call(state: &ServerState, name: &str, args: &Value, cancel: Option<Arc<AtomicBool>>) -> Value {
+fn handle_tool_call_for_client(
+    state: &ServerState,
+    client: &str,
+    name: &str,
+    args: &Value,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Value {
     let Some(canonical) = canonical_tool_name(name) else {
         return tool_err(format!("[INVALID_INPUT; not_applied] Unknown tool: {name}"), "INVALID_INPUT");
     };
@@ -779,6 +1084,7 @@ fn handle_tool_call(state: &ServerState, name: &str, args: &Value, cancel: Optio
                 Some(out)
             });
 
+            let pi_direct = is_pi_direct_client(client);
             if let Some(paths) = paths_opt {
                 if paths.is_empty() || paths.len() > MAX_BATCH_READ_PATHS {
                     return tool_err(
@@ -786,12 +1092,25 @@ fn handle_tool_call(state: &ServerState, name: &str, args: &Value, cancel: Optio
                         "INVALID_INPUT",
                     );
                 }
-                let per_file_budget = ((MAX_READ_BYTES.saturating_sub(paths.len() * 120)) / paths.len()).max(1024);
+                let batch_max = if pi_direct { PI_OUTPUT_MAX_BYTES } else { MAX_READ_BYTES };
+                let hard_budget = batch_max - if pi_direct { 96 } else { 128 };
+                let per_file_budget = if pi_direct {
+                    let fixed_overhead: usize = paths
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, p)| pi_batch_display_label(p, idx, true).len() + 9)
+                        .sum::<usize>()
+                        + paths.len().saturating_sub(1) * 2;
+                    (hard_budget.saturating_sub(fixed_overhead) / paths.len()).max(160)
+                } else {
+                    ((MAX_READ_BYTES.saturating_sub(paths.len() * 120)) / paths.len()).max(1024)
+                };
                 let outcomes: Vec<(String, Result<(String, Value), String>)> = paths
                     .par_iter()
                     .map(|p| {
-                        let res = read_one_file(
+                        let res = read_one_file_for_client(
                             state,
+                            client,
                             &base_cwd,
                             p,
                             per_file_budget,
@@ -807,8 +1126,7 @@ fn handle_tool_call(state: &ServerState, name: &str, args: &Value, cancel: Optio
                     })
                     .collect();
 
-                // Enforce strict 50 KiB shared output budget across the assembled batch response!
-                let hard_budget = MAX_READ_BYTES - 128;
+                // Enforce strict shared output budget (20 KiB for Pi direct, 50 KiB otherwise).
                 let mut sections: Vec<String> = Vec::new();
                 let mut files: Vec<Value> = Vec::new();
                 let mut receipts: Vec<Value> = Vec::new();
@@ -816,11 +1134,12 @@ fn handle_tool_call(state: &ServerState, name: &str, args: &Value, cancel: Optio
                 let mut batch_truncated = false;
                 let mut error_count = 0usize;
 
-                for (req, res) in outcomes {
+                for (idx, (req, res)) in outcomes.into_iter().enumerate() {
                     let sep = if sections.is_empty() { 0 } else { 2 };
+                    let display = pi_batch_display_label(&req, idx, pi_direct);
                     match res {
                         Ok((text, mut sc)) => {
-                            let mut sec = format!("=== {req} ===\n{text}");
+                            let mut sec = format!("=== {display} ===\n{text}");
                             if sc.get("truncated").and_then(|v| v.as_bool()) == Some(true) {
                                 batch_truncated = true;
                             }
@@ -828,7 +1147,33 @@ fn handle_tool_call(state: &ServerState, name: &str, args: &Value, cancel: Optio
                                 batch_truncated = true;
                                 sc["truncated"] = json!(true);
                                 let avail = hard_budget.saturating_sub(total_bytes + sep);
-                                if avail >= 96 {
+                                if pi_direct {
+                                    let sec_prefix_len = display.len() + 9;
+                                    if avail > sec_prefix_len + 96 {
+                                        if let Ok((text2, mut sc2)) = read_one_file_for_client(
+                                            state,
+                                            client,
+                                            &base_cwd,
+                                            &req,
+                                            avail - sec_prefix_len,
+                                            outline,
+                                            symbol,
+                                            ranges.as_deref(),
+                                            offset,
+                                            limit,
+                                            hashlines,
+                                            caller_id,
+                                        ) {
+                                            let sec2 = format!("=== {display} ===\n{text2}");
+                                            if sec2.len() <= avail {
+                                                sc2["truncated"] = json!(true);
+                                                sc = sc2;
+                                                total_bytes += sep + sec2.len();
+                                                sections.push(sec2);
+                                            }
+                                        }
+                                    }
+                                } else if avail >= 96 {
                                     let notice = "\n[truncated to shared 50KB batch budget; read this file individually]";
                                     let allow = avail.saturating_sub(notice.len()).max(32);
                                     let mut end = allow.min(sec.len());
@@ -850,7 +1195,7 @@ fn handle_tool_call(state: &ServerState, name: &str, args: &Value, cancel: Optio
                         }
                         Err(msg) => {
                             error_count += 1;
-                            let sec = format!("=== {req} [ERROR] ===\n{msg}");
+                            let sec = format!("=== {display} [ERROR] ===\n{msg}");
                             if total_bytes + sep + sec.len() <= hard_budget {
                                 total_bytes += sep + sec.len();
                                 sections.push(sec);
@@ -862,11 +1207,14 @@ fn handle_tool_call(state: &ServerState, name: &str, args: &Value, cancel: Optio
                     }
                 }
                 let mut final_text = sections.join("\n\n");
-                if batch_truncated && final_text.len() + 64 <= MAX_READ_BYTES && sections.len() < files.len() {
-                    final_text.push_str(&format!(
-                        "\n\n[batch budget 50KB reached; {} file(s) omitted]",
-                        files.len() - sections.len()
-                    ));
+                if batch_truncated && sections.len() < files.len() {
+                    let omitted = files.len() - sections.len();
+                    let label = if pi_direct { "20KB" } else { "50KB" };
+                    let prefix = if final_text.is_empty() { "" } else { "\n\n" };
+                    let notice = format!("{prefix}[batch budget {label} reached; {omitted} file(s) omitted]");
+                    if final_text.len() + notice.len() <= batch_max {
+                        final_text.push_str(&notice);
+                    }
                 }
                 let mut resp = tool_text(
                     final_text,
@@ -884,13 +1232,13 @@ fn handle_tool_call(state: &ServerState, name: &str, args: &Value, cancel: Optio
                 return resp;
             }
 
-            // Batches keep the shared 50 KiB budget; only Pi's regular single-file read is sized for its limit.
-            let pi_window = state.client.eq_ignore_ascii_case("pi") && symbol.is_none() && !outline && ranges.is_none();
-            match read_one_file(
+            // All single-file Pi direct views share the 20 KiB output limit; non-Pi keeps 50 KiB.
+            match read_one_file_for_client(
                 state,
+                client,
                 &base_cwd,
                 path_opt.unwrap(),
-                if pi_window { PI_OUTPUT_MAX_BYTES } else { MAX_READ_BYTES },
+                if pi_direct { PI_OUTPUT_MAX_BYTES } else { MAX_READ_BYTES },
                 outline,
                 symbol,
                 ranges.as_deref(),
@@ -919,11 +1267,14 @@ fn handle_tool_call(state: &ServerState, name: &str, args: &Value, cancel: Optio
                     if out.changed {
                         state.search.invalidate_path(&abs);
                     }
-                    let msg = if !out.applied && !out.changed {
+                    let mut msg = if !out.applied && !out.changed {
                         format!("No changes made to {p} ({}B, {}, {})", out.bytes_on_disk, out.encoding, out.eol)
                     } else {
                         format!("Successfully wrote {p} ({}B, {}, {})", out.bytes_on_disk, out.encoding, out.eol)
                     };
+                    if is_pi_direct_client(client) && has_trustworthy_post_write_version(&out) {
+                        msg.push_str(&format!("\n[expectedVersion={}]", out.version));
+                    }
                     tool_ok(msg, write_outcome_content(&out, &abs))
                 }
                 Err(msg) => tool_err(msg, "WRITE_FAILED"),
@@ -1009,11 +1360,14 @@ fn handle_tool_call(state: &ServerState, name: &str, args: &Value, cancel: Optio
             ) {
                 Ok(out) => {
                     state.search.invalidate_path(&abs);
-                    let msg = if !out.applied && !out.changed {
+                    let mut msg = if !out.applied && !out.changed {
                         format!("No changes made to {p} ({}B, {}, {})", out.bytes_on_disk, out.encoding, out.eol)
                     } else {
                         format!("Successfully edited {p} ({}, {}, {}B)", out.encoding, out.eol, out.bytes_on_disk)
                     };
+                    if is_pi_direct_client(client) && has_trustworthy_post_write_version(&out) {
+                        msg.push_str(&format!("\n[expectedVersion={}]", out.version));
+                    }
                     tool_ok(msg, write_outcome_content(&out, &abs))
                 }
                 Err(msg) => tool_err(msg, "EDIT_FAILED"),
@@ -1365,7 +1719,22 @@ fn handle_tool_call(state: &ServerState, name: &str, args: &Value, cancel: Optio
     }
 }
 
+#[allow(dead_code)]
+fn handle_tool_call(state: &ServerState, name: &str, args: &Value, cancel: Option<Arc<AtomicBool>>) -> Value {
+    handle_tool_call_for_client(state, &state.client, name, args, cancel)
+}
+
+#[allow(dead_code)]
 fn handle_jsonrpc(state: &ServerState, req: &Value, cancel: Option<Arc<AtomicBool>>) -> Option<Value> {
+    handle_jsonrpc_for_client(state, &state.client, req, cancel)
+}
+
+fn handle_jsonrpc_for_client(
+    state: &ServerState,
+    client: &str,
+    req: &Value,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Option<Value> {
     let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
     let id_val = match req.get("id") {
         Some(id) if !method.starts_with("notifications/") => id,
@@ -1406,12 +1775,12 @@ fn handle_jsonrpc(state: &ServerState, req: &Value, cancel: Option<Arc<AtomicBoo
                 }));
             }
             let tool_args = params.get("arguments").unwrap_or_else(|| empty_json_object());
-            let result = handle_tool_call(state, tool_name, tool_args, cancel);
+            let result = handle_tool_call_for_client(state, client, tool_name, tool_args, cancel);
             if result["isError"] == true {
                 let error = &result["structuredContent"];
                 let code = error["code"].as_str().unwrap_or("unknown");
                 let outcome = error["outcome"].as_str().unwrap_or("unknown");
-                incidents::record(&state.client, code, incident_operation(tool_name), outcome);
+                incidents::record(effective_incident_client(client), code, incident_operation(tool_name), outcome);
             }
             result
         }
@@ -1662,6 +2031,7 @@ fn spawn_ready_node(
     node: Arc<DagNode>,
     pools: Arc<Pools>,
     state: Arc<ServerState>,
+    session_client: Arc<str>,
     stdout: Arc<Mutex<BufWriter<Box<dyn Write + Send>>>>,
     use_cl: Arc<AtomicBool>,
     counter: Arc<InFlightCounter>,
@@ -1701,13 +2071,13 @@ fn spawn_ready_node(
                                 "result": result
                             }));
                         }
-                        handle_jsonrpc(&state, item, Some(Arc::clone(&node.cancelled)))
+                        handle_jsonrpc_for_client(&state, &session_client, item, Some(Arc::clone(&node.cancelled)))
                     })
                     .collect();
                 if !responses.is_empty() {
                     write_frame(&stdout, use_cl.load(Ordering::Relaxed), &Value::Array(responses));
                 }
-            } else if let Some(resp) = handle_jsonrpc(&state, &parsed, Some(Arc::clone(&node.cancelled))) {
+            } else if let Some(resp) = handle_jsonrpc_for_client(&state, &session_client, &parsed, Some(Arc::clone(&node.cancelled))) {
                 write_frame(&stdout, use_cl.load(Ordering::Relaxed), &resp);
             }
         }
@@ -1733,6 +2103,7 @@ fn spawn_ready_node(
                     child,
                     Arc::clone(&pools_cl),
                     Arc::clone(&state),
+                    Arc::clone(&session_client),
                     Arc::clone(&stdout),
                     Arc::clone(&use_cl),
                     Arc::clone(&counter),
@@ -1905,6 +2276,7 @@ pub(crate) fn serve_session<R: BufRead>(
     let counter = Arc::new(InFlightCounter::new());
     let cancel_map: Arc<Mutex<HashMap<String, Arc<DagNode>>>> = Arc::new(Mutex::new(HashMap::new()));
 
+    let mut session_client: Arc<str> = Arc::from(state.client.as_str());
     let mut global_barrier: Option<Arc<DagNode>> = None;
     let mut path_last_write: HashMap<String, Arc<DagNode>> = HashMap::new();
     let mut path_active_reads: HashMap<String, Vec<Arc<DagNode>>> = HashMap::new();
@@ -1919,7 +2291,7 @@ pub(crate) fn serve_session<R: BufRead>(
         let mut parsed: Value = match serde_json::from_str(&raw) {
             Ok(v) => v,
             Err(e) => {
-                incidents::record(&state.client, "MCP_PROTOCOL_ERROR", "unknown", "not_applied");
+                incidents::record(effective_incident_client(&session_client), "MCP_PROTOCOL_ERROR", "unknown", "not_applied");
                 write_frame(
                     &stdout,
                     use_cl.load(Ordering::Relaxed),
@@ -1955,7 +2327,15 @@ pub(crate) fn serve_session<R: BufRead>(
             .unwrap_or(false);
 
         if is_fast_meta {
-            if let Some(resp) = handle_jsonrpc(&state, &parsed, None) {
+            if parsed.get("method").and_then(|v| v.as_str()) == Some("initialize") {
+                let client_info_name = parsed
+                    .get("params")
+                    .and_then(|p| p.get("clientInfo"))
+                    .and_then(|c| c.get("name"))
+                    .and_then(|v| v.as_str());
+                session_client = Arc::from(resolve_session_client(&state.client, client_info_name));
+            }
+            if let Some(resp) = handle_jsonrpc_for_client(&state, &session_client, &parsed, None) {
                 write_frame(&stdout, use_cl.load(Ordering::Relaxed), &resp);
             }
             continue;
@@ -2106,6 +2486,7 @@ pub(crate) fn serve_session<R: BufRead>(
                 node,
                 Arc::clone(&pools),
                 Arc::clone(&state),
+                Arc::clone(&session_client),
                 Arc::clone(&stdout),
                 Arc::clone(&use_cl),
                 Arc::clone(&counter),
@@ -2174,7 +2555,7 @@ fn main() {
     let mut cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut store = CharsetStore::new();
     let mut default_hashlines = false;
-    let mut client = "generic".to_string();
+    let mut client = String::new();
     let mut shared_mode = std::env::var("ENPIN_SHARED_DAEMON").or_else(|_| std::env::var("PI_CHARSET_SHARED_DAEMON"))
         .ok()
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
@@ -2224,7 +2605,7 @@ fn main() {
                 i += 1;
             }
             "--client" if i + 1 < args.len() => {
-                client.clone_from(&args[i + 1]);
+                client = args[i + 1].trim().to_string();
                 i += 2;
             }
             _ => {
@@ -2905,5 +3286,408 @@ mod tool_name_compat_tests {
         assert_eq!(fs::read_to_string(ws.root.join("note.txt")).unwrap(), "final\n");
         assert_eq!(by_id[&6]["result"]["isError"], true);
         assert_eq!(by_id[&6]["result"]["structuredContent"]["code"], "INVALID_INPUT");
+    }
+}
+
+#[cfg(test)]
+mod pi_direct_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    struct SharedVecWriter(Arc<Mutex<Vec<u8>>>);
+    impl Write for SharedVecWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().write(buf)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.0.lock().flush()
+        }
+    }
+
+    struct TempDirGuard {
+        root: PathBuf,
+    }
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            let uniq = format!(
+                "enpin_pi_direct_{prefix}_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            );
+            let root = std::env::temp_dir().join(uniq);
+            fs::create_dir_all(&root).expect("create temp test workspace");
+            Self { root }
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn make_client_state(root: &Path, client: &str) -> Arc<ServerState> {
+        Arc::new(ServerState {
+            default_cwd: root.to_path_buf(),
+            store: CharsetStore::new(),
+            search: Arc::new(SearchEngine::new(8 * 1024 * 1024, 1)),
+            default_hashlines: false,
+            client: client.to_string(),
+        })
+    }
+
+    fn run_session(state: Arc<ServerState>, requests: &[Value]) -> HashMap<u64, Value> {
+        let input = requests
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        let out_buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let pools = Arc::new(Pools::new(2));
+        serve_session(
+            Cursor::new(input.into_bytes()),
+            Box::new(SharedVecWriter(Arc::clone(&out_buf))),
+            state,
+            pools,
+        );
+        let raw_out = String::from_utf8(out_buf.lock().clone()).expect("utf8 output");
+        let mut by_id = HashMap::new();
+        for line in raw_out.lines().filter(|l| !l.trim().is_empty()) {
+            let v: Value = serde_json::from_str(line).expect("valid jsonrpc response");
+            if let Some(id) = v.get("id").and_then(Value::as_u64) {
+                by_id.insert(id, v);
+            }
+        }
+        by_id
+    }
+
+    #[test]
+    fn client_detection_handles_initialize_pi_explicit_non_pi_and_enpin_extension() {
+        assert_eq!(resolve_session_client("", Some("pi")), "pi");
+        assert_eq!(resolve_session_client("", Some("  Pi  ")), "pi");
+        assert_eq!(resolve_session_client("", Some("PI")), "pi");
+        assert_eq!(resolve_session_client("", Some("codex")), "generic");
+        assert_eq!(resolve_session_client("", None), "generic");
+        assert_eq!(resolve_session_client("codex", Some("pi")), "codex");
+        assert_eq!(resolve_session_client("generic", Some("Pi")), "generic");
+        assert_eq!(resolve_session_client("pi", Some("enpin-extension")), "enpin-extension");
+        assert_eq!(resolve_session_client("pi", None), "pi");
+
+        let ws = TempDirGuard::new("client_detect");
+        let long_lines: Vec<String> = (1..=300)
+            .map(|i| format!("export function fn_{i}() {{ return '第{i:03}行 电机控制 𝄞'; }}"))
+            .collect();
+        let code = long_lines.join("\n") + "\n";
+        let file = ws.root.join("large.ts");
+        fs::write(&file, code.as_bytes()).unwrap();
+        let expected_sha = enpin_core::store::sha1_hex(code.as_bytes());
+
+        // 1. No --client + initialize clientInfo.name="Pi" => Pi direct active
+        let auto_pi = run_session(
+            make_client_state(&ws.root, ""),
+            &[
+                json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"Pi"}}}),
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read","arguments":{"path":"large.ts","outline":true}}}),
+                json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"write","arguments":{"path":"out.txt","content":"ok\n"}}}),
+            ],
+        );
+        let outline_text = auto_pi[&2]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(outline_text.len() <= PI_OUTPUT_MAX_BYTES);
+        assert!(outline_text.contains(&format!("[expectedVersion={expected_sha}]")));
+        let write_text = auto_pi[&3]["result"]["content"][0]["text"].as_str().unwrap();
+        let out_sha = enpin_core::store::sha1_hex(b"ok\n");
+        assert!(write_text.contains(&format!("[expectedVersion={out_sha}]")));
+
+        // 2. Explicit non-pi (--client codex) overrides initialize clientInfo.name="pi"
+        let explicit_non_pi = run_session(
+            make_client_state(&ws.root, "codex"),
+            &[
+                json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"pi"}}}),
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read","arguments":{"path":"large.ts","outline":true}}}),
+                json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"write","arguments":{"path":"out2.txt","content":"ok\n"}}}),
+            ],
+        );
+        let codex_outline = explicit_non_pi[&2]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(!codex_outline.contains("[expectedVersion="));
+        let codex_write = explicit_non_pi[&3]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(!codex_write.contains("[expectedVersion="));
+
+        // 3. --client pi + clientInfo.name="enpin-extension" keeps bridge behavior untouched
+        let bridge = run_session(
+            make_client_state(&ws.root, "pi"),
+            &[
+                json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"enpin-extension"}}}),
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read","arguments":{"path":"large.ts","outline":true}}}),
+                json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read","arguments":{"path":"large.ts","ranges":[[1,220]]}}}),
+            ],
+        );
+        let bridge_outline = bridge[&2]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(!bridge_outline.contains("[expectedVersion="));
+        let bridge_ranges = bridge[&3]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(!bridge_ranges.contains("[expectedVersion="));
+        assert!(bridge_ranges.len() <= MAX_READ_BYTES);
+    }
+
+    #[test]
+    fn pi_direct_views_stay_within_20kib_with_versions_and_intact_lines() {
+        let ws = TempDirGuard::new("views");
+        let body_lines: Vec<String> = (1..=600)
+            .map(|i| format!("// 第{i:04}行 · 电机控制 ✅ 传感器「温度」= {} °C — 汉字与 𝄞 混排 (line {i})", (i * 7) % 1000))
+            .collect();
+        let decl_lines: Vec<String> = (0..220)
+            .map(|i| format!("export function item{i}() {{ return '{}'; }}", "字符𝄞".repeat(12)))
+            .collect();
+        let mut source_lines = vec!["export function large() {".to_string()];
+        source_lines.extend(body_lines.clone());
+        source_lines.push("}".to_string());
+        source_lines.extend(decl_lines);
+        let source_text = source_lines.join("\n") + "\n";
+        let long_text = body_lines.join("\n") + "\n";
+
+        fs::write(ws.root.join("large.ts"), source_text.as_bytes()).unwrap();
+        fs::write(ws.root.join("long.txt"), long_text.as_bytes()).unwrap();
+        let source_sha = enpin_core::store::sha1_hex(source_text.as_bytes());
+        let long_sha = enpin_core::store::sha1_hex(long_text.as_bytes());
+
+        let state = make_client_state(&ws.root, "pi");
+        let calls = vec![
+            ("outline", json!({"path": "large.ts", "outline": true}), vec![source_sha.clone()]),
+            ("symbol", json!({"path": "large.ts", "symbol": "large"}), vec![source_sha.clone()]),
+            ("ranges", json!({"path": "long.txt", "ranges": [[1, 250], [401, 600]]}), vec![long_sha.clone()]),
+            ("hashlines", json!({"path": "long.txt", "hashlines": true}), vec![long_sha.clone()]),
+            ("large_batch", json!({"paths": ["long.txt", "large.ts"]}), vec![long_sha.clone(), source_sha.clone()]),
+            ("large_batch_hashlines", json!({"paths": ["long.txt", "large.ts"], "hashlines": true}), vec![long_sha.clone(), source_sha.clone()]),
+        ];
+
+        for (label, args, versions) in calls {
+            let res = handle_tool_call(&state, "read", &args, None);
+            assert_ne!(res["isError"], true, "{label} failed: {res}");
+            let text = res["content"][0]["text"].as_str().unwrap();
+            assert!(
+                text.len() <= PI_OUTPUT_MAX_BYTES,
+                "{label} exceeded 20 KiB: {} bytes",
+                text.len()
+            );
+            assert!(!text.contains('\u{FFFD}'), "{label} contained U+FFFD");
+            for ver in versions {
+                assert!(text.contains(&format!("[expectedVersion={ver}]")), "{label} missing version {ver}");
+            }
+            assert_eq!(res["structuredContent"]["truncated"], true, "{label} should mark truncated=true");
+            assert_eq!(res["structuredContent"]["text"], text);
+        }
+
+        // Verify batch gave both large files real body text and valid pagination
+        let batch = handle_tool_call(&state, "read", &json!({"paths": ["long.txt", "large.ts"]}), None);
+        let batch_text = batch["content"][0]["text"].as_str().unwrap();
+        assert!(batch_text.contains("=== long.txt ===\n"));
+        assert!(batch_text.contains("=== large.ts ===\n"));
+        assert!(batch_text.contains(&body_lines[0]));
+        assert!(batch_text.contains("export function large() {"));
+        assert_eq!(batch["structuredContent"]["files"].as_array().unwrap().len(), 2);
+        assert_eq!(batch["structuredContent"]["readReceipts"].as_array().unwrap().len(), 2);
+
+        // Verify hashlines view never breaks a line or hashline prefix
+        let hl = handle_tool_call(&state, "read", &json!({"path": "long.txt", "hashlines": true}), None);
+        let hl_text = hl["content"][0]["text"].as_str().unwrap();
+        for line in hl_text.lines().skip(2) {
+            if line.is_empty() || line.starts_with("[Showing lines") {
+                continue;
+            }
+            let (tag, body) = line.split_once('|').expect("intact hashline separator");
+            let (num, hex) = tag.split_once(':').expect("intact line:hash");
+            let ln: usize = num.parse().expect("numeric line number");
+            assert_eq!(hex, line_hash(body), "hash mismatch at line {ln}");
+            assert_eq!(body, body_lines[ln - 1], "line body intact at line {ln}");
+        }
+    }
+
+    #[test]
+    fn pi_direct_wide_line_never_silently_drops_tail_or_breaks_hashline() {
+        let ws = TempDirGuard::new("wide_line");
+        let wide_line = "汉𝄞".repeat(5000); // 35,000 UTF-8 bytes
+        let content = format!("{wide_line}\nend\n");
+        fs::write(ws.root.join("wide.txt"), content.as_bytes()).unwrap();
+        let sha = enpin_core::store::sha1_hex(content.as_bytes());
+
+        // Also test a file where line 1 is short and line 2 is 35KB
+        let second_wide = format!("head\n{wide_line}\ntail\n");
+        fs::write(ws.root.join("second_wide.txt"), second_wide.as_bytes()).unwrap();
+        let second_sha = enpin_core::store::sha1_hex(second_wide.as_bytes());
+
+        let state = make_client_state(&ws.root, "pi");
+
+        for extra in [
+            json!({}),
+            json!({"hashlines": true}),
+            json!({"outline": true}),
+            json!({"ranges": [[1, 2]]}),
+        ] {
+            let mut args = json!({"path": "wide.txt"});
+            if let Some(obj) = extra.as_object() {
+                for (k, v) in obj {
+                    args[k] = v.clone();
+                }
+            }
+            let res = handle_tool_call(&state, "read", &args, None);
+            assert_ne!(res["isError"], true);
+            let text = res["content"][0]["text"].as_str().unwrap();
+            assert!(text.len() <= PI_OUTPUT_MAX_BYTES, "exceeded 20 KiB: {}", text.len());
+            assert!(text.contains(&format!("[expectedVersion={sha}]")));
+            assert!(!text.contains('…'), "must not cut wide line mid-line: {text}");
+            assert!(!text.contains("[Showing lines 1-1 of 2"), "must not claim line 1 was shown completely: {text}");
+            let lower = text.to_ascii_lowercase();
+            assert!(lower.contains("exceed"), "must mention exceeds limit: {text}");
+            assert!(lower.contains("grep"), "must recommend grep: {text}");
+            assert_eq!(res["structuredContent"]["truncated"], true);
+            assert_eq!(res["structuredContent"]["version"], sha);
+            assert_eq!(res["structuredContent"]["readReceipt"]["version"], sha);
+        }
+
+        // offset=2 still reads the second line cleanly
+        let page2 = handle_tool_call(&state, "read", &json!({"path": "wide.txt", "offset": 2}), None);
+        let p2_text = page2["content"][0]["text"].as_str().unwrap();
+        assert!(p2_text.ends_with("end"));
+        assert_eq!(page2["structuredContent"]["truncated"], false);
+
+        // Line 1 short + Line 2 35KB warns explicitly about line 2 instead of silently pretending offset=2 works
+        let s1 = handle_tool_call(&state, "read", &json!({"path": "second_wide.txt"}), None);
+        let s1_text = s1["content"][0]["text"].as_str().unwrap();
+        assert!(s1_text.contains(&format!("[expectedVersion={second_sha}]")));
+        assert!(s1_text.contains("head"));
+        assert!(s1_text.to_ascii_lowercase().contains("exceeds"));
+        assert!(s1_text.to_ascii_lowercase().contains("grep"));
+        assert_eq!(s1["structuredContent"]["truncated"], true);
+    }
+
+    #[test]
+    fn pi_direct_single_file_write_and_edit_attach_post_write_version_excluding_dry_run() {
+        let ws = TempDirGuard::new("write_edit_ver");
+        let state = make_client_state(&ws.root, "pi");
+
+        // write attaches exact post-write [expectedVersion=...] and keeps structuredContent
+        let c1 = "alpha\nbeta\n";
+        let sha1 = enpin_core::store::sha1_hex(c1.as_bytes());
+        let w = handle_tool_call(&state, "write", &json!({"path": "a.txt", "content": c1}), None);
+        assert_ne!(w["isError"], true);
+        let w_text = w["content"][0]["text"].as_str().unwrap();
+        assert!(w_text.contains(&format!("[expectedVersion={sha1}]")), "got: {w_text}");
+        assert_eq!(w["structuredContent"]["version"], sha1);
+        assert_eq!(w["structuredContent"]["applied"], true);
+        assert_eq!(w["structuredContent"]["verified"], true);
+
+        // edit dryRun MUST NOT emit post-write [expectedVersion=...]
+        let dry = handle_tool_call(
+            &state,
+            "edit",
+            &json!({
+                "path": "a.txt",
+                "edits": [{"oldText": "beta", "newText": "gamma"}],
+                "expectedVersion": sha1,
+                "dryRun": true
+            }),
+            None,
+        );
+        assert_ne!(dry["isError"], true);
+        let dry_text = dry["content"][0]["text"].as_str().unwrap();
+        assert!(!dry_text.contains("[expectedVersion="), "dryRun must not emit version header: {dry_text}");
+
+        // Real edit attaches exact post-write [expectedVersion=...]
+        let c2 = "alpha\ngamma\n";
+        let sha2 = enpin_core::store::sha1_hex(c2.as_bytes());
+        let e = handle_tool_call(
+            &state,
+            "edit",
+            &json!({
+                "path": "a.txt",
+                "edits": [{"oldText": "beta", "newText": "gamma"}],
+                "expectedVersion": sha1
+            }),
+            None,
+        );
+        assert_ne!(e["isError"], true);
+        let e_text = e["content"][0]["text"].as_str().unwrap();
+        assert!(e_text.contains(&format!("[expectedVersion={sha2}]")), "got: {e_text}");
+        assert_eq!(e["structuredContent"]["version"], sha2);
+        assert_eq!(e["structuredContent"]["applied"], true);
+        assert_eq!(e["structuredContent"]["verified"], true);
+
+        // Stale edit must fail without [expectedVersion=...]
+        let stale = handle_tool_call(
+            &state,
+            "edit",
+            &json!({
+                "path": "a.txt",
+                "edits": [{"oldText": "gamma", "newText": "delta"}],
+                "expectedVersion": sha1
+            }),
+            None,
+        );
+        assert_eq!(stale["isError"], true);
+        let stale_text = stale["content"][0]["text"].as_str().unwrap();
+        assert!(!stale_text.contains("[expectedVersion="));
+    }
+
+    #[test]
+    fn pi_direct_16_file_batch_with_long_paths_never_exceeds_20kib() {
+        let ws = TempDirGuard::new("batch16");
+        let mut paths = Vec::new();
+        for i in 0..16 {
+            let name = format!("file_{i:02}_{}.txt", "p".repeat(60));
+            let body: String = (1..=40).map(|ln| format!("row_{i:02}_{ln:02} {}", "汉𝄞".repeat(10))).collect::<Vec<_>>().join("\n") + "\n";
+            fs::write(ws.root.join(&name), body.as_bytes()).unwrap();
+            paths.push(name);
+        }
+        let state = make_client_state(&ws.root, "pi");
+        let res = handle_tool_call(&state, "read", &json!({"paths": paths}), None);
+        assert_ne!(res["isError"], true);
+        let text = res["content"][0]["text"].as_str().unwrap();
+        assert!(text.len() <= PI_OUTPUT_MAX_BYTES, "16-file batch exceeded 20 KiB: {}", text.len());
+        assert!(!text.contains('\u{FFFD}'));
+        assert_eq!(res["structuredContent"]["count"], 16);
+        assert_eq!(res["structuredContent"]["truncated"], true);
+    }
+
+    #[test]
+    fn pi_direct_16_oversized_paths_use_indexed_headers_and_keep_all_versions() {
+        let ws = TempDirGuard::new("batch16_oversized_paths");
+        let pkg = "{\n  \"name\": \"oversized-path-test\",\n  \"version\": \"1.0.0\"\n}\n";
+        fs::write(ws.root.join("package.json"), pkg.as_bytes()).unwrap();
+        let pkg_sha = enpin_core::store::sha1_hex(pkg.as_bytes());
+        let short_txt = "short file line\n";
+        fs::write(ws.root.join("short.txt"), short_txt.as_bytes()).unwrap();
+
+        let paths: Vec<String> = (0..16)
+            .map(|i| format!("{}package.json", "./".repeat(750 + i)))
+            .collect();
+        let pi_state = make_client_state(&ws.root, "pi");
+        let res = handle_tool_call(&pi_state, "read", &json!({"paths": paths, "limit": 1}), None);
+        assert_ne!(res["isError"], true);
+        let text = res["content"][0]["text"].as_str().unwrap();
+        assert!(text.len() <= PI_OUTPUT_MAX_BYTES, "exceeded 20 KiB: {}", text.len());
+        assert_eq!(text.matches(&format!("[expectedVersion={pkg_sha}]")).count(), 16);
+        for (i, req) in paths.iter().enumerate() {
+            assert!(text.contains(&format!("=== paths[{i}] ===\n")), "missing paths[{i}]");
+            assert!(!text.contains(&format!("=== {req} ===\n")), "unexpected raw oversized title for {i}");
+            assert_eq!(res["structuredContent"]["files"][i]["requested"], *req);
+            assert_eq!(res["structuredContent"]["files"][i]["version"], pkg_sha);
+        }
+        assert_eq!(res["structuredContent"]["readReceipts"].as_array().unwrap().len(), 16);
+
+        // Paths <= 512 bytes keep their normal display title even in Pi direct; non-Pi keeps full path even > 512B
+        let mixed = handle_tool_call(&pi_state, "read", &json!({"paths": ["short.txt", paths[0]], "limit": 1}), None);
+        let mixed_text = mixed["content"][0]["text"].as_str().unwrap();
+        assert!(mixed_text.contains("=== short.txt ===\n"));
+        assert!(mixed_text.contains("=== paths[1] ===\n"));
+
+        let codex_state = make_client_state(&ws.root, "codex");
+        let codex_res = handle_tool_call(&codex_state, "read", &json!({"paths": [paths[0]], "limit": 1}), None);
+        let codex_text = codex_res["content"][0]["text"].as_str().unwrap();
+        assert!(codex_text.contains(&format!("=== {} ===\n", paths[0])));
+        assert!(!codex_text.contains("=== paths[0] ==="));
     }
 }

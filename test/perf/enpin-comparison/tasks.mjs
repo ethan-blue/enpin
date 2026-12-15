@@ -353,6 +353,22 @@ function createTaskDefinitions() {
             },
           },
         ],
+        piDirect: [
+          { tool: "read", args: { path: "src/config.js" }, expectTextVersionFor: "src/config.js" },
+          {
+            tool: "edit",
+            useExpectedVersionFromText: "src/config.js",
+            args: {
+              path: "src/config.js",
+              edits: [
+                {
+                  oldText: "export const DEFAULT_TIMEOUT_MS = 3000;\nexport const MAX_RETRIES = 2;",
+                  newText: "export const DEFAULT_TIMEOUT_MS = 5000;\nexport const MAX_RETRIES = 4;",
+                },
+              ],
+            },
+          },
+        ],
       },
     },
 
@@ -407,6 +423,25 @@ function createTaskDefinitions() {
           { tool: "read", args: { path: "src/pipeline.js", symbol: "stage34ComputeThrottleWindow" } },
           {
             tool: "edit",
+            args: {
+              path: "src/pipeline.js",
+              edits: [
+                {
+                  oldText:
+                    "  const baseWindowMs = 120;\n  const maxWindowMs = 2400;\n  const burstWeight = 0.75;",
+                  newText:
+                    "  const baseWindowMs = 180;\n  const maxWindowMs = 3600;\n  const burstWeight = 0.85;",
+                },
+              ],
+            },
+          },
+        ],
+        piDirect: [
+          { tool: "grep", args: { pattern: "stage34ComputeThrottleWindow", path: "src/pipeline.js" } },
+          { tool: "read", args: { path: "src/pipeline.js", offset: 560, limit: 35 }, expectTextVersionFor: "src/pipeline.js" },
+          {
+            tool: "edit",
+            useExpectedVersionFromText: "src/pipeline.js",
             args: {
               path: "src/pipeline.js",
               edits: [
@@ -492,6 +527,30 @@ function createTaskDefinitions() {
           { tool: "read", args: { path: "firmware/motor_ctrl.c" } },
           {
             tool: "edit",
+            args: {
+              path: "firmware/motor_ctrl.c",
+              edits: [
+                {
+                  oldText: "#define MOTOR_MAX_RPM 3000 // 最大额定转速",
+                  newText: "#define MOTOR_MAX_RPM 3600 // 最大额定转速",
+                },
+                {
+                  oldText: "#define OVERCURRENT_LIMIT_MA 4500 // 过流保护阈值(毫安)",
+                  newText: "#define OVERCURRENT_LIMIT_MA 5200 // 过流保护阈值(毫安)",
+                },
+                {
+                  oldText: 'static const char *kFaultLabel = "电机过流告警";',
+                  newText: 'static const char *kFaultLabel = "电机过流停机";',
+                },
+              ],
+            },
+          },
+        ],
+        piDirect: [
+          { tool: "read", args: { path: "firmware/motor_ctrl.c" }, expectTextVersionFor: "firmware/motor_ctrl.c" },
+          {
+            tool: "edit",
+            useExpectedVersionFromText: "firmware/motor_ctrl.c",
             args: {
               path: "firmware/motor_ctrl.c",
               edits: [
@@ -656,6 +715,48 @@ function createTaskDefinitions() {
                 "+- `sensor_evaluate_thermal_level(int temp_c)`: 根据温度返回正常、预警或停机级别。",
                 "*** End Patch",
               ].join("\n"),
+            },
+          },
+        ],
+        piDirect: [
+          { tool: "grep", args: { pattern: "sensor_eval_level" } },
+          { tool: "read", args: { path: "include/sensor_limits.h" }, expectTextVersionFor: "include/sensor_limits.h" },
+          { tool: "read", args: { path: "src/sensor_monitor.c" }, expectTextVersionFor: "src/sensor_monitor.c" },
+          { tool: "read", args: { path: "docs/sensor_spec.md" }, expectTextVersionFor: "docs/sensor_spec.md" },
+          {
+            tool: "edit",
+            useExpectedVersionFromText: "include/sensor_limits.h",
+            args: {
+              path: "include/sensor_limits.h",
+              edits: [
+                { oldText: "#define SENSOR_TEMP_WARN_C 75", newText: "#define SENSOR_TEMP_WARN_C 80" },
+                { oldText: "#define SENSOR_TEMP_CRIT_C 90", newText: "#define SENSOR_TEMP_CRIT_C 95" },
+                { oldText: "int sensor_eval_level(int temp_c);", newText: "int sensor_evaluate_thermal_level(int temp_c);" },
+              ],
+            },
+          },
+          {
+            tool: "edit",
+            useExpectedVersionFromText: "src/sensor_monitor.c",
+            args: {
+              path: "src/sensor_monitor.c",
+              edits: [
+                { oldText: 'static const char *kCritText = "温度过热保护";', newText: 'static const char *kCritText = "高温紧急停机";' },
+                { oldText: "int sensor_eval_level(int temp_c) {", newText: "int sensor_evaluate_thermal_level(int temp_c) {" },
+                { oldText: "int level = sensor_eval_level(temp_c);", newText: "int level = sensor_evaluate_thermal_level(temp_c);" },
+              ],
+            },
+          },
+          {
+            tool: "edit",
+            useExpectedVersionFromText: "docs/sensor_spec.md",
+            args: {
+              path: "docs/sensor_spec.md",
+              edits: [
+                { oldText: "| `SENSOR_TEMP_WARN_C` | `75` | 温度预警阈值（摄氏度） |", newText: "| `SENSOR_TEMP_WARN_C` | `80` | 温度预警阈值（摄氏度） |" },
+                { oldText: "| `SENSOR_TEMP_CRIT_C` | `90` | 温度停机阈值（摄氏度） |", newText: "| `SENSOR_TEMP_CRIT_C` | `95` | 温度停机阈值（摄氏度） |" },
+                { oldText: "- `sensor_eval_level(int temp_c)`:", newText: "- `sensor_evaluate_thermal_level(int temp_c)`:" },
+              ],
             },
           },
         ],

@@ -6,6 +6,113 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+const RATE_LIMIT_QUOTA_RE = /\b429\b|rate[_ -]?limit|too many requests|quota|insufficient[_ -]?quota|resource[_ -]?exhausted|usage[_ -]?limit|credit[_ -]?balance|billing|额度|限流|限额/i;
+
+/** Whether a trial stopped due to its per-trial wall-clock timeout. */
+export function isTimeoutTrial(trial) {
+  return typeof trial?.abortedReason === "string" && /^timeout\(/i.test(trial.abortedReason.trim());
+}
+
+/** Detect HTTP 429 / rate-limit / quota signals on a trial's requests, retries, or errors. */
+export function detectRateLimitOrQuotaReasons(trial) {
+  const reasons = [];
+  const pushUnique = (msg) => {
+    if (msg && !reasons.includes(msg)) reasons.push(msg);
+  };
+
+  if (typeof trial?.fatalError === "string" && RATE_LIMIT_QUOTA_RE.test(trial.fatalError)) {
+    pushUnique(`fatalError: ${trial.fatalError.slice(0, 160)}`);
+  }
+  if (typeof trial?.abortedReason === "string" && RATE_LIMIT_QUOTA_RE.test(trial.abortedReason)) {
+    pushUnique(`abortedReason: ${trial.abortedReason.slice(0, 160)}`);
+  }
+  if (Array.isArray(trial?.requests)) {
+    for (let i = 0; i < trial.requests.length; i++) {
+      const r = trial.requests[i];
+      if (Array.isArray(r?.httpStatuses) && r.httpStatuses.includes(429)) {
+        pushUnique(`HTTP 429 on request #${r.requestIndex ?? i}`);
+      }
+      if (typeof r?.errorMessage === "string" && RATE_LIMIT_QUOTA_RE.test(r.errorMessage)) {
+        pushUnique(`request #${r.requestIndex ?? i}: ${r.errorMessage.slice(0, 160)}`);
+      }
+    }
+  }
+  if (Array.isArray(trial?.retries?.retryEvents)) {
+    for (const ev of trial.retries.retryEvents) {
+      if (typeof ev?.errorMessage === "string" && RATE_LIMIT_QUOTA_RE.test(ev.errorMessage)) {
+        pushUnique(`retry: ${ev.errorMessage.slice(0, 160)}`);
+      }
+      if (typeof ev?.finalError === "string" && RATE_LIMIT_QUOTA_RE.test(ev.finalError)) {
+        pushUnique(`retry final: ${ev.finalError.slice(0, 160)}`);
+      }
+    }
+  }
+  return reasons;
+}
+
+/** Count missing provider usage across live requests in one trial. */
+export function getTrialMissingUsageStats(trial) {
+  if (trial?.mode !== "live") {
+    return {
+      isLive: false,
+      totalRequests: 0,
+      missingRequests: 0,
+      trialUsageMissing: false,
+      hasMissingUsage: false,
+    };
+  }
+  let totalRequests = 0;
+  let missingRequests = 0;
+  if (Array.isArray(trial.requests) && trial.requests.length > 0) {
+    totalRequests = trial.requests.length;
+    missingRequests = trial.requests.filter((r) => r?.usageSource !== "provider" || !r?.usage).length;
+  } else if (typeof trial?.totals?.requestCount === "number") {
+    totalRequests = trial.totals.requestCount;
+    const reported = typeof trial?.totals?.usageReportedRequestCount === "number" ? trial.totals.usageReportedRequestCount : 0;
+    missingRequests = Math.max(0, totalRequests - reported);
+  }
+  const trialUsageMissing = trial.usageSource !== "provider" || !trial.totals?.usage;
+  return {
+    isLive: true,
+    totalRequests,
+    missingRequests,
+    trialUsageMissing,
+    hasMissingUsage: missingRequests > 0 || trialUsageMissing,
+  };
+}
+
+/** Classify whether a trial is invalid due to per-trial timeout, 429/quota exhaustion, or fatal error. */
+export function classifyTrialValidity(trial) {
+  const timeout = isTimeoutTrial(trial);
+  const rateLimitReasons = detectRateLimitOrQuotaReasons(trial);
+  const lastReq = Array.isArray(trial?.requests) && trial.requests.length > 0 ? trial.requests[trial.requests.length - 1] : null;
+  const endedUnsuccessfully =
+    trial?.verification?.passed !== true ||
+    Boolean(trial?.fatalError) ||
+    Boolean(trial?.abortedReason) ||
+    lastReq?.stopReason === "error" ||
+    lastReq?.stopReason === "aborted";
+  const rateLimitOrQuotaInvalid = rateLimitReasons.length > 0 && endedUnsuccessfully;
+  const fatalError = Boolean(trial?.fatalError);
+  const missingUsage = getTrialMissingUsageStats(trial);
+
+  const invalidReasons = [];
+  if (timeout) invalidReasons.push("timeout");
+  if (rateLimitOrQuotaInvalid) invalidReasons.push("rate_limit_or_quota");
+  if (fatalError) invalidReasons.push("fatal_error");
+
+  return {
+    isInvalid: invalidReasons.length > 0,
+    invalidReasons,
+    timeout,
+    rateLimitOrQuotaInvalid,
+    rateLimitEncountered: rateLimitReasons.length > 0,
+    rateLimitReasons,
+    fatalError,
+    missingUsage,
+  };
+}
+
 function statsOf(values) {
   const nums = values.filter((v) => typeof v === "number" && Number.isFinite(v)).sort((a, b) => a - b);
   if (nums.length === 0) return null;
@@ -32,6 +139,15 @@ function aggregateTrialGroup(trials) {
   const eolOkCount = trials.filter((t) => t.verification?.eolAllPreserved === true).length;
   const fatalErrorCount = trials.filter((t) => Boolean(t.fatalError)).length;
   const abortedCount = trials.filter((t) => Boolean(t.abortedReason)).length;
+  const classifications = trials.map((t) => classifyTrialValidity(t));
+  const invalidTrialCount = classifications.filter((c) => c.isInvalid).length;
+  const validTrialCount = n - invalidTrialCount;
+  const timeoutCount = classifications.filter((c) => c.timeout).length;
+  const rateLimitOrQuotaInvalidCount = classifications.filter((c) => c.rateLimitOrQuotaInvalid).length;
+  const rateLimitEncounteredCount = classifications.filter((c) => c.rateLimitEncountered).length;
+  const requestsMissingUsageCount = classifications.reduce((acc, c) => acc + c.missingUsage.missingRequests, 0);
+  const trialsWithMissingRequestUsageCount = classifications.filter((c) => c.missingUsage.hasMissingUsage).length;
+  const trialsMissingAllUsageCount = classifications.filter((c) => c.missingUsage.trialUsageMissing).length;
 
   const usageTrials = trials.filter((t) => t.usageSource === "provider" && t.totals?.usage);
   const usage =
@@ -49,6 +165,8 @@ function aggregateTrialGroup(trials) {
 
   return {
     trials: n,
+    validTrialCount,
+    invalidTrialCount,
     passedCount,
     passRate: n > 0 ? Number((passedCount / n).toFixed(4)) : null,
     exactBytesPassRate: n > 0 ? Number((exactBytesCount / n).toFixed(4)) : null,
@@ -56,6 +174,12 @@ function aggregateTrialGroup(trials) {
     eolPreservedRate: n > 0 ? Number((eolOkCount / n).toFixed(4)) : null,
     fatalErrorCount,
     abortedCount,
+    timeoutCount,
+    rateLimitOrQuotaInvalidCount,
+    rateLimitEncounteredCount,
+    requestsMissingUsageCount,
+    trialsWithMissingRequestUsageCount,
+    trialsMissingAllUsageCount,
     requests: statsOf(trials.map((t) => t.totals?.requestCount)),
     retries: statsOf(trials.map((t) => t.totals?.retries)),
     toolCallsTotal: statsOf(trials.map((t) => t.totals?.toolCalls?.total)),
@@ -90,8 +214,18 @@ function deltaPair(base, target) {
   };
 }
 
-/** Compute full summary object for an array of trial records. */
-export function summarizeTrials(trials) {
+function buildComparisons(byVariant) {
+  const comparisons = {};
+  if (byVariant.A && byVariant.B) comparisons.B_vs_A = deltaPair(byVariant.A, byVariant.B);
+  if (byVariant.A && byVariant.C) comparisons.C_vs_A = deltaPair(byVariant.A, byVariant.C);
+  if (byVariant.B && byVariant.C) comparisons.C_vs_B = deltaPair(byVariant.B, byVariant.C);
+  if (byVariant.A && byVariant.D) comparisons.D_vs_A = deltaPair(byVariant.A, byVariant.D);
+  if (byVariant.B && byVariant.D) comparisons.D_vs_B = deltaPair(byVariant.B, byVariant.D);
+  if (byVariant.C && byVariant.D) comparisons.D_vs_C = deltaPair(byVariant.C, byVariant.D);
+  return comparisons;
+}
+
+function summarizeCore(trials) {
   const variants = [...new Set(trials.map((t) => t.variant))].sort();
   const tasks = [...new Set(trials.map((t) => t.taskId))];
   const machines = [...new Set(trials.map((t) => t.machineHostname).filter(Boolean))];
@@ -123,11 +257,6 @@ export function summarizeTrials(trials) {
     }
   }
 
-  const comparisons = {};
-  if (byVariant.A && byVariant.B) comparisons.B_vs_A = deltaPair(byVariant.A, byVariant.B);
-  if (byVariant.A && byVariant.C) comparisons.C_vs_A = deltaPair(byVariant.A, byVariant.C);
-  if (byVariant.B && byVariant.C) comparisons.C_vs_B = deltaPair(byVariant.B, byVariant.C);
-
   return {
     totalTrials: trials.length,
     variants,
@@ -136,7 +265,89 @@ export function summarizeTrials(trials) {
     byVariant,
     byTaskAndVariant,
     ...(machines.length > 1 ? { byMachineAndVariant } : {}),
-    comparisons,
+    comparisons: buildComparisons(byVariant),
+  };
+}
+
+/** Compute full summary object for an array of trial records, preserving raw stats alongside validity diagnostics. */
+export function summarizeTrials(trials) {
+  const core = summarizeCore(trials);
+  const timeoutTrials = [];
+  const rateLimitOrQuotaTrials = [];
+  const missingRequestUsageTrials = [];
+  const invalidTrials = [];
+  const validTrials = [];
+  let fatalErrorCount = 0;
+  let rateLimitEncounteredCount = 0;
+  let requestsMissingUsageCount = 0;
+  let trialsMissingAllUsageCount = 0;
+
+  for (const t of trials) {
+    const c = classifyTrialValidity(t);
+    const idMeta = {
+      trialIndex: t.trialIndex ?? null,
+      round: t.round ?? null,
+      taskId: t.taskId ?? null,
+      variant: t.variant ?? null,
+    };
+    if (c.fatalError) fatalErrorCount++;
+    if (c.rateLimitEncountered) {
+      rateLimitEncounteredCount++;
+      rateLimitOrQuotaTrials.push({
+        ...idMeta,
+        invalid: c.rateLimitOrQuotaInvalid,
+        reasons: c.rateLimitReasons,
+      });
+    }
+    if (c.timeout) {
+      timeoutTrials.push({
+        ...idMeta,
+        abortedReason: t.abortedReason,
+      });
+    }
+    if (c.missingUsage.hasMissingUsage) {
+      requestsMissingUsageCount += c.missingUsage.missingRequests;
+      if (c.missingUsage.trialUsageMissing) trialsMissingAllUsageCount++;
+      missingRequestUsageTrials.push({
+        ...idMeta,
+        totalRequests: c.missingUsage.totalRequests,
+        missingRequests: c.missingUsage.missingRequests,
+        trialUsageMissing: c.missingUsage.trialUsageMissing,
+      });
+    }
+    if (c.isInvalid) {
+      invalidTrials.push({
+        ...idMeta,
+        invalidReasons: c.invalidReasons,
+        abortedReason: t.abortedReason ?? null,
+        fatalError: t.fatalError ?? null,
+        rateLimitReasons: c.rateLimitReasons,
+      });
+    } else {
+      validTrials.push(t);
+    }
+  }
+
+  const rateLimitOrQuotaInvalidCount = rateLimitOrQuotaTrials.filter((r) => r.invalid).length;
+
+  return {
+    ...core,
+    diagnostics: {
+      validTrialCount: validTrials.length,
+      invalidTrialCount: invalidTrials.length,
+      timeoutCount: timeoutTrials.length,
+      rateLimitOrQuotaInvalidCount,
+      rateLimitEncounteredCount,
+      fatalErrorCount,
+      requestsMissingUsageCount,
+      trialsWithMissingRequestUsageCount: missingRequestUsageTrials.length,
+      trialsMissingAllUsageCount,
+      timeoutTrials,
+      rateLimitOrQuotaTrials,
+      missingRequestUsageTrials,
+      invalidTrials,
+    },
+    validOnly: invalidTrials.length > 0 ? summarizeCore(validTrials) : null,
   };
 }
 
@@ -193,6 +404,45 @@ export function formatSummaryMarkdown(summary, title = "Enpin Comparison Summary
       const fmtDeltaPct = (d, p) => (d === null ? "N/A" : `${d >= 0 ? "+" : ""}${fmtNum(d)}${p === null ? "" : ` (${p >= 0 ? "+" : ""}${p}%)`}`);
       lines.push(
         `| ${key} | ${c.passRateDelta === null ? "N/A" : `${c.passRateDelta >= 0 ? "+" : ""}${(c.passRateDelta * 100).toFixed(1)}%`} | ${fmtDeltaPct(c.meanWallMsDelta, c.meanWallMsPct)} | ${c.meanToolCallsDelta === null ? "N/A" : `${c.meanToolCallsDelta >= 0 ? "+" : ""}${fmtNum(c.meanToolCallsDelta)}`} | ${fmtDeltaPct(c.meanInputTokensDelta, c.meanInputTokensPct)} | ${fmtDeltaPct(c.meanOutputTokensDelta, c.meanOutputTokensPct)} | ${fmtDeltaPct(c.meanTotalTokensDelta, c.meanTotalTokensPct)} |`,
+      );
+    }
+  }
+
+  const d = summary.diagnostics;
+  if (d) {
+    lines.push("", "### Run Diagnostics & Invalid Trials (Raw Stats Preserved Above)", "");
+    lines.push(
+      `- Valid / Total trials: ${d.validTrialCount} / ${summary.totalTrials} (invalid: ${d.invalidTrialCount})`,
+      `- Per-trial timeouts: ${d.timeoutCount}`,
+      `- Live trials / requests missing usage: ${d.trialsWithMissingRequestUsageCount} trial(s), ${d.requestsMissingUsageCount} request(s) (all-usage missing trials: ${d.trialsMissingAllUsageCount})`,
+      `- 429 / quota invalid trials: ${d.rateLimitOrQuotaInvalidCount} (any 429/quota signal encountered: ${d.rateLimitEncounteredCount})`,
+      `- Fatal error trials: ${d.fatalErrorCount}`,
+    );
+    for (const t of d.timeoutTrials ?? []) {
+      lines.push(`  - [timeout] trial=${t.trialIndex} round=${t.round} task=${t.taskId} variant=${t.variant}: ${t.abortedReason}`);
+    }
+    for (const t of d.missingRequestUsageTrials ?? []) {
+      lines.push(
+        `  - [missing-usage] trial=${t.trialIndex} round=${t.round} task=${t.taskId} variant=${t.variant}: missingRequests=${t.missingRequests}/${t.totalRequests}, trialUsageMissing=${t.trialUsageMissing}`,
+      );
+    }
+    for (const t of d.rateLimitOrQuotaTrials ?? []) {
+      lines.push(
+        `  - [${t.invalid ? "429/quota-invalid" : "429/quota-retried"}] trial=${t.trialIndex} round=${t.round} task=${t.taskId} variant=${t.variant}: ${t.reasons.join("; ")}`,
+      );
+    }
+  }
+
+  if (summary.validOnly) {
+    lines.push("", "### Valid-Only Variant Summary (Excluding Invalid Trials)", "");
+    lines.push(
+      "| Variant | ValidTrials | Pass | ExactBytes | MeanReq | MeanTools | MeanIn | MeanOut | MeanTotalTok | MeanWallMs |",
+      "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    );
+    for (const v of summary.validOnly.variants) {
+      const s = summary.validOnly.byVariant[v];
+      lines.push(
+        `| ${v} | ${s.trials} | ${fmtPct(s.passRate)} | ${fmtPct(s.exactBytesPassRate)} | ${fmtNum(s.requests?.mean)} | ${fmtNum(s.toolCallsTotal?.mean)} | ${fmtNum(s.usage?.input?.mean)} | ${fmtNum(s.usage?.output?.mean)} | ${fmtNum(s.usage?.totalTokens?.mean)} | ${fmtNum(s.latencyWallMs?.mean)} |`,
       );
     }
   }

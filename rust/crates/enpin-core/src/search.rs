@@ -2353,21 +2353,31 @@ impl SearchEngine {
         limit: usize,
         t0: Instant,
     ) -> Result<SearchOutput, String> {
-        // Only one WalkParallel may own extra OS workers. Others use the bounded bulk pool.
-        let scan_guard = if limit > 4 && self.scan_threads > 1 {
+        // Adaptive cold scan:
+        // - When `limit` is small (<= 8) and parallel workers are allowed, probe a tiny ordered serial
+        //   prefix first. Dense matches return within a handful of files with zero thread-spawn
+        //   overhead, while sparse matches bail out early (4 misses or `probe_cap` files) and escalate
+        //   to `WalkParallel` so small `limit` never degrades to a full-tree serial scan.
+        let mut scan_guard = if limit > 8 && self.scan_threads > 1 {
             self.parallel_scan_gate.try_lock()
         } else {
             None
         };
-        let allowed_threads = if scan_guard.is_some() { self.scan_threads } else { 1 };
 
-        // Streaming single-pass early-exit for small `limit` (e.g. `limit=1`) OR when the process thread budget
-        // allows only 1 scan worker (0 extra OS threads spawned beyond the worker pool!).
-        if limit <= 4 || allowed_threads <= 1 {
-            let mut matched: Vec<(IndexedDoc, Vec<usize>)> = Vec::new();
-            let mut checked = 0usize;
-            let mut total_hits = 0usize;
-            let mut truncated = false;
+        let mut matched: Vec<(IndexedDoc, Vec<usize>)> = Vec::new();
+        let mut checked = 0usize;
+        let mut total_hits = 0usize;
+        let mut truncated = false;
+        let mut probed_paths: Vec<PathBuf> = Vec::new();
+        let mut escalate_to_parallel = false;
+
+        if scan_guard.is_none() {
+            let mut probe_cap = if self.scan_threads > 1 && limit <= 8 {
+                Some(limit.saturating_mul(2).clamp(4, 16))
+            } else {
+                None
+            };
+            let mut walked_files = 0usize;
             let mut was_cancelled = false;
             let mut buf = Vec::with_capacity(64 * 1024);
 
@@ -2387,9 +2397,21 @@ impl SearchEngine {
                     was_cancelled = true;
                     break;
                 }
-                let rel = p.strip_prefix(root).unwrap_or(&p).to_string_lossy().replace('\\', "/");
+                walked_files += 1;
                 if let Some(g) = compiled_glob {
+                    let rel = p.strip_prefix(root).unwrap_or(&p).to_string_lossy().replace('\\', "/");
                     if !g.is_match(&rel) {
+                        if let Some(cap) = probe_cap {
+                            if matched.is_empty() && walked_files >= cap.max(32) {
+                                if let Some(guard) = self.parallel_scan_gate.try_lock() {
+                                    scan_guard = Some(guard);
+                                    escalate_to_parallel = true;
+                                    break;
+                                }
+                                probe_cap = None;
+                                probed_paths.clear();
+                            }
+                        }
                         continue;
                     }
                 }
@@ -2398,6 +2420,9 @@ impl SearchEngine {
                     break;
                 }
                 checked += 1;
+                if probe_cap.is_some() {
+                    probed_paths.push(p.clone());
+                }
                 let rem = if query.files_only { None } else { Some(limit - total_hits) };
                 if let Some((doc, lines, more)) = scan_single_disk_file(
                     root,
@@ -2423,30 +2448,45 @@ impl SearchEngine {
                         break;
                     }
                 }
+                if let Some(cap) = probe_cap {
+                    if (matched.is_empty() && checked >= 4) || checked >= cap {
+                        if let Some(guard) = self.parallel_scan_gate.try_lock() {
+                            scan_guard = Some(guard);
+                            escalate_to_parallel = true;
+                            break;
+                        }
+                        probe_cap = None;
+                        probed_paths.clear();
+                    }
+                }
             }
             if was_cancelled {
                 return Err("[CANCELLED; not_applied] Search cancelled.".to_string());
             }
-            let refs: Vec<(&IndexedDoc, &str, &[usize])> = matched
-                .iter()
-                .map(|(d, l)| (d, d.rel_path.as_str(), l.as_slice()))
-                .collect();
-            return render_search_output(
-                &refs,
-                query,
-                limit,
-                finder, regex,
-                truncated,
-                SearchStats {
-                    mode: "parallel_scan".into(),
-                    indexed_files: 0,
-                    candidates_checked: checked,
-                    total_matches: total_hits,
-                    elapsed_us: t0.elapsed().as_micros() as u64,
-                    index_mem_bytes: 0,
-                },
-            );
+            if !escalate_to_parallel {
+                let refs: Vec<(&IndexedDoc, &str, &[usize])> = matched
+                    .iter()
+                    .map(|(d, l)| (d, d.rel_path.as_str(), l.as_slice()))
+                    .collect();
+                return render_search_output(
+                    &refs,
+                    query,
+                    limit,
+                    finder, regex,
+                    truncated,
+                    SearchStats {
+                        mode: "parallel_scan".into(),
+                        indexed_files: 0,
+                        candidates_checked: checked,
+                        total_matches: total_hits,
+                        elapsed_us: t0.elapsed().as_micros() as u64,
+                        index_mem_bytes: 0,
+                    },
+                );
+            }
         }
+
+        let allowed_threads = if scan_guard.is_some() { self.scan_threads } else { 1 };
 
         // High-throughput `WalkParallel` with per-worker reusable `Vec<u8>` buffer + SIMD raw-byte prefilter!
         // Zero intermediate file-list allocation; rejects ~99% of non-matching files without decoding.
@@ -2462,11 +2502,13 @@ impl SearchEngine {
             }
         }
 
-        let sink: Mutex<Vec<(IndexedDoc, Vec<usize>)>> = Mutex::new(Vec::new());
-        let checked_cnt = AtomicUsize::new(0);
-        let hits_cnt = AtomicUsize::new(0);
-        let trunc_flag = AtomicBool::new(false);
+        let initial_hits = if query.files_only { matched.len() } else { total_hits };
+        let sink: Mutex<Vec<(IndexedDoc, Vec<usize>)>> = Mutex::new(matched);
+        let checked_cnt = AtomicUsize::new(checked);
+        let hits_cnt = AtomicUsize::new(initial_hits);
+        let trunc_flag = AtomicBool::new(truncated);
         let scan_limit = limit.saturating_add(usize::from(query.files_only));
+        let skip_paths = &probed_paths;
 
         let walker = WalkBuilder::new(root)
             .hidden(false)
@@ -2493,6 +2535,9 @@ impl SearchEngine {
                     return WalkState::Continue;
                 }
                 let p = entry.into_path();
+                if !skip_paths.is_empty() && skip_paths.iter().any(|sp| sp == &p) {
+                    return WalkState::Continue;
+                }
                 if let Some(g) = compiled_glob {
                     let rel = p.strip_prefix(root).unwrap_or(&p).to_string_lossy().replace('\\', "/");
                     if !g.is_match(&rel) {

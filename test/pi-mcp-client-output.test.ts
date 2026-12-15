@@ -1,10 +1,11 @@
 // Pi 1.10's official MCP client (`exposure: "direct"`) shows the model only the text blocks of a
 // CallToolResult and cuts text over 20 KiB in the middle (`MCP_OUTPUT_MAX_BYTES` in
-// `@earendil-works/pi-mcp`); `structuredContent` reaches only codemode scripts. A `--client pi`
-// regular read therefore carries the exact version in text and keeps its response, pagination hint
-// included, under Pi's limit. Batches, other views, other clients, and the Pi package's native
-// bridge (`--client pi` + `clientInfo.name = "enpin-extension"`, which uses only those other views)
-// keep their existing shapes. Both backends (Node `enpin-mcp` and the Rust binary) must agree.
+// `@earendil-works/pi-mcp`); `structuredContent` reaches only codemode scripts. Every `--client pi`
+// (and `initialize.clientInfo.name = "pi"` case-insensitive) read — single-file, batch, outline,
+// symbol, ranges, hashlines, and wide lines — therefore carries [expectedVersion=...] in text and
+// keeps its full response within Pi's 20 KiB limit, while write/edit report the verified post-write
+// version. The Pi package's native bridge (`--client pi` + `clientInfo.name = "enpin-extension"`)
+// keeps its existing shapes. Both backends (Node `enpin-mcp` and the Rust binary) must agree.
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -161,7 +162,7 @@ async function readAllPages(client: JsonRpcClient, file: string, sha: string): P
   throw new Error("pagination did not terminate");
 }
 
-it.each(cases)("$id: --client pi read shows the exact version in text and a Gate-3 edit accepts it", async (_, backend) => {
+it.each(cases)("%s: --client pi read shows the exact version in text and a Gate-3 edit accepts it", async (_, backend) => {
   const dir = mkdtempSync(path.join(tmpdir(), "enpin-pi-version-"));
   try {
     const file = path.join(dir, "motor.c");
@@ -203,7 +204,7 @@ it.each(cases)("$id: --client pi read shows the exact version in text and a Gate
   }
 }, 30_000);
 
-it.each(cases)("$id: --client pi keeps a large regular read under Pi's limit and pages without losing a line", async (_, backend) => {
+it.each(cases)("%s: --client pi keeps a large regular read under Pi's limit and pages without losing a line", async (_, backend) => {
   const dir = mkdtempSync(path.join(tmpdir(), "enpin-pi-large-"));
   try {
     const file = path.join(dir, "large.txt");
@@ -231,7 +232,7 @@ it.each(cases)("$id: --client pi keeps a large regular read under Pi's limit and
   }
 }, 60_000);
 
-it.each(cases)("$id: other clients keep the 50 KiB budget and version-less text", async (_, backend) => {
+it.each(cases)("%s: other clients keep the 50 KiB budget and version-less text", async (_, backend) => {
   const dir = mkdtempSync(path.join(tmpdir(), "enpin-pi-other-"));
   try {
     const file = path.join(dir, "large.txt");
@@ -259,21 +260,34 @@ it.each(cases)("$id: other clients keep the 50 KiB budget and version-less text"
   }
 }, 60_000);
 
-it("node: the official Pi handshake alone (clientInfo.name = \"pi\") selects pi mode", async () => {
+it("node: the official Pi handshake alone (clientInfo.name = \"pi\", case-insensitive) selects pi mode unless non-pi is explicit", async () => {
   const backend = BACKENDS[0];
   const dir = mkdtempSync(path.join(tmpdir(), "enpin-pi-handshake-"));
   try {
     const file = path.join(dir, "large.txt");
     writeFileSync(file, largeLines().join("\n") + "\n");
     const sha = sha1(readFileSync(file));
-    // Pi's own MCP client names itself "pi" in `initialize`; the Rust binary reads only `--client`.
-    const pi = await open(backend, dir, undefined, "pi");
-    try {
-      const res = await pi.call("read", { path: file });
-      expect(HEADER_RE.exec(res.content[0].text)![2]).toBe(sha);
-      expect(Buffer.byteLength(res.content[0].text, "utf8")).toBeLessThanOrEqual(PI_OUTPUT_MAX_BYTES);
-    } finally {
-      await pi.close();
+    // Pi's own MCP client names itself "pi" in `initialize` (case-insensitive); the Rust binary reads only `--client`.
+    for (const clientName of ["pi", "Pi", "PI"]) {
+      const pi = await open(backend, dir, undefined, clientName);
+      try {
+        const res = await pi.call("read", { path: file });
+        expect(HEADER_RE.exec(res.content[0].text)![2]).toBe(sha);
+        expect(Buffer.byteLength(res.content[0].text, "utf8")).toBeLessThanOrEqual(PI_OUTPUT_MAX_BYTES);
+      } finally {
+        await pi.close();
+      }
+    }
+    // Explicit non-pi `--client` overrides `clientInfo.name = "pi"`.
+    for (const explicitClient of ["codex", "generic"]) {
+      const overridden = await open(backend, dir, explicitClient, "Pi");
+      try {
+        const res = await overridden.call("read", { path: file });
+        expect(res.content[0].text).not.toMatch(HEADER_RE);
+        expect(Buffer.byteLength(res.content[0].text, "utf8")).toBeGreaterThan(PI_OUTPUT_MAX_BYTES);
+      } finally {
+        await overridden.close();
+      }
     }
     // Any other handshake stays generic.
     const other = await open(backend, dir, undefined, "enpin-extension");
@@ -289,7 +303,7 @@ it("node: the official Pi handshake alone (clientInfo.name = \"pi\") selects pi 
   }
 }, 30_000);
 
-it.each(cases)("$id: --client pi batch reads keep the shared 50 KiB budget and section shape", async (_, backend) => {
+it.each(cases)("%s: --client pi batch reads share the 20 KiB budget and show every version", async (_, backend) => {
   const dir = mkdtempSync(path.join(tmpdir(), "enpin-pi-batch-"));
   try {
     const small = path.join(dir, "a.txt");
@@ -303,13 +317,14 @@ it.each(cases)("$id: --client pi batch reads keep the shared 50 KiB budget and s
       const res = await client.call("read", { paths: ["a.txt", "big.txt"] });
       expect(res.isError).toBeUndefined();
       const text = res.content[0].text as string;
-      // Batch semantics are untouched: 50 KiB shared budget, `=== path ===` sections, per-file
-      // pagination inside that budget. Only the per-section version line is new.
-      expect(Buffer.byteLength(text, "utf8")).toBeLessThanOrEqual(MCP_BATCH_BUDGET);
+      expect(Buffer.byteLength(text, "utf8")).toBeLessThanOrEqual(PI_OUTPUT_MAX_BYTES);
+      expect(await piWouldTruncate(text)).toBe(false);
+      expect(text).not.toContain("\uFFFD");
       expect(text).toContain("=== a.txt ===\n");
       expect(text).toContain("=== big.txt ===\n");
-      const smallSection = text.slice(text.indexOf("=== a.txt ==="));
+      const smallSection = text.slice(text.indexOf("=== a.txt ==="), text.indexOf("=== big.txt ==="));
       expect(HEADER_RE.exec(smallSection.slice("=== a.txt ===\n".length))![2]).toBe(smallSha);
+      expect(smallSection).toContain("first\nsecond");
       const bigSection = text.slice(text.indexOf("=== big.txt ==="));
       expect(HEADER_RE.exec(bigSection.slice("=== big.txt ===\n".length))![2]).toBe(bigSha);
       expect(FOOTER_RE.test(bigSection)).toBe(true);
@@ -317,6 +332,7 @@ it.each(cases)("$id: --client pi batch reads keep the shared 50 KiB budget and s
       expect(res.structuredContent.readReceipts.map((r: { version: string }) => r.version).sort()).toEqual([smallSha, bigSha].sort());
       expect(res.structuredContent.truncated).toBe(true);
       expect(res.structuredContent.errors).toBe(0);
+      expect(res.structuredContent.text).toBe(text);
     } finally {
       await client.close();
     }
@@ -325,7 +341,160 @@ it.each(cases)("$id: --client pi batch reads keep the shared 50 KiB budget and s
   }
 }, 30_000);
 
-it.each(cases)("$id: --client pi leaves outline, symbol, and ranges views byte-identical (Pi package bridge)", async (_, backend) => {
+it.each(cases)("%s: --client pi keeps outline, symbol, ranges, hashlines, wide-line, and 16-file batches under 20 KiB with versions", async (_, backend) => {
+  const dir = mkdtempSync(path.join(tmpdir(), "enpin-pi-views-"));
+  try {
+    const source = path.join(dir, "large.ts");
+    const declarations = Array.from({ length: 220 }, (_, i) =>
+      `export function item${i}() { return '${"字符𝄞".repeat(12)}'; }`);
+    const code = Buffer.from(["export function large() {", ...largeLines().slice(0, 600), "}", ...declarations, ""].join("\n"));
+    writeFileSync(source, code);
+    const codeSha = sha1(code);
+
+    const wide = path.join(dir, "wide.txt");
+    const wideBytes = Buffer.from("汉𝄞".repeat(5000) + "\nend\n");
+    writeFileSync(wide, wideBytes);
+    const wideSha = sha1(wideBytes);
+
+    const manyPaths: string[] = [];
+    const manyShas: string[] = [];
+    for (let i = 0; i < 16; i++) {
+      const rel = `many-${String(i).padStart(2, "0")}.txt`;
+      const abs = path.join(dir, rel);
+      const raw = Buffer.from(largeLines().slice(0, 200).join("\n") + "\n");
+      writeFileSync(abs, raw);
+      manyPaths.push(rel);
+      manyShas.push(sha1(raw));
+    }
+
+    const client = await open(backend, dir, "pi");
+    try {
+      for (const args of [
+        { path: source, outline: true },
+        { path: source, symbol: "large" },
+        { path: source, ranges: [[1, 250], [401, 600]] },
+        { path: source, hashlines: true },
+      ]) {
+        const res = await client.call("read", args);
+        expect(res.isError).toBeUndefined();
+        const text = res.content[0].text as string;
+        expect(Buffer.byteLength(text, "utf8")).toBeLessThanOrEqual(PI_OUTPUT_MAX_BYTES);
+        expect(await piWouldTruncate(text)).toBe(false);
+        expect(text).not.toContain("\uFFFD");
+        expect(HEADER_RE.exec(text)![2]).toBe(codeSha);
+        expect(res.structuredContent.version).toBe(codeSha);
+        expect(res.structuredContent.truncated).toBe(true);
+        expect(res.structuredContent.text).toBe(text);
+        if (args.hashlines) {
+          const bodyLines = text.slice(HEADER_RE.exec(text)![0].length).replace(FOOTER_RE, "").split("\n");
+          for (const line of bodyLines) {
+            expect(line).toMatch(/^\d+:[0-9a-f]{2}\|/);
+          }
+        }
+      }
+
+      for (const args of [
+        { path: wide },
+        { path: wide, hashlines: true },
+        { path: wide, ranges: [[1, 1]] },
+      ]) {
+        const res = await client.call("read", args);
+        expect(res.isError).toBeUndefined();
+        const text = res.content[0].text as string;
+        expect(Buffer.byteLength(text, "utf8")).toBeLessThanOrEqual(PI_OUTPUT_MAX_BYTES);
+        expect(await piWouldTruncate(text)).toBe(false);
+        expect(text).not.toContain("\uFFFD");
+        expect(HEADER_RE.exec(text)![2]).toBe(wideSha);
+        expect(text).toMatch(/exceed|limit/i);
+        expect(text).toMatch(/grep|smaller|narrow/i);
+        expect(res.structuredContent.truncated).toBe(true);
+      }
+
+      const batch16 = await client.call("read", { paths: manyPaths, hashlines: true });
+      expect(batch16.isError).toBeUndefined();
+      const batchText = batch16.content[0].text as string;
+      expect(Buffer.byteLength(batchText, "utf8")).toBeLessThanOrEqual(PI_OUTPUT_MAX_BYTES);
+      expect(await piWouldTruncate(batchText)).toBe(false);
+      expect(batchText).not.toContain("\uFFFD");
+      for (let i = 0; i < manyPaths.length; i++) {
+        expect(batchText).toContain(`=== ${manyPaths[i]} ===\n`);
+        expect(batchText).toContain(`[expectedVersion=${manyShas[i]}]`);
+      }
+      expect(batch16.structuredContent.files).toHaveLength(16);
+      expect(batch16.structuredContent.readReceipts).toHaveLength(16);
+      expect(batch16.structuredContent.truncated).toBe(true);
+
+      // Redundant path components must not crowd later read versions out of the model window.
+      const longPaths = manyPaths.map((p, i) => "./".repeat(750 + i) + p);
+      const longBatch = await client.call("read", { paths: longPaths, limit: 1 });
+      const longText = longBatch.content[0].text as string;
+      expect(Buffer.byteLength(longText, "utf8")).toBeLessThanOrEqual(PI_OUTPUT_MAX_BYTES);
+      expect(longBatch.structuredContent.readReceipts).toHaveLength(16);
+      for (const [i, requested] of longPaths.entries()) {
+        expect(longBatch.structuredContent.files[i].requested).toBe(requested);
+        expect(longText).toContain(`=== paths[${i}] ===\n`);
+        expect(longText).toContain(`[expectedVersion=${manyShas[i]}]`);
+      }
+    } finally {
+      await client.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 60_000);
+
+it.each(cases)("%s: --client pi write and edit emit post-write expectedVersion (excluding dryRun)", async (_, backend) => {
+  const dir = mkdtempSync(path.join(tmpdir(), "enpin-pi-mutate-ver-"));
+  try {
+    const file = path.join(dir, "note.txt");
+    const content1 = "第一行\nsecond line\n";
+    const sha1First = sha1(Buffer.from(content1, "utf8"));
+    const client = await open(backend, dir, "pi");
+    try {
+      const w = await client.call("write", { path: file, content: content1 });
+      expect(w.isError).toBeUndefined();
+      expect(w.content[0].text).toContain(`[expectedVersion=${sha1First}]`);
+
+      const wNoop = await client.call("write", { path: file, content: content1, expectedVersion: sha1First });
+      expect(wNoop.isError).toBeUndefined();
+      expect(wNoop.content[0].text).toContain(`[expectedVersion=${sha1First}]`);
+
+      const dry = await client.call("edit", {
+        path: file,
+        expectedVersion: sha1First,
+        edits: [{ oldText: "second line", newText: "updated line" }],
+        dryRun: true,
+      });
+      expect(dry.isError).toBeUndefined();
+      expect(dry.content[0].text).toContain("[dry-run]");
+      expect(dry.content[0].text).not.toMatch(/\[expectedVersion=[0-9a-f]{40}\]/);
+
+      const content2 = "第一行\nupdated line\n";
+      const sha1Second = sha1(Buffer.from(content2, "utf8"));
+      const e = await client.call("edit", {
+        path: file,
+        expectedVersion: sha1First,
+        edits: [{ oldText: "second line", newText: "updated line" }],
+      });
+      expect(e.isError).toBeUndefined();
+      expect(e.content[0].text).toContain(`[expectedVersion=${sha1Second}]`);
+
+      const eNoop = await client.call("edit", {
+        path: file,
+        expectedVersion: sha1Second,
+        edits: [{ oldText: "updated line", newText: "updated line" }],
+      });
+      expect(eNoop.isError).toBeUndefined();
+      expect(eNoop.content[0].text).toContain(`[expectedVersion=${sha1Second}]`);
+    } finally {
+      await client.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 30_000);
+
+it.each(cases)("%s: --client pi leaves outline, symbol, and ranges views byte-identical (Pi package bridge)", async (_, backend) => {
   const dir = mkdtempSync(path.join(tmpdir(), "enpin-pi-bridge-"));
   try {
     const file = path.join(dir, "servo.c");
@@ -357,6 +526,9 @@ it.each(cases)("$id: --client pi leaves outline, symbol, and ranges views byte-i
         expect(a.content[0].text).not.toMatch(HEADER_RE);
         expect(a.structuredContent.version).toBe(b.structuredContent.version);
       }
+      const bw = await bridge.call("write", { path: "bridge.txt", content: "bridge\n" });
+      expect(bw.isError).toBeUndefined();
+      expect(bw.content[0].text).not.toContain("[expectedVersion=");
     } finally {
       await bridge.close();
       await generic.close();

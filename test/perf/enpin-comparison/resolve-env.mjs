@@ -1,5 +1,5 @@
 // Portable environment discovery for Windows two-machine execution.
-// Locates the installed Pi SDK (@earendil-works/pi-coding-agent), installed Enpin (variant B),
+// Locates the installed Pi SDK (@earendil-works/pi-coding-agent), installed Enpin (variants B and D),
 // candidate Enpin (variant C), and extracts each version's real host routing rules without modifying
 // any global/user configuration or reading credentials.
 import { spawnSync } from "node:child_process";
@@ -92,8 +92,28 @@ function normalizePiSdkEntry(inputPath) {
 }
 
 /**
+ * Compare dotted semver strings (e.g. "1.10.0" > "1.8.0").
+ * Returns >0 if a > b, <0 if a < b, 0 if equal/unparseable.
+ */
+function compareSemver(a, b) {
+  const parse = (v) => {
+    const m = /^(\d+)\.(\d+)\.(\d+)/.exec(String(v ?? ""));
+    return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+  };
+  const pa = parse(a);
+  const pb = parse(b);
+  if (!pa && !pb) return 0;
+  if (!pa) return -1;
+  if (!pb) return 1;
+  for (let i = 0; i < 3; i++) {
+    if (pa[i] !== pb[i]) return pa[i] - pb[i];
+  }
+  return 0;
+}
+
+/**
  * Resolve and dynamically import @earendil-works/pi-coding-agent portably:
- * explicit --pi-sdk -> normal ESM resolution -> ancestor node_modules -> global npm root -> `where pi`.
+ * explicit --pi-sdk -> newer of local ESM vs global npm root -> `where pi`.
  */
 export async function loadPiSdk(explicitPath) {
   const tried = [];
@@ -109,12 +129,13 @@ export async function loadPiSdk(explicitPath) {
     return { mod, entryPath: entry, version: pkg?.version ?? "unknown", source: "explicit" };
   }
 
-  // 1. Standard ESM resolution (works when run inside the repo or any tree with node_modules).
+  // 1. Probe local ESM resolution and global npm root; pick the newer SDK version.
+  let localCandidate = null;
   try {
     const mod = await import("@earendil-works/pi-coding-agent");
     const localPkg = path.join(REPO_ROOT_CANDIDATE, "node_modules", "@earendil-works", "pi-coding-agent", "package.json");
     const pkg = readJsonSafe(localPkg);
-    return {
+    localCandidate = {
       mod,
       entryPath: "@earendil-works/pi-coding-agent",
       version: pkg?.version ?? mod.VERSION ?? "unknown",
@@ -124,17 +145,34 @@ export async function loadPiSdk(explicitPath) {
     tried.push(`import("@earendil-works/pi-coding-agent"): ${err.message}`);
   }
 
-  // 2. Global npm root.
+  let globalCandidate = null;
   const globalRoot = getGlobalNpmRoot();
   if (globalRoot) {
     const globalPkgDir = path.join(globalRoot, "@earendil-works", "pi-coding-agent");
     const entry = normalizePiSdkEntry(globalPkgDir);
     if (entry) {
-      const mod = await import(pathToFileURL(entry).href);
       const pkg = readJsonSafe(path.join(globalPkgDir, "package.json"));
-      return { mod, entryPath: entry, version: pkg?.version ?? mod.VERSION ?? "unknown", source: "global-npm" };
+      globalCandidate = {
+        entryPath: entry,
+        version: pkg?.version ?? "unknown",
+        source: "global-npm",
+      };
+    } else {
+      tried.push(`global npm: ${globalPkgDir} (not found)`);
     }
-    tried.push(`global npm: ${globalPkgDir} (not found)`);
+  }
+
+  if (globalCandidate && (!localCandidate || compareSemver(globalCandidate.version, localCandidate.version) > 0)) {
+    const mod = await import(pathToFileURL(globalCandidate.entryPath).href);
+    return {
+      mod,
+      entryPath: globalCandidate.entryPath,
+      version: globalCandidate.version !== "unknown" ? globalCandidate.version : (mod.VERSION ?? "unknown"),
+      source: "global-npm",
+    };
+  }
+  if (localCandidate) {
+    return localCandidate;
   }
 
   // 3. Probe `pi` executable location on PATH.
@@ -343,20 +381,37 @@ export async function loadVersionRules(pkgRoot, { rulesMode = "host-rules", rule
 }
 
 /**
- * Resolve an Enpin MCP variant (B or C) into concrete spawn command, package metadata, and rules.
+ * Concise, accurate routing and version-constraint rules for Variant D (`--client pi` direct tools).
+ * Only references the 4 Pi-whitelisted tools (`read`, `edit`, `grep`, `write`) and accurately notes
+ * that ordinary single-file `read` emits `[expectedVersion=<sha1>]` in text within Pi's 20 KiB limit.
+ */
+export const PI_DIRECT_VERSION_RULES_BLOCK =
+  "Use mcp__enpin__read before editing existing files. Pass the latest [expectedVersion=<sha1>] as expectedVersion on edit or write. Use grep and offset/limit for long files.";
+
+/**
+ * Resolve an Enpin MCP variant (B, C, or D) into concrete spawn command, package metadata, and rules.
+ * B/C default to the text-only `--client agy` profile; D passes `--client pi` so the server emits the
+ * Pi direct-exposure read format. The profile only changes server-side text rendering, never the tool set.
  */
 export async function resolveEnpinVariant(
   variantId,
   {
     explicitPath = null,
+    candidatePath = null,
     mcpEngine = "auto",
     rulesMode = "host-rules",
     rulesFile = null,
     allowRepoFallback = false,
+    clientProfile = variantId === "D" ? "pi" : "agy",
   } = {},
 ) {
   let targetPath = explicitPath ? path.resolve(explicitPath) : null;
   let resolutionSource = explicitPath ? "explicit" : null;
+
+  if (!targetPath && variantId === "D" && candidatePath) {
+    targetPath = path.resolve(candidatePath);
+    resolutionSource = "candidate";
+  }
 
   if (!targetPath && variantId === "B") {
     targetPath = discoverInstalledEnpinRoot();
@@ -376,6 +431,23 @@ export async function resolveEnpinVariant(
       throw new Error(
         'Variant C requires an explicit candidate path. Pass `--candidate <path>` (package directory, tools/enpin-mcp.mjs, or native enpin-mcp binary).',
       );
+    }
+  }
+
+  if (!targetPath && variantId === "D") {
+    if (allowRepoFallback && fs.existsSync(path.join(REPO_ROOT_CANDIDATE, "tools", "enpin-mcp.mjs"))) {
+      targetPath = REPO_ROOT_CANDIDATE;
+      resolutionSource = "repo-fallback";
+    } else {
+      const installed = discoverInstalledEnpinRoot();
+      if (installed) {
+        targetPath = installed;
+        resolutionSource = "global-installed";
+      } else {
+        throw new Error(
+          'Variant D requires an Enpin server that accepts `--client pi`. Pass `--enpin-d <path>` or `--candidate <path>` (package directory, tools/enpin-mcp.mjs, or native enpin-mcp binary).',
+        );
+      }
     }
   }
 
@@ -462,9 +534,24 @@ export async function resolveEnpinVariant(
   if (variantId === "B" && packageVersion !== "0.3.1") {
     warnings.push(`Variant B expected installed enpin v0.3.1, detected package.json version "${packageVersion}" at ${pkgRoot ?? targetPath}.`);
   }
+  if (variantId === "D" && resolutionSource === "global-installed" && packageVersion === "0.3.1") {
+    warnings.push(
+      `Variant D resolved global enpin v0.3.1, which lacks \`--client pi\` text [expectedVersion=...] emission; pass --enpin-d or --candidate pointing to a newer build.`,
+    );
+  }
 
-  const rules = await loadVersionRules(pkgRoot, { rulesMode, rulesFile });
-  warnings.push(...rules.warnings);
+  let rules;
+  if (variantId === "D" && !rulesFile && rulesMode !== "none") {
+    rules = {
+      text: PI_DIRECT_VERSION_RULES_BLOCK,
+      source: "pi-direct-version-rules",
+      bytes: Buffer.byteLength(PI_DIRECT_VERSION_RULES_BLOCK, "utf8"),
+      warnings: [],
+    };
+  } else {
+    rules = await loadVersionRules(pkgRoot, { rulesMode, rulesFile });
+    warnings.push(...rules.warnings);
+  }
 
   return {
     variant: variantId,
@@ -475,8 +562,9 @@ export async function resolveEnpinVariant(
     packageVersion,
     engineSelected,
     command,
-    // Both MCP variants use the text-only profile configured on the two T3 hosts.
-    baseArgs: [...baseArgs, "--client", "agy"],
+    // B/C use the text-only profile configured on the two T3 hosts; D uses the Pi direct profile.
+    baseArgs: [...baseArgs, "--client", clientProfile],
+    clientProfile,
     rules,
     warnings,
   };

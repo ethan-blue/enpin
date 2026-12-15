@@ -89,6 +89,7 @@ function printHelp() {
       "  --out <path>               also write the JSON report to this file",
       "  --pretty                   Indent the JSON report (default: one compact line)",
       "  --keep                     Keep the temporary directory for inspection",
+      "  --extended                 Check batch, structural views, wide lines and mutation versions",
       "  --timeout-ms <ms>          Per MCP tool call timeout (default: 30000)",
       "  --connect-timeout-ms <ms>  Wait for the server's direct tools to register (default: 30000)",
       "  --exit-watchdog-ms <ms>    Force exit code 3 if the process is still alive this long after dispose (default: 15000)",
@@ -133,6 +134,7 @@ function parseCliArgs(argv) {
     else if (a === "--client") { opts.client = requireValue(a, i); i++; }
     else if (a === "--pi-sdk") { opts.piSdk = requireValue(a, i); i++; }
     else if (a === "--out") { opts.out = requireValue(a, i); i++; }
+    else if (a === "--extended") opts.extended = true;
     else if (a === "--pretty") opts.pretty = true;
     else if (a === "--keep") opts.keep = true;
     else if (a === "--timeout-ms") { opts.timeoutMs = ms(a, requireValue(a, i), 1000); i++; }
@@ -907,6 +909,54 @@ async function run(opts) {
       skip("read-long-utf8-ranges", "MCP not connected");
     }
 
+    // Check the model-facing output independently of the server's structured copy.
+    if (opts.extended && !guard) throw new Error("Extended checks require connected MCP tools");
+    if (opts.extended && guard) {
+      const source = "src/large.ts";
+      const declarations = Array.from({ length: 220 }, (_, i) =>
+        "export function item" + i + "() { return '" + "字符𝄞".repeat(12) + "'; }");
+      const code = Buffer.from(["export function large() {", ...fixtures.long.lines, "}", ...declarations, ""].join("\n"));
+      fs.writeFileSync(path.join(workspaceDir, source), code);
+      const sha = sha1Hex(code);
+      const wide = "src/wide.txt";
+      const wideBytes = Buffer.from("汉𝄞".repeat(5000) + "\nend\n");
+      fs.writeFileSync(path.join(workspaceDir, wide), wideBytes);
+      const marker = (v) => "[expectedVersion=" + v + "]";
+      const short = fixtures.short;
+      const long = fixtures.long;
+      const cases = [
+        ["short-batch", { paths: [short.rel, fixtures.gbk.rel] }, [sha1Hex(short.bytes), sha1Hex(fixtures.gbk.bytes)], ["MOTOR_MAX_RPM", "过流保护"]],
+        ["large-batch", { paths: [long.rel, source] }, [sha1Hex(long.bytes), sha], [long.lines[0], "function large"]],
+        ["outline", { path: source, outline: true }, [sha], ["function large"]],
+        ["symbol", { path: source, symbol: "large" }, [sha], ["function large"]],
+        ["ranges", { path: long.rel, ranges: [[1, 250], [401, 600]] }, [sha1Hex(long.bytes)], [long.lines[0]]],
+        ["hashlines", { path: long.rel, hashlines: true }, [sha1Hex(long.bytes)], [long.lines[0]]],
+        ["wide-line", { path: wide }, [sha1Hex(wideBytes)], []],
+      ];
+      for (const [id, args, versions, fragments] of cases) {
+        const res = await call(TOOL_PREFIX + "read", args);
+        const saved = res.result?.details?.fullOutputPath;
+        if (saved) fullOutputPaths.push(saved);
+        const bytes = Buffer.byteLength(res.text);
+        const bounded = !saved && !HOST_TRUNCATION_HEADER_RE.test(res.text) &&
+          !res.text.includes("\uFFFD") && bytes <= HOST_TRUNCATION_MAX_BYTES;
+        const visible = versions.every(v => res.text.includes(marker(v)));
+        const intact = fragments.every(f => res.text.includes(f));
+        const notice = id === "wide-line"
+          ? /(?:exceed|too (?:long|large)|oversiz|truncat|omitted)/i.test(res.text) && /grep|smaller|split/i.test(res.text)
+          : /truncat|showing|offset=|too (?:long|large)|exceed|omitted|smaller|split|budget|partial/i.test(res.text);
+        const pass = bounded && !res.isError && visible && intact && (id === "short-batch" || notice);
+        check("direct-" + id, pass ? "pass" : "fail", res.ms, {
+          bytes, bounded, visible, intact, notice, isError: res.isError, tail: snippet(res.text.slice(-150)),
+        });
+      }
+      const rel = "roundtrip.txt";
+      const content = "测试 version\n";
+      const w = await call(TOOL_PREFIX + "write", { path: rel, content });
+      const exact = !w.isError && fs.readFileSync(path.join(workspaceDir, rel)).equals(Buffer.from(content));
+      check("direct-write-version", exact && w.text.includes(marker(sha1Hex(Buffer.from(content)))) ? "pass" : "fail", w.ms, { exact });
+    }
+
     // ---- Check: GBK + CRLF read, expectedVersion-guarded edit, stale rejection, undo --------------
     if (guard) {
       const rel = fixtures.gbk.rel;
@@ -956,6 +1006,9 @@ async function run(opts) {
 
       // Re-read after the edit: new version, still GBK + CRLF.
       const editedSha = sha1Hex(fixtures.gbk.editedBytes);
+      if (opts.extended) {
+        check("direct-edit-version", e.text.includes("[expectedVersion=" + editedSha + "]") ? "pass" : "fail", e.ms, {});
+      }
       const r2 = await call(`${TOOL_PREFIX}read`, { path: rel });
       const r2Badge = parseView(r2.text).badge;
       check("read-gbk-crlf-after-edit", r2.meta?.version === editedSha && r2.meta?.encoding === "GBK" && r2.meta?.eol === "CRLF" && r2Badge !== null && GBK_CRLF_BADGE_RE.test(r2Badge) ? "pass" : "fail", r2.ms, {

@@ -3,6 +3,7 @@
 //   A: Pi SDK real native file tools only (no extensions, no Enpin, no shell)
 //   B: Installed Enpin MCP stdio (expected v0.3.1) + version rules + native coexistence
 //   C: Candidate Enpin MCP stdio (--candidate <path>) + candidate rules + native coexistence
+//   D: Optional Pi direct Enpin file tools (read/edit/grep/write via Pi host whitelist, --client pi, no native file tools)
 //
 // Safe by default: runs --dry-run unless --self-test or explicit --live is specified.
 // Never reads, inspects, or prints API keys, OAuth tokens, or auth files; delegates auth to Pi SDK.
@@ -11,40 +12,53 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { loadPiSdk, resolveEnpinVariant } from "./resolve-env.mjs";
-import { buildSchedule, NATIVE_FILE_TOOLS, probeEnpinVariantMcp, runLiveTrial, runSelfTestTrial } from "./runner.mjs";
-import { formatSummaryMarkdown, summarizeTrials } from "./summarize.mjs";
+import {
+  assessDirectTransport,
+  buildSchedule,
+  ENPIN_DIRECT_FILE_TOOLS,
+  ENPIN_DIRECT_TOOL_NAMES,
+  NATIVE_FILE_TOOLS,
+  probeEnpinVariantMcp,
+  runLiveTrial,
+  runSelfTestTrial,
+} from "./runner.mjs";
+import { classifyTrialValidity, formatSummaryMarkdown, summarizeTrials } from "./summarize.mjs";
 import { ALL_TASK_IDS, getTask } from "./tasks.mjs";
 
-const VALID_VARIANTS = new Set(["A", "B", "C"]);
+const VALID_VARIANTS = new Set(["A", "B", "C", "D"]);
 const VALID_ORDERS = new Set(["interleaved", "rotate", "sequential"]);
 const VALID_TOOL_MODES = new Set(["coexist", "mcp-only"]);
 const VALID_RULES_MODES = new Set(["host-rules", "skill", "both", "none"]);
 const VALID_MCP_ENGINES = new Set(["auto", "node", "native"]);
+const VALID_D_TRANSPORTS = new Set(["auto", "extension", "bridge"]);
 const VALID_THINKING = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 
 function printHelp() {
   process.stdout.write(
     [
-      "enpin-comparison — Portable A/B/C benchmark harness (Pi native tools vs Enpin MCP stdio)",
+      "enpin-comparison — Portable A/B/C(/D) benchmark harness (Pi native tools vs Enpin MCP)",
       "",
       "Usage:",
       "  node test/perf/enpin-comparison/run.mjs [mode] [options]",
       "",
       "Modes (default: --dry-run):",
-      "  --dry-run                    Resolve Pi SDK, probe B/C MCP initialize + tools/list, verify schedule (no model calls)",
-      "  --self-test                  Run local no-model closed-loop test across real native tools & real MCP stdio",
+      "  --dry-run                    Resolve Pi SDK, probe B/C/D MCP initialize + tools/list, verify schedule (no model calls)",
+      "  --self-test                  Run local no-model closed-loop test across real native tools & real MCP",
       "  --live                       Run real LLM sessions via Pi SDK normal auth (explicit opt-in)",
       "  --list-models                List available provider/model pairs from Pi SDK (no secrets read/printed)",
       "",
       "Variants & Enpin Targets:",
-      "  --variants <A,B,C>           Comma-separated subset of A,B,C (default: A,B; or A,B,C when --candidate is set)",
+      "  --variants <A,B,C,D>         Comma-separated subset of A,B,C,D (default: A,B; or A,B,C when --candidate is set)",
       "  --enpin-b <path>             Override installed Enpin v0.3.1 path for variant B (env: ENPIN_BENCH_B)",
       "  --candidate <path>           Candidate Enpin package dir, tools/enpin-mcp.mjs, or binary for C (env: ENPIN_BENCH_C)",
+      "  --enpin-d <path>             Override Enpin target for variant D (defaults to --candidate, repo fallback, or global; env: ENPIN_BENCH_D)",
+      "  --d-transport <auto|extension|bridge>  Variant D transport: prefer official Pi extension direct, else stdio bridge (default: auto)",
       "  --mcp-engine <auto|node|native>  MCP server engine selection for package dirs (default: auto)",
-      "  --tool-mode <coexist|mcp-only>   Native file tools alongside MCP tools in B/C (default: coexist)",
-      "  --rules-mode <host-rules|skill|both|none>  Version rules source for B/C (default: host-rules)",
+      "  --tool-mode <coexist|mcp-only>   Native file tools alongside MCP tools in B/C (default: coexist; ignored by D)",
+      "  --rules-mode <host-rules|skill|both|none>  Version rules source for B/C/D (default: host-rules)",
       "  --rules-file-b <path>        Override rules markdown file for variant B",
       "  --rules-file-c <path>        Override rules markdown file for variant C",
+      "  --rules-file-d <path>        Override rules markdown file for variant D",
       "",
       "Tasks & Schedule:",
       `  --tasks <list|all>           Comma-separated task IDs (default: all). Available: ${ALL_TASK_IDS.join(", ")}`,
@@ -83,12 +97,15 @@ function parseCliArgs(argv) {
     order: "interleaved",
     enpinB: process.env.ENPIN_BENCH_B || null,
     candidate: process.env.ENPIN_BENCH_C || null,
+    enpinD: process.env.ENPIN_BENCH_D || null,
     piSdkPath: process.env.ENPIN_BENCH_PI_SDK || null,
     mcpEngine: "auto",
+    dTransport: "auto",
     toolMode: "coexist",
     rulesMode: "host-rules",
     rulesFileB: null,
     rulesFileC: null,
+    rulesFileD: null,
     provider: null,
     model: null,
     thinking: null,
@@ -142,6 +159,11 @@ function parseCliArgs(argv) {
       opts.enpinB = requireValue(a, i); i++;
     } else if (a === "--candidate" || a === "--enpin-c") {
       opts.candidate = requireValue(a, i); i++;
+    } else if (a === "--enpin-d") {
+      opts.enpinD = requireValue(a, i); i++;
+    } else if (a === "--d-transport") {
+      opts.dTransport = requireValue(a, i); i++;
+      if (!VALID_D_TRANSPORTS.has(opts.dTransport)) failArg(`Invalid --d-transport "${opts.dTransport}"`);
     } else if (a === "--pi-sdk") {
       opts.piSdkPath = requireValue(a, i); i++;
     } else if (a === "--mcp-engine") {
@@ -157,6 +179,8 @@ function parseCliArgs(argv) {
       opts.rulesFileB = requireValue(a, i); i++;
     } else if (a === "--rules-file-c") {
       opts.rulesFileC = requireValue(a, i); i++;
+    } else if (a === "--rules-file-d") {
+      opts.rulesFileD = requireValue(a, i); i++;
     } else if (a === "--provider") {
       opts.provider = requireValue(a, i); i++;
     } else if (a === "--model") {
@@ -170,7 +194,7 @@ function parseCliArgs(argv) {
       opts.maxTurns = n;
     } else if (a === "--trial-timeout-ms") {
       const n = Number(requireValue(a, i)); i++;
-      if (!Number.isInteger(n) || n < 5000) failArg(`Invalid --trial-timeout-ms: ${n}`);
+      if (!Number.isInteger(n) || n < 100) failArg(`Invalid --trial-timeout-ms: ${n}`);
       opts.trialTimeoutMs = n;
     } else if (a === "--mcp-timeout-ms") {
       const n = Number(requireValue(a, i)); i++;
@@ -202,9 +226,9 @@ function parseCliArgs(argv) {
       ? ["A", "B", "C"]
       : ["A", "B"];
 
-  if (variants.length === 0) failArg("--variants must include at least one of A, B, C");
+  if (variants.length === 0) failArg("--variants must include at least one of A, B, C, D");
   for (const v of variants) {
-    if (!VALID_VARIANTS.has(v)) failArg(`Unknown variant "${v}". Valid: A, B, C`);
+    if (!VALID_VARIANTS.has(v)) failArg(`Unknown variant "${v}". Valid: A, B, C, D`);
   }
   opts.variants = [...new Set(variants)];
 
@@ -387,6 +411,45 @@ async function main() {
         mcpProbe: probe,
         warnings: spec.warnings,
       };
+    } else if (v === "D") {
+      const dTransportInfo = assessDirectTransport(piSdk, opts.dTransport);
+      const spec = await resolveEnpinVariant("D", {
+        explicitPath: opts.enpinD,
+        candidatePath: opts.candidate,
+        mcpEngine: opts.mcpEngine,
+        rulesMode: opts.rulesMode,
+        rulesFile: opts.rulesFileD,
+        allowRepoFallback: opts.mode !== "live",
+        clientProfile: "pi",
+      });
+      variantSpecs.D = spec;
+      for (const w of spec.warnings) log(opts, `[warn:D] ${w}`);
+      log(opts, `[info:D] transport=${dTransportInfo.transport} (${dTransportInfo.reason})`);
+      const probe = await probeEnpinVariantMcp(spec, opts.mcpTimeoutMs);
+      const missingDirect = ENPIN_DIRECT_FILE_TOOLS.filter((t) => !probe.tools.includes(t));
+      if (missingDirect.length > 0) {
+        throw new Error(`Variant D server did not expose required tools in tools/list: ${missingDirect.join(", ")}`);
+      }
+      resolvedVariantsMeta.D = {
+        variant: "D",
+        kind: "pi-enpin-direct",
+        transport: dTransportInfo.transport,
+        transportRequested: dTransportInfo.requested,
+        transportReason: dTransportInfo.reason,
+        sdkApis: dTransportInfo.sdkApis,
+        resolutionSource: spec.resolutionSource,
+        packageRoot: spec.packageRoot,
+        packageVersion: spec.packageVersion,
+        engineSelected: spec.engineSelected,
+        clientProfile: spec.clientProfile,
+        launch: { command: spec.command, args: spec.baseArgs },
+        toolModeEffective: "direct-whitelist",
+        whitelistedTools: [...ENPIN_DIRECT_TOOL_NAMES],
+        nativeToolsExposed: false,
+        rules: { source: spec.rules.source, bytes: spec.rules.bytes },
+        mcpProbe: probe,
+        warnings: spec.warnings,
+      };
     }
   }
 
@@ -446,6 +509,7 @@ async function main() {
           toolMode: opts.toolMode,
           rulesMode: opts.rulesMode,
           mcpEngine: opts.mcpEngine,
+          dTransport: opts.variants.includes("D") ? (resolvedVariantsMeta.D?.transport ?? opts.dTransport) : null,
           provider: resolvedModel?.provider ?? opts.provider,
           model: resolvedModel?.id ?? opts.model,
           thinkingLevel: opts.thinking ?? "default",
@@ -488,8 +552,10 @@ async function main() {
           piSdk,
           variantSpec: variantSpecs[entry.variant],
           toolMode: opts.toolMode,
+          dTransport: opts.dTransport,
           keepWorkspaces: opts.keepWorkspaces,
           mcpTimeoutMs: opts.mcpTimeoutMs,
+          trialTimeoutMs: opts.trialTimeoutMs,
         });
       } else {
         trial = await runLiveTrial({
@@ -500,6 +566,7 @@ async function main() {
           thinkingLevel: opts.thinking ?? undefined,
           variantSpec: variantSpecs[entry.variant],
           toolMode: opts.toolMode,
+          dTransport: opts.dTransport,
           maxTurns: opts.maxTurns,
           trialTimeoutMs: opts.trialTimeoutMs,
           mcpTimeoutMs: opts.mcpTimeoutMs,
@@ -513,9 +580,19 @@ async function main() {
       const usageStr = u
         ? `in=${u.input} out=${u.output} cacheR=${u.cacheRead} cacheW=${u.cacheWrite} tot=${u.totalTokens}`
         : "usage=N/A(local)";
+      const validity = classifyTrialValidity(trial);
+      const anomalyFlags = [
+        ...(validity.timeout ? ["TIMEOUT"] : []),
+        ...(validity.rateLimitOrQuotaInvalid ? ["429/QUOTA_INVALID"] : validity.rateLimitEncountered ? ["429/QUOTA_RETRIED"] : []),
+        ...(validity.missingUsage.hasMissingUsage
+          ? [`MISSING_USAGE=${validity.missingUsage.missingRequests}/${validity.missingUsage.totalRequests}`]
+          : []),
+      ];
       log(
         opts,
         `  -> pass=${trial.verification.passed} exactBytes=${trial.verification.exactBytesAllMatch} encOK=${trial.verification.encodingAllPreserved} eolOK=${trial.verification.eolAllPreserved} tools=${trial.totals.toolCalls.total}(N:${trial.totals.toolCalls.nativeToolCalls}/M:${trial.totals.toolCalls.mcpToolCalls}) wall=${trial.totals.latencyMs.trialWallMs}ms ${usageStr}` +
+          (trial.dTransport ? ` dTransport=${trial.dTransport}` : "") +
+          (anomalyFlags.length > 0 ? ` [${anomalyFlags.join(" ")}]` : "") +
           (trial.fatalError ? ` ERROR=${trial.fatalError}` : "") +
           (trial.abortedReason ? ` ABORTED=${trial.abortedReason}` : ""),
       );
@@ -538,6 +615,7 @@ async function main() {
         toolMode: opts.toolMode,
         rulesMode: opts.rulesMode,
         mcpEngine: opts.mcpEngine,
+        dTransport: opts.variants.includes("D") ? (resolvedVariantsMeta.D?.transport ?? opts.dTransport) : null,
         provider: resolvedModel?.provider ?? opts.provider,
         model: resolvedModel?.id ?? opts.model,
         thinkingLevel: opts.thinking ?? "default",

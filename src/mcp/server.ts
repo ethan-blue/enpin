@@ -48,11 +48,106 @@ import { PLUGIN_VERSION } from "../version";
 const SUPPORTED_PROTOCOLS = new Set(["2025-06-18", "2025-03-26", "2024-11-05"]);
 const DEFAULT_READ_LIMIT = 2000;
 const MAX_READ_BYTES = 50 * 1024;
-// Pi's MCP client (`--client pi`, direct exposure) shows the model only the text blocks and cuts
-// text over 20 KiB in the middle (@earendil-works/pi-mcp MCP_OUTPUT_MAX_BYTES); its
-// structuredContent never reaches the model. A regular single-file read for Pi is therefore sized
-// so header, body, and the existing "[Showing lines ...] Use offset=" hint all stay under that limit.
+// Pi's MCP client (`--client pi` or `initialize.clientInfo.name = "pi"`, direct exposure) shows the
+// model only the text blocks and cuts text over 20 KiB in the middle (@earendil-works/pi-mcp
+// MCP_OUTPUT_MAX_BYTES); its structuredContent never reaches the model. All Pi direct reads
+// (single-file and batch, including outline/symbol/ranges/hashlines/wide lines) stay within that
+// limit and display [expectedVersion=...] in text, while the native `enpin-extension` bridge keeps
+// its original behavior.
 const PI_OUTPUT_MAX_BYTES = 20 * 1024;
+const PI_PAGE_FOOTER_RE = /\n\n\[Showing lines (\d+)-(\d+) of (\d+)\. Use offset=\d+ or ranges=\[\[a,b\],\.\.\.\] to continue\.\]$/;
+const PI_VIEW_FOOTER_RE = /\n+(?:\[Output truncated at [^\]]+\]|\.\.\. \(\d+ more (?:symbols|candidates) omitted[^)]*\)|\[outline: no symbols[^\]]+\])$/;
+
+function formatPiBytes(bytes: number): string {
+  return bytes < 1024 ? `${bytes}B` : `${(bytes / 1024).toFixed(1)}KB`;
+}
+
+/** Trim an oversized view body on whole-line / UTF-8 boundaries so Pi direct output never exceeds its byte budget. */
+function fitPiBodyToBudget(
+  body: string,
+  maxBodyBytes: number,
+  viewKind: "outline" | "symbol" | "ranges" | "window",
+  alreadyTruncated: boolean,
+  startOffset = 1,
+): { body: string; truncated: boolean } {
+  const budget = Math.max(0, maxBodyBytes);
+  if (Buffer.byteLength(body, "utf8") <= budget) {
+    return { body, truncated: alreadyTruncated };
+  }
+
+  const pageMatch = viewKind === "window" ? PI_PAGE_FOOTER_RE.exec(body) : null;
+  if (pageMatch) {
+    const startLine = Number(pageMatch[1]);
+    const totalLines = Number(pageMatch[3]);
+    const lines = body.slice(0, pageMatch.index).split("\n");
+    const prefixLines: string[] = [];
+    let used = 0;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      const nextShownEnd = startLine + i;
+      const notice = `\n\n[Showing lines ${startLine}-${nextShownEnd} of ${totalLines}. Use offset=${nextShownEnd + 1} or ranges=[[a,b],...] to continue.]`;
+      const addBytes = Buffer.byteLength(line, "utf8") + (prefixLines.length > 0 ? 1 : 0);
+      if (used + addBytes + Buffer.byteLength(notice, "utf8") > budget) break;
+      prefixLines.push(line);
+      used += addBytes;
+    }
+    if (prefixLines.length > 0) {
+      const shownEnd = startLine + prefixLines.length - 1;
+      const notice = `\n\n[Showing lines ${startLine}-${shownEnd} of ${totalLines}. Use offset=${shownEnd + 1} or ranges=[[a,b],...] to continue.]`;
+      return { body: `${prefixLines.join("\n")}${notice}`, truncated: true };
+    }
+    const oversizeNotice = `[Line ${startLine} exceeds ${formatPiBytes(budget)} remaining limit. Use grep or inspect smaller slices.]`;
+    if (Buffer.byteLength(oversizeNotice, "utf8") <= budget) {
+      return { body: oversizeNotice, truncated: true };
+    }
+  }
+
+  const stripped = pageMatch
+    ? body.slice(0, pageMatch.index)
+    : body.replace(PI_VIEW_FOOTER_RE, "");
+  const lines = stripped.split("\n");
+  const fallbackNotice = viewKind === "window"
+    ? `\n[Truncated to 20KB Pi limit. Use offset=${Math.max(1, Math.floor(startOffset))} or grep/smaller slices.]`
+    : `\n[Output truncated to 20KB Pi limit. Use grep, narrower ranges, or smaller offset/limit.]`;
+  const fallbackNoticeBytes = Buffer.byteLength(fallbackNotice, "utf8");
+  const kept: string[] = [];
+  let used = 0;
+  for (const line of lines) {
+    const addBytes = Buffer.byteLength(line, "utf8") + (kept.length > 0 ? 1 : 0);
+    if (used + addBytes + fallbackNoticeBytes > budget) break;
+    kept.push(line);
+    used += addBytes;
+  }
+  if (viewKind === "ranges") {
+    while (kept.length > 0 && /^--- L\d+\.\.\d+ \(of \d+\) ---$/.test(kept[kept.length - 1])) {
+      kept.pop();
+    }
+  }
+  const hasContent =
+    viewKind === "outline" ? kept.length > 1 :
+    viewKind === "symbol" ? kept.some((l) => !l.startsWith("[symbol:") && !l.startsWith("[guards:") && !/^--- L\d+\.\.\d+/.test(l)) :
+    kept.length > 0;
+  if (hasContent) {
+    if (viewKind === "window") {
+      const startLine = Math.max(1, Math.floor(startOffset));
+      const shownEnd = startLine + kept.length - 1;
+      const pageNotice = `\n\n[Showing lines ${startLine}-${shownEnd}. Use offset=${shownEnd + 1} or grep/smaller slices to continue.]`;
+      if (used + Buffer.byteLength(pageNotice, "utf8") <= budget) {
+        return { body: `${kept.join("\n")}${pageNotice}`, truncated: true };
+      }
+    }
+    return { body: `${kept.join("\n")}${fallbackNotice}`, truncated: true };
+  }
+
+  const concise = `[Truncated to 20KB Pi limit; read individually or use grep/smaller slices.]`;
+  if (Buffer.byteLength(concise, "utf8") <= budget) return { body: concise, truncated: true };
+  const minimal = `[truncated; use grep or read individually]`;
+  if (Buffer.byteLength(minimal, "utf8") <= budget) return { body: minimal, truncated: true };
+  return {
+    body: Buffer.from(minimal, "utf8").subarray(0, budget).toString("utf8").replace(/\ufffd+$/, ""),
+    truncated: true,
+  };
+}
 const MAX_BATCH_READ_PATHS = 16;
 const MAX_PENDING_REQUESTS = 64;
 const MAX_PENDING_BYTES = 32 * 1024 * 1024;
@@ -514,7 +609,10 @@ export function createMcpDispatcher(
   scope: ReadScope = createReadScope(),
   opts?: { client?: string; recorder?: IncidentRecorder },
 ) {
-  let activeClient = mapClientName(opts?.client);
+  const explicitClient = opts?.client?.trim() ? mapClientName(opts.client) : undefined;
+  let activeClient = explicitClient ?? "generic";
+  let piBridge = false;
+  const isPiDirect = () => activeClient === "pi" && !piBridge;
   const recordFault = (fault: FaultMetadata, operation: string) => {
     if (!REPORTABLE_FAULT_CODES.has(fault.code)) return;
     const rec = opts?.recorder ?? getIncidentRecorder(activeClient);
@@ -571,7 +669,19 @@ export function createMcpDispatcher(
       const rangesArg = coerceArrayArg<LineRange>(args.ranges, "ranges", false);
       const callerId = coerceOptionalString(args, "callerId");
 
-      const readOne = async (targetPath: string, perFileBudget: number): Promise<ToolCallOutcome & { absPath?: string }> => {
+      type LoadedReadTarget = {
+        absPath: string;
+        observed: { key: string; version: string } | undefined;
+        meta: ReadFileMeta | undefined;
+        decoded: string;
+        cfgHashlines: boolean;
+        badge: string | undefined;
+        suffix: string;
+      };
+
+      const loadReadTarget = async (
+        targetPath: string,
+      ): Promise<{ ok: true; data: LoadedReadTarget } | { ok: false; outcome: ToolCallOutcome & { absPath?: string } }> => {
         const absPath = await resolveReadPathCompat(targetPath, baseCwd);
         const epoch = scope.epoch;
         let observed: { key: string; version: string } | undefined;
@@ -585,22 +695,28 @@ export function createMcpDispatcher(
         const buf = await readOps.readFile(absPath);
         if (detectSupportedImageMimeType(buf)) {
           return {
-            ...failTool(
-              `[BINARY_IMAGE] ${absPath} (${buf.length}B) is an image file; use a binary/image reader.`,
-              { code: "BINARY_FILE", category: "policy", phase: "detect", outcome: "not_applied", retryable: false, actionHint: "Use an image/binary reader for image files.", fileBytes: buf.length },
-              "read",
-            ),
-            absPath,
+            ok: false,
+            outcome: {
+              ...failTool(
+                `[BINARY_IMAGE] ${absPath} (${buf.length}B) is an image file; use a binary/image reader.`,
+                { code: "BINARY_FILE", category: "policy", phase: "detect", outcome: "not_applied", retryable: false, actionHint: "Use an image/binary reader for image files.", fileBytes: buf.length },
+                "read",
+              ),
+              absPath,
+            },
           };
         }
         if (containsNul(buf)) {
           return {
-            ...failTool(
-              `[BINARY_FILE] ${absPath} (${buf.length}B) contains NUL bytes and cannot be displayed as text.`,
-              { code: "BINARY_FILE", category: "policy", phase: "detect", outcome: "not_applied", retryable: false, actionHint: "Binary files are refused by text tools.", fileBytes: buf.length },
-              "read",
-            ),
-            absPath,
+            ok: false,
+            outcome: {
+              ...failTool(
+                `[BINARY_FILE] ${absPath} (${buf.length}B) contains NUL bytes and cannot be displayed as text.`,
+                { code: "BINARY_FILE", category: "policy", phase: "detect", outcome: "not_applied", retryable: false, actionHint: "Binary files are refused by text tools.", fileBytes: buf.length },
+                "read",
+              ),
+              absPath,
+            },
           };
         }
         if (scope.epoch === epoch && observed) {
@@ -611,21 +727,42 @@ export function createMcpDispatcher(
         const cfgHashlines = hashlinesOpt ?? (meta?.hashlines ?? getRuntimeDefaults()?.hashlines) === true;
         const decoded = buf.toString("utf8");
         const badge = formatBadge(meta);
-        const windowView = !outlineArg && !symbolArg && rangesArg === undefined;
-        const badgeLine = badge && !outlineArg && !symbolArg ? `[${badge}]\n` : "";
-        // Antigravity may expose only MCP text to the model. Pi's direct MCP tools likewise see only
-        // text, so its regular (window) reads carry the exact version for the next expectedVersion edit.
-        // Outline/symbol/ranges views are left alone: the Pi package's native bridge reuses
-        // `--client pi` for exactly those views and its own edit tool refuses expectedVersion.
-        const textOnlyClient = activeClient === "agy" || activeClient.startsWith("antigravity-") ||
-          (activeClient === "pi" && windowView);
-        const header = observed && textOnlyClient ? `${badgeLine}[expectedVersion=${observed.version}]\n` : badgeLine;
         const mixedNote = meta?.lineEnding === "MIXED"
           ? "\n[EOL: MIXED (CRLF+LF) — edits/writes refused until normalized via fix(action='normalize_eol')]"
           : "";
         const suffix = notesToSuffix(notes) + mixedNote;
-        const overheadBytes = Buffer.byteLength(header, "utf8") + Buffer.byteLength(suffix, "utf8");
-        const viewBudget = Math.max(512, perFileBudget - overheadBytes);
+        return {
+          ok: true,
+          data: { absPath, observed, meta, decoded, cfgHashlines, badge, suffix },
+        };
+      };
+
+      const computeReadHeader = (data: LoadedReadTarget, piDirect: boolean): string => {
+        const badgeLine = data.badge && !outlineArg && !symbolArg ? `[${data.badge}]\n` : "";
+        // Antigravity may expose only MCP text to the model. Pi direct MCP tools likewise see only
+        // text, so every Pi direct view carries [expectedVersion=...]. The Pi package's native
+        // bridge (`enpin-extension`) keeps its original behavior on outline/symbol/ranges.
+        const textOnlyClient = activeClient === "agy" || activeClient.startsWith("antigravity-") || piDirect;
+        return data.observed && textOnlyClient ? `${badgeLine}[expectedVersion=${data.observed.version}]\n` : badgeLine;
+      };
+
+      const formatReadTarget = (
+        data: LoadedReadTarget,
+        perFileBudget: number,
+        piDirect: boolean,
+        sectionPrefix = "",
+      ): ToolCallOutcome & { absPath?: string } => {
+        const header = computeReadHeader(data, piDirect);
+        const prefix = `${sectionPrefix}${header}`;
+        const prefixBytes = Buffer.byteLength(prefix, "utf8");
+        let effectiveSuffix = data.suffix;
+        let suffixBytes = Buffer.byteLength(effectiveSuffix, "utf8");
+        if (piDirect && prefixBytes + suffixBytes > perFileBudget) {
+          effectiveSuffix = "";
+          suffixBytes = 0;
+        }
+        const rawBodyBudget = perFileBudget - prefixBytes - suffixBytes;
+        const viewBudget = piDirect ? Math.max(256, rawBodyBudget) : Math.max(512, rawBodyBudget);
 
         let body: string;
         let truncated = false;
@@ -633,10 +770,10 @@ export function createMcpDispatcher(
         let symbolMeta: Record<string, unknown> | undefined;
         if (symbolArg) {
           viewKind = "symbol";
-          const view = extractSymbolView(decoded, absPath, symbolArg, {
-            hashlines: cfgHashlines,
+          const view = extractSymbolView(data.decoded, data.absPath, symbolArg, {
+            hashlines: data.cfgHashlines,
             maxBytes: viewBudget,
-            encodingLabel: badge,
+            encodingLabel: data.badge,
           });
           body = view.text;
           truncated = view.truncated;
@@ -649,60 +786,75 @@ export function createMcpDispatcher(
           };
         } else if (outlineArg) {
           viewKind = "outline";
-          const view = buildFileOutline(decoded, absPath, {
+          const view = buildFileOutline(data.decoded, data.absPath, {
             offset: offsetArg,
             limit: limitArg,
-            encodingLabel: badge,
+            encodingLabel: data.badge,
             maxBytes: viewBudget,
           });
           body = view.text;
           truncated = view.truncated;
         } else if (rangesArg !== undefined) {
           viewKind = "ranges";
-          const view = formatLineRanges(decoded, rangesArg, cfgHashlines, viewBudget);
+          const view = formatLineRanges(data.decoded, rangesArg, data.cfgHashlines, viewBudget);
           body = view.text;
           truncated = view.truncated;
         } else {
           const view = sliceLinesBounded(
-            decoded,
+            data.decoded,
             offsetArg ?? 1,
             limitArg ?? DEFAULT_READ_LIMIT,
-            cfgHashlines,
+            data.cfgHashlines,
             viewBudget,
           );
           body = view.text;
           truncated = view.truncated;
         }
+
+        if (piDirect) {
+          const fitted = fitPiBodyToBudget(body, Math.max(0, rawBodyBudget), viewKind, truncated, offsetArg ?? 1);
+          body = fitted.body;
+          truncated = fitted.truncated;
+        }
+
         return {
-          absPath,
-          text: `${header}${body}${suffix}`,
+          absPath: data.absPath,
+          text: `${prefix}${body}${effectiveSuffix}`,
           structuredContent: {
-            path: absPath,
+            path: data.absPath,
             view: viewKind,
             ...(symbolMeta ? symbolMeta : {}),
-            ...(observed
+            ...(data.observed
               ? {
-                  version: observed.version,
+                  version: data.observed.version,
                   readReceipt: {
-                    path: absPath,
-                    version: observed.version,
+                    path: data.absPath,
+                    version: data.observed.version,
                     ...(callerId?.trim() ? { callerId: callerId.trim() } : {}),
                   },
                 }
               : {}),
-            ...(meta
+            ...(data.meta
               ? {
-                  encoding: meta.encoding,
-                  bom: meta.bom,
-                  eol: meta.lineEnding,
-                  kind: meta.kind,
-                  bytesOnDisk: meta.bytesOnDisk,
+                  encoding: data.meta.encoding,
+                  bom: data.meta.bom,
+                  eol: data.meta.lineEnding,
+                  kind: data.meta.kind,
+                  bytesOnDisk: data.meta.bytesOnDisk,
                 }
               : {}),
             truncated,
           },
         };
       };
+
+      const readOne = async (targetPath: string, perFileBudget: number, piDirect: boolean): Promise<ToolCallOutcome & { absPath?: string }> => {
+        const loaded = await loadReadTarget(targetPath);
+        if (!loaded.ok) return loaded.outcome;
+        return formatReadTarget(loaded.data, perFileBudget, piDirect);
+      };
+
+      const piDirect = isPiDirect();
 
       if (rawPaths !== undefined) {
         if (rawPaths.length === 0 || rawPaths.length > MAX_BATCH_READ_PATHS) {
@@ -724,11 +876,113 @@ export function createMcpDispatcher(
           }
           batchPaths.push(item);
         }
+
+        if (piDirect) {
+          // Bound display labels only. Keep the original path for access and receipts.
+          const labels = batchPaths.map((p, i) => Buffer.byteLength(p, "utf8") > 512 ? `paths[${i}]` : p);
+          type PiBatchEntry =
+            | { requested: string; ok: true; data: LoadedReadTarget; minBytes: number }
+            | { requested: string; ok: false; outcome: ToolCallOutcome; minBytes: number };
+          const entries: PiBatchEntry[] = await Promise.all(
+            batchPaths.map(async (p, i) => {
+              try {
+                const loaded = await loadReadTarget(p);
+                if (!loaded.ok) {
+                  const errText = `=== ${labels[i]} [ERROR] ===\n${loaded.outcome.text}`;
+                  return { requested: p, ok: false as const, outcome: loaded.outcome, minBytes: Math.min(Buffer.byteLength(errText, "utf8"), 192) };
+                }
+                const header = computeReadHeader(loaded.data, true);
+                const prefixBytes = Buffer.byteLength(`=== ${labels[i]} ===\n${header}`, "utf8");
+                const suffixBytes = Buffer.byteLength(loaded.data.suffix, "utf8");
+                const minBody = loaded.data.decoded.length === 0 ? 0 : 64;
+                return { requested: p, ok: true as const, data: loaded.data, minBytes: prefixBytes + suffixBytes + minBody };
+              } catch (err) {
+                const fault = faultFromCaught(err);
+                recordFault(fault, "read");
+                const msg = err instanceof Error ? err.message : String(err);
+                const errText = `=== ${labels[i]} [ERROR] ===\n${msg}`;
+                return {
+                  requested: p,
+                  ok: false as const,
+                  outcome: {
+                    text: msg,
+                    isError: true,
+                    structuredContent: { path: p, error: toMcpErrorEnvelope(fault) },
+                  },
+                  minBytes: Math.min(Buffer.byteLength(errText, "utf8"), 192),
+                };
+              }
+            }),
+          );
+
+          const sections: string[] = [];
+          const files: Record<string, unknown>[] = [];
+          const readReceipts: Record<string, unknown>[] = [];
+          let errorCount = 0;
+          let batchTruncated = false;
+          let totalTextBytes = 0;
+
+          for (let i = 0; i < entries.length; i++) {
+            const entry = entries[i];
+            const sepBytes = sections.length > 0 ? 2 : 0;
+            let reservedAfter = 0;
+            for (let j = i + 1; j < entries.length; j++) {
+              reservedAfter += 2 + entries[j].minBytes;
+            }
+            const hardCap = Math.max(0, PI_OUTPUT_MAX_BYTES - totalTextBytes - sepBytes);
+            const maxForSection = Math.max(0, hardCap - reservedAfter);
+            const remainingFiles = entries.length - i;
+            const remainingPool = Math.max(0, hardCap - (remainingFiles - 1) * 2);
+            const fairShare = Math.floor(remainingPool / remainingFiles);
+            const sectionBudget = Math.min(
+              hardCap,
+              Math.max(Math.min(entry.minBytes, hardCap), Math.min(maxForSection, fairShare)),
+            );
+
+            if (!entry.ok) {
+              const rawSection = `=== ${labels[i]} [ERROR] ===\n${entry.outcome.text}`;
+              let sectionText = rawSection;
+              if (Buffer.byteLength(sectionText, "utf8") > sectionBudget) {
+                const clip = "\n[truncated]";
+                const allow = Math.max(0, sectionBudget - Buffer.byteLength(clip, "utf8"));
+                sectionText = Buffer.from(sectionText, "utf8").subarray(0, allow).toString("utf8").replace(/\ufffd+$/, "") +
+                  (allow > 0 ? clip : "");
+                if (Buffer.byteLength(sectionText, "utf8") > hardCap) {
+                  sectionText = Buffer.from(sectionText, "utf8").subarray(0, hardCap).toString("utf8").replace(/\ufffd+$/, "");
+                }
+                batchTruncated = true;
+              }
+              sections.push(sectionText);
+              totalTextBytes += sepBytes + Buffer.byteLength(sectionText, "utf8");
+              errorCount++;
+              const sc = entry.outcome.structuredContent ? { ...entry.outcome.structuredContent } : {};
+              files.push({ requested: entry.requested, ok: false, ...sc });
+              continue;
+            }
+
+            const formatted = formatReadTarget(entry.data, Math.min(sectionBudget, hardCap), true, `=== ${labels[i]} ===\n`);
+            const sc = formatted.structuredContent ? { ...formatted.structuredContent } : {};
+            if (sc.truncated === true) batchTruncated = true;
+            sections.push(formatted.text);
+            totalTextBytes += sepBytes + Buffer.byteLength(formatted.text, "utf8");
+            files.push({ requested: entry.requested, ok: true, ...sc });
+            if (sc.readReceipt && typeof sc.readReceipt === "object") {
+              readReceipts.push(sc.readReceipt as Record<string, unknown>);
+            }
+          }
+
+          return {
+            text: sections.join("\n\n"),
+            ...(errorCount === entries.length ? { isError: true } : {}),
+            structuredContent: { files, readReceipts, count: entries.length, errors: errorCount, truncated: batchTruncated },
+          };
+        }
+
         const perFileBudget = Math.max(1024, Math.floor((MAX_READ_BYTES - batchPaths.length * 120) / batchPaths.length));
         const outcomes = await Promise.all(
           batchPaths.map(async (p) => {
             try {
-              return { requested: p, outcome: await readOne(p, perFileBudget) };
+              return { requested: p, outcome: await readOne(p, perFileBudget, false) };
             } catch (err) {
               const fault = faultFromCaught(err);
               recordFault(fault, "read");
@@ -801,9 +1055,7 @@ export function createMcpDispatcher(
         };
       }
 
-      // Batches keep the shared 50 KiB budget; only Pi's regular single-file read is sized for its limit.
-      const piWindow = activeClient === "pi" && !outlineArg && !symbolArg && rangesArg === undefined;
-      const single = await readOne(pathArg!, piWindow ? PI_OUTPUT_MAX_BYTES : MAX_READ_BYTES);
+      const single = await readOne(pathArg!, piDirect ? PI_OUTPUT_MAX_BYTES : MAX_READ_BYTES, piDirect);
       return {
         text: single.text,
         ...(single.isError ? { isError: true } : {}),
@@ -826,9 +1078,12 @@ export function createMcpDispatcher(
       // Parent directory creation happens inside writeFileDetailed ONLY after expectedVersion + Gate 1/3 pass.
       const outcome = await writeFileDetailed(absPath, args.content, scope, expectedVersion, undefined, signal, undefined, callerId);
       const suffix = notesToSuffix(drainEncodingNotes(absPath));
+      const versionLine = isPiDirect() && outcome.verified === true && validEditVersion(outcome.version)
+        ? `\n[expectedVersion=${outcome.version}]`
+        : "";
       const summary = !outcome.applied && !outcome.changed
-        ? `No changes made to ${pathArg} (${outcome.bytesOnDisk}B, ${outcome.encoding}, ${outcome.eol})${suffix}`
-        : `Successfully wrote ${pathArg} (${outcome.bytesOnDisk}B, ${outcome.encoding}, ${outcome.eol})${suffix}`;
+        ? `No changes made to ${pathArg} (${outcome.bytesOnDisk}B, ${outcome.encoding}, ${outcome.eol})${suffix}${versionLine}`
+        : `Successfully wrote ${pathArg} (${outcome.bytesOnDisk}B, ${outcome.encoding}, ${outcome.eol})${suffix}${versionLine}`;
       return {
         text: summary,
         structuredContent: { ...outcome, path: absPath },
@@ -917,9 +1172,12 @@ export function createMcpDispatcher(
         }
         const outcome = await commitPlanLocked(prepared, scope, epoch, signal);
         const suffix = notesToSuffix(drainEncodingNotes(absPath));
+        const versionLine = isPiDirect() && outcome.verified === true && validEditVersion(outcome.version)
+          ? `\n[expectedVersion=${outcome.version}]`
+          : "";
         if (!prepared.plan.changed) {
           return {
-            text: `No changes made to ${pathArg}.${suffix}`,
+            text: `No changes made to ${pathArg}.${suffix}${versionLine}`,
             structuredContent: { ...outcome, path: absPath, mode, editCount: 0 },
           };
         }
@@ -933,8 +1191,24 @@ export function createMcpDispatcher(
             anchorBlock = `\nUpdated anchors${delta}:\n${upd.lines.join("\n")}${more}`;
           }
         }
+        let text = `Successfully edited ${pathArg} (${prepared.snapshot.encoding}).${diff ? `\n${diff}` : ""}${anchorBlock}${suffix}${versionLine}`;
+        if (isPiDirect() && Buffer.byteLength(text, "utf8") > PI_OUTPUT_MAX_BYTES) {
+          const head = `Successfully edited ${pathArg} (${prepared.snapshot.encoding}).${versionLine}${suffix}`;
+          const notice = `\n[diff omitted to stay within 20KB Pi output limit]`;
+          const budget = Math.max(0, PI_OUTPUT_MAX_BYTES - Buffer.byteLength(head + notice, "utf8"));
+          const extraLines = `${diff ? `\n${diff}` : ""}${anchorBlock}`.split("\n");
+          const kept: string[] = [];
+          let used = 0;
+          for (const line of extraLines) {
+            const b = Buffer.byteLength(line, "utf8") + (kept.length > 0 ? 1 : 0);
+            if (used + b > budget) break;
+            kept.push(line);
+            used += b;
+          }
+          text = kept.length > 0 ? `${head}\n${kept.join("\n")}${notice}` : `${head}${notice}`;
+        }
         return {
-          text: `Successfully edited ${pathArg} (${prepared.snapshot.encoding}).${diff ? `\n${diff}` : ""}${anchorBlock}${suffix}`,
+          text,
           structuredContent: { ...outcome, path: absPath, mode, editCount: prepared.plan.ranges.length },
         };
       }, { signal });
@@ -1215,9 +1489,11 @@ export function createMcpDispatcher(
       return null;
     }
     if (req.method === "initialize") {
-      if (!opts?.client) {
-        const clientInfo = req.params?.clientInfo as Record<string, unknown> | undefined;
-        activeClient = mapClientName(clientInfo?.name);
+      const clientInfo = req.params?.clientInfo as Record<string, unknown> | undefined;
+      const rawClientName = typeof clientInfo?.name === "string" ? clientInfo.name.trim() : "";
+      piBridge = rawClientName.toLowerCase() === "enpin-extension";
+      if (!explicitClient) {
+        activeClient = mapClientName(rawClientName);
       }
       const requested = typeof req.params?.protocolVersion === "string" ? req.params.protocolVersion : "2024-11-05";
       const protocolVersion = SUPPORTED_PROTOCOLS.has(requested) ? requested : "2024-11-05";
