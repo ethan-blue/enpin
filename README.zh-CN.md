@@ -7,7 +7,7 @@
 
 Enpin 提供独立的 MCP 服务和命令行工具，支持 UTF-8 与传统编码。Pi 扩展按需安装。
 
-从 [GitHub Releases](https://github.com/ethan-blue/enpin/releases) 下载 `enpin-0.3.2.tgz` 和 `SHA256SUMS`，核对校验和后运行 `npm install -g ./enpin-0.3.2.tgz`。如需从源码运行，请在仓库根目录执行以下命令。
+从 [GitHub Releases](https://github.com/ethan-blue/enpin/releases) 下载 `enpin-0.3.3.tgz` 和 `SHA256SUMS`，核对校验和后运行 `npm install -g ./enpin-0.3.3.tgz`。如需从源码运行，请在仓库根目录执行以下命令。
 
 ```sh
 npm ci

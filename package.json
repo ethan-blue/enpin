@@ -1,6 +1,6 @@
 {
   "name": "enpin",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "Enpin: encoding-aware file tools for UTF-8 and legacy encodings via MCP and Pi",
   "type": "module",
   "license": "MIT",
@@ -108,7 +108,8 @@
   "overrides": {
     "undici": "^8.12.3",
     "@earendil-works/pi-coding-agent@1.8.0": {
-      "minimatch": "11.0.10"
+      "minimatch": "11.0.10",
+      "semver": "7.8.6"
     }
   },
   "devDependencies": {

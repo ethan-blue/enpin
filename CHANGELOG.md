@@ -9,6 +9,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-20
+
+- `enpin doctor` detects four-tool Pi MCP direct setups, checks entrypoints and version guidance, and flags duplicate registrations.
+
 ## [0.3.2] - 2026-12-15
 
 - Pi direct batch reads, outlines, symbols and ranges respect the 20 KiB text budget. Verified writes expose the new version. Oversized lines produce an explicit notice.

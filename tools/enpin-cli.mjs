@@ -1084,7 +1084,7 @@ async function runDoctor(args, core) {
   const rg = await core.findRgAsync();
   const hints = core.detectProjectHints(found?.configDir ?? targetDir);
   const clients = core.inspectClients();
-  const hostRules = core.inspectHostRules();
+  const hostRules = core.inspectHostRules({ clients });
   const smoke = nativeBinPath ? core.verifyMcpSmoke(nativeBinPath, null) : core.verifyMcpSmoke(process.execPath, mcpEntryPath);
   const recorder = core.getIncidentRecorder("generic");
   if (!smoke.ok && smoke.failureStage) {

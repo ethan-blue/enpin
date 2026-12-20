@@ -3,7 +3,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { HOST_RULES_BLOCK, inspectClients, inspectHostRules, repairDegradedRegistrations, runSetup } from "../src/setup/adapters";
@@ -297,6 +297,92 @@ it("doctor --fix upgrades legacy managed rules in place while preserving custom 
   writeFileSync(claudeRules, "# Custom\n<!-- pi-charset:rules:end -->\n", "utf8");
   const malformedRepair = repairDegradedRegistrations({ homeDir: fakeHome, stateDir, mcpEntryPath: MCP_ENTRY });
   expect(malformedRepair.some((r) => r.id === "claude" && r.action === "failed")).toBe(true);
+});
+
+it("recognizes Pi direct independently of the extension and never rewrites its files", () => {
+  const dir = path.join(fakeHome, ".pi", "agent");
+  mkdirSync(dir, { recursive: true });
+  const mcp = path.join(dir, "mcp.json");
+  const settings = path.join(dir, "settings.json");
+  const rules = path.join(dir, "APPEND_SYSTEM.md");
+  const opts = { homeDir: fakeHome, skipCliProbe: true };
+  const inspect = () => inspectClients(opts).find(c => c.id === "pi")!;
+  const entry = { command: process.execPath, args: [MCP_ENTRY, "--client", "pi"], exposure: "direct",
+    toolExposure: { patch: "hidden", check: "hidden", fix: "hidden" } };
+  const configure = (changes: Record<string, unknown>) =>
+    writeFileSync(mcp, JSON.stringify({ mcpServers: { other: {}, enpin: { ...entry, ...changes } } }));
+  configure({});
+  expect(inspect()).toMatchObject({ status: "registered", configPath: mcp });
+  expect(inspectHostRules(opts).find(r => r.client === "pi")?.status).toBe("missing");
+  writeFileSync(rules, "Use mcp__enpin__read and pass expectedVersion.");
+  expect(inspectHostRules({ ...opts, clients: [inspect()] })).toEqual([
+    expect.objectContaining({ path: rules, status: "installed" }),
+  ]);
+  const exe = path.join(dir, "enpin-mcp-win32-x64.exe");
+  writeFileSync(exe, "");
+  configure({ command: exe, args: ["--client", "pi"] });
+  expect(inspect().status).toBe("registered");
+  // Debian names its interpreter `nodejs`; a PATH-resolved bare command must not be flagged as missing.
+  const nodejs = path.join(dir, process.platform === "win32" ? "nodejs.exe" : "nodejs");
+  writeFileSync(nodejs, "");
+  if (process.platform !== "win32") chmodSync(nodejs, 0o755);
+  const savedPath = process.env.PATH;
+  process.env.PATH = dir + path.delimiter + (savedPath ?? "");
+  try {
+    configure({ command: "nodejs", args: [MCP_ENTRY, "--client", "pi"] });
+    expect(inspect().status).toBe("registered");
+  } finally {
+    if (savedPath === undefined) delete process.env.PATH; else process.env.PATH = savedPath;
+  }
+  // Pi matches toolExposure keys exactly, then by `*` pattern, and defaults to codemode.
+  for (const good of [{ toolExposure: { "*": "direct", patch: "hidden" } }, { exposure: "codemode", toolExposure: { "*": "direct" } }]) {
+    configure(good);
+    expect(inspect().status).toBe("registered");
+  }
+  for (const bad of [{ enabled: false }, { exposure: "codemode" }, { toolExposure: { edit: "hidden" } },
+    { exposure: "codemode", toolExposure: { "re*": "direct" } }, { toolExposure: "direct" }, { args: null },
+    { type: "http" }, { command: "   " },
+    { command: exe + ".missing" }, { args: [MCP_ENTRY, "--client", "codex"] }, { args: [42] },
+    { args: [path.join(dir, "enpin-mcp.mjs")] }, { command: process.execPath, args: [] }]) {
+    configure(bad);
+    expect(inspect().status).toBe("degraded");
+  }
+  configure({});
+  writeFileSync(settings, JSON.stringify({ packages: ["npm:enpin"] }));
+  expect(inspect().detail).toMatch(/conflict/i);
+  const before = [mcp, settings, rules].map(p => readFileSync(p, "utf8"));
+  repairDegradedRegistrations({ homeDir: fakeHome, mcpEntryPath: MCP_ENTRY, stateDir });
+  expect([mcp, settings, rules].map(p => readFileSync(p, "utf8"))).toEqual(before);
+  writeFileSync(settings, "{");
+  expect(inspect().status).toBe("degraded");
+  writeFileSync(settings, "{}");
+  writeFileSync(mcp, "{");
+  expect(inspect().status).toBe("degraded");
+  writeFileSync(mcp, '{"mcpServers":{"other":{}}}');
+  expect(inspect().status).toBe("unregistered");
+});
+
+it("honors PI_CODING_AGENT_DIR for the real home while explicit or ENPIN homes stay isolated", () => {
+  const agentDir = path.join(fakeHome, "custom-agent");
+  mkdirSync(agentDir, { recursive: true });
+  writeFileSync(path.join(agentDir, "mcp.json"), JSON.stringify({ mcpServers: { enpin: {
+    command: process.execPath, args: [MCP_ENTRY, "--client", "pi"], exposure: "direct" } } }));
+  const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const savedEnpinHome = process.env.ENPIN_HOME;
+  try {
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    delete process.env.ENPIN_HOME;
+    const pi = (opts: Parameters<typeof inspectClients>[0]) => inspectClients(opts).find(c => c.id === "pi")!;
+    expect(pi({ skipCliProbe: true })).toMatchObject({ configPath: path.join(agentDir, "mcp.json"), status: "registered" });
+    expect(pi({ homeDir: fakeHome, skipCliProbe: true })).toMatchObject({
+      configPath: path.join(fakeHome, ".pi", "agent", "settings.json"), status: "not_installed" });
+    process.env.ENPIN_HOME = fakeHome;
+    expect(pi({ skipCliProbe: true })).toMatchObject({
+      configPath: path.join(fakeHome, ".pi", "agent", "settings.json"), status: "not_installed" });
+  } finally {
+    if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
+    if (savedEnpinHome === undefined) delete process.env.ENPIN_HOME; else process.env.ENPIN_HOME = savedEnpinHome;
+  }
 });
 
 it("reports conflict and removal guidance when both Pi packages exist, without false-flagging local enpin checkouts", () => {

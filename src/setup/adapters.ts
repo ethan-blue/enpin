@@ -914,8 +914,12 @@ function adapterPaths(home: string, explicitHome = false): Record<HostClientId, 
   const codexDir = !isolatedHome && process.env.CODEX_HOME && process.env.CODEX_HOME.trim()
     ? path.resolve(process.env.CODEX_HOME.trim())
     : path.join(home, ".codex");
+  // Pi reads settings.json, mcp.json and APPEND_SYSTEM.md from PI_CODING_AGENT_DIR (~/.pi/agent by default).
+  const piAgentDir = !isolatedHome && process.env.PI_CODING_AGENT_DIR && process.env.PI_CODING_AGENT_DIR.trim()
+    ? path.resolve(process.env.PI_CODING_AGENT_DIR.trim())
+    : null;
   return {
-    pi: { label: "Pi", configPath: path.join(home, ".pi", "agent", "settings.json"), dirHint: path.join(home, ".pi"), cliBin: "pi" },
+    pi: { label: "Pi", configPath: path.join(piAgentDir ?? path.join(home, ".pi", "agent"), "settings.json"), dirHint: piAgentDir ?? path.join(home, ".pi"), cliBin: "pi" },
     codex: { label: "Codex CLI/IDE", configPath: path.join(codexDir, "config.toml"), dirHint: codexDir, cliBin: "codex" },
     agy: { label: "Antigravity CLI", configPath: path.join(home, ".gemini", "config", "mcp_config.json"), dirHint: path.join(home, ".gemini"), cliBin: "agy" },
     claude: { label: "Claude Code", configPath: path.join(home, ".claude.json"), dirHint: path.join(home, ".claude"), cliBin: "claude" },
@@ -1288,15 +1292,30 @@ function rollbackHostRuleFile(target: ResolvedRuleTarget, backupRoot: string, dr
 }
 
 /** Inspect whether detected host clients have enpin routing rules installed (AGENTS.md / CLAUDE.md / GEMINI.md). */
-export function inspectHostRules(opts: { homeDir?: string; skipCliProbe?: boolean } = {}): HostRuleInspection[] {
+export function inspectHostRules(opts: { homeDir?: string; skipCliProbe?: boolean; clients?: readonly ClientInspection[] } = {}): HostRuleInspection[] {
   const explicitHome = Boolean(opts.homeDir);
   const home = defaultHome(opts.homeDir);
-  const clients = inspectClients({ homeDir: opts.homeDir, skipCliProbe: opts.skipCliProbe ?? explicitHome });
+  const clients = opts.clients ?? inspectClients({ homeDir: opts.homeDir, skipCliProbe: opts.skipCliProbe ?? explicitHome });
   const out: HostRuleInspection[] = [];
 
   for (const c of clients) {
     if (!c.detected) continue;
     if (c.id === "pi") {
+      if (c.status !== "registered") {
+        out.push({ client: "pi", path: c.configPath, status: "not_applicable", detail: c.detail });
+        continue;
+      }
+      if (path.basename(c.configPath) === "mcp.json") {
+        const rules = path.join(path.dirname(c.configPath), "APPEND_SYSTEM.md");
+        let installed = false;
+        try {
+          const content = fs.readFileSync(rules, "utf8");
+          installed = content.includes("mcp__enpin__read") && content.includes("expectedVersion");
+        } catch { /* Optional Pi guidance may be absent. */ }
+        out.push({ client: "pi", path: rules, status: installed ? "installed" : "missing",
+          detail: installed ? "Pi direct read and version guidance found" : "Add mcp__enpin__read and expectedVersion guidance to Pi APPEND_SYSTEM.md" });
+        continue;
+      }
       out.push({
         client: "pi",
         path: c.configPath,
@@ -1499,6 +1518,45 @@ export function verifyMcpSmoke(commandPath: string, mcpEntryPath?: string | null
   }
 }
 
+/** Mirror Pi's getMcpToolExposure: exact toolExposure key, then `*` patterns in insertion order, else server exposure (Pi defaults to codemode). */
+function piToolExposure(entry: JsonMcpRecord, tool: string): unknown {
+  const overrides = entry.toolExposure;
+  if (overrides && typeof overrides === "object" && !Array.isArray(overrides)) {
+    if (Object.hasOwn(overrides, tool)) return (overrides as Record<string, unknown>)[tool];
+    for (const [pattern, exposure] of Object.entries(overrides)) {
+      if (!pattern.includes("*")) continue;
+      const source = pattern.split("*").map((p) => p.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*");
+      if (new RegExp(`^${source}$`).test(tool)) return exposure;
+    }
+  }
+  return entry.exposure ?? "codemode";
+}
+
+function piMcpIssue(entry: JsonMcpRecord): string | undefined {
+  if (entry.enabled === false || entry.disabled === true) return "Pi Enpin MCP is disabled";
+  const { command, args = [] } = entry;
+  if (typeof command !== "string" || !command.trim() || !Array.isArray(args) || args.some(a => typeof a !== "string")
+      || (entry.type !== undefined && entry.type !== "stdio")) return "Invalid Pi Enpin stdio configuration";
+  const file = (p: string) => {
+    try { return fs.statSync(p).isFile(); } catch { return false; }
+  };
+  const base = path.basename(command);
+  const node = /^node(?:js)?(?:\.exe)?$/i.test(base);
+  const binary = path.isAbsolute(command) ? command : command === base ? probeBinary(command) : null;
+  const valid = node
+    ? !!args[0] && path.isAbsolute(args[0]) && /^enpin-mcp\.m?js$/i.test(path.basename(args[0])) && file(args[0])
+    : /^enpin-mcp(?:-[\w-]+)?(?:\.exe|\.cmd|\.bat)?$/i.test(base);
+  if (!valid || !binary || !file(binary)) return "Check the Pi Enpin MCP executable or script path";
+  const client = args.indexOf("--client");
+  if (client >= 0 && args[client + 1]?.toLowerCase() !== "pi") return "Use --client pi for Pi version receipts";
+  const overrides = entry.toolExposure;
+  if (overrides !== undefined && (!overrides || typeof overrides !== "object" || Array.isArray(overrides))) {
+    return "Invalid Pi Enpin toolExposure";
+  }
+  const missing = ["read", "edit", "grep", "write"].filter(name => piToolExposure(entry, name) !== "direct");
+  if (missing.length) return "Pi Enpin tools not exposed directly: " + missing.join(", ");
+}
+
 export function inspectClients(opts: { homeDir?: string; skipCliProbe?: boolean } = {}): ClientInspection[] {
   const explicitHome = Boolean(opts.homeDir);
   const home = defaultHome(opts.homeDir);
@@ -1518,10 +1576,13 @@ export function inspectClients(opts: { homeDir?: string; skipCliProbe?: boolean 
       }
       let hasExt = false;
       let hasLegacy = false;
+      let invalidSettings = false;
       if (fs.existsSync(info.configPath)) {
         try {
           const raw = fs.readFileSync(info.configPath, "utf8");
-          const settings = JSON.parse(raw);
+          const settings = JSON.parse(raw.replace(/^\uFEFF/, ""));
+          invalidSettings = !settings || typeof settings !== "object" || Array.isArray(settings)
+            || (settings.packages !== undefined && !Array.isArray(settings.packages));
           for (const pkg of Array.isArray(settings?.packages) ? settings.packages : []) {
             const src = typeof pkg === "string" ? pkg : pkg?.source;
             if (typeof src !== "string") continue;
@@ -1538,7 +1599,19 @@ export function inspectClients(opts: { homeDir?: string; skipCliProbe?: boolean 
             if (name === "enpin") hasExt = true;
             if (name === "pi-charset") hasLegacy = true;
           }
-        } catch { /* ignore */ }
+        } catch { invalidSettings = true; }
+      }
+      const mcpPath = path.join(path.dirname(info.configPath), "mcp.json");
+      const mcp = readJsonMcpEntry(mcpPath);
+      if (invalidSettings || mcp.parseError || mcp.malformedEntryError || mcp.entry) {
+        const issue = invalidSettings ? "Invalid Pi settings.json; check packages"
+          : mcp.parseError || mcp.malformedEntryError ? "Invalid Pi mcp.json or unsupported Enpin registration; check mcpServers"
+          : hasExt || hasLegacy ? "Conflicting Pi extension and MCP registrations; keep one Enpin integration"
+          : !Object.hasOwn(mcp.root!.mcpServers as object, "enpin") ? "Rename legacy Pi MCP server pi-charset to enpin"
+          : piMcpIssue(mcp.entry!);
+        out.push({ id, label: info.label, detected: true, cliPath, configPath: invalidSettings ? info.configPath : mcpPath,
+          status: issue ? "degraded" : "registered", detail: issue ?? "Pi Enpin MCP direct configured (read, edit, grep, write)" });
+        continue;
       }
       out.push({
         id,
@@ -1681,7 +1754,7 @@ export function runSetup(opts: SetupOptions = {}): {
       results.push({
         id,
         label: info.label,
-        configPath: info.configPath,
+        configPath: piInsp.configPath,
         action: "skipped",
         status: piInsp.status,
         detail: piInsp.detail,
