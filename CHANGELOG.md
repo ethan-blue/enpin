@@ -9,6 +9,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-12-21
+
+- Broadened npm keywords and rewrote the package description for search discoverability. Added generic encoding terms (`iconv`, `codepage`, `cjk`, `legacy-encoding`), language keywords (`japanese`, `korean`), and the `coding-agent` scenario keyword; dropped the bare `pi` keyword.
+
 ## [0.3.3] - 2026-12-20
 
 - `enpin doctor` detects four-tool Pi MCP direct setups, checks entrypoints and version guidance, and flags duplicate registrations.

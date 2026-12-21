@@ -8,6 +8,10 @@
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-12-21
+
+- 扩展 npm 关键词并重写包描述，提升搜索可发现性。新增通用编码词（`iconv`、`codepage`、`cjk`、`legacy-encoding`）、语言词（`japanese`、`korean`）与 `coding-agent` 场景词，移除裸 `pi` 关键词。
+
 ## [0.3.3] - 2026-12-20
 
 - `enpin doctor` 识别 Pi 的四工具 MCP 直连，检查入口和版本提示，并报告重复注册。

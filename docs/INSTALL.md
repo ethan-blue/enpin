@@ -8,7 +8,7 @@ Enpin provides a standalone MCP server and CLI for UTF-8 and legacy encodings. T
 
 ```sh
 # Download the release archive and check SHA256SUMS first.
-npm install -g ./enpin-0.3.3.tgz
+npm install -g ./enpin-0.3.4.tgz
 enpin-mcp --help
 ```
 
@@ -53,7 +53,7 @@ pi update --extensions
 pi install git:github.com/ethan-blue/enpin
 
 # Pin a specific release tag
-pi install git:github.com/ethan-blue/enpin@v0.3.3 -l
+pi install git:github.com/ethan-blue/enpin@v0.3.4 -l
 ```
 
 When installing from a `git:` source, Pi clones the repository under `.pi/git/github.com/ethan-blue/enpin` (or `~/.pi/agent/git/...`) and runs `npm install` automatically.

@@ -7,7 +7,7 @@
 
 Enpin provides a standalone MCP server and CLI for UTF-8 and legacy encodings. The Pi extension is optional.
 
-Download `enpin-0.3.3.tgz` and `SHA256SUMS` from [GitHub Releases](https://github.com/ethan-blue/enpin/releases). Verify the checksum and run `npm install -g ./enpin-0.3.3.tgz`. To run from source, use these commands at the repository root.
+Download `enpin-0.3.4.tgz` and `SHA256SUMS` from [GitHub Releases](https://github.com/ethan-blue/enpin/releases). Verify the checksum and run `npm install -g ./enpin-0.3.4.tgz`. To run from source, use these commands at the repository root.
 
 ```sh
 npm ci
