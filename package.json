@@ -1,7 +1,7 @@
 {
   "name": "enpin",
   "version": "0.3.3",
-  "description": "Enpin: encoding-aware file tools for UTF-8 and legacy encodings via MCP and Pi",
+  "description": "Encoding-aware file tools for coding agents: safely read, write, and convert UTF-8 and legacy encodings (GBK, Big5, Shift_JIS, EUC-KR, ISO-8859-1) via MCP",
   "type": "module",
   "license": "MIT",
   "author": "ethan-blue",
@@ -17,11 +17,14 @@
     "enpin",
     "mcp",
     "mcp-server",
-    "pi",
     "pi-package",
     "pi-extension",
     "charset",
     "encoding",
+    "encoding-conversion",
+    "file-encoding",
+    "legacy-encoding",
+    "codepage",
     "gb18030",
     "gbk",
     "big5",
@@ -29,9 +32,14 @@
     "shift-jis",
     "iso-8859-1",
     "utf-8",
+    "cjk",
     "chinese",
+    "japanese",
+    "korean",
+    "iconv",
     "crlf",
-    "line-endings"
+    "line-endings",
+    "coding-agent"
   ],
   "engines": {
     "node": ">=22.19.0"
