@@ -1,6 +1,6 @@
 {
   "name": "enpin",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "Encoding-aware file tools for coding agents: safely read, write, and convert UTF-8 and legacy encodings (GBK, Big5, Shift_JIS, EUC-KR, ISO-8859-1) via MCP",
   "type": "module",
   "license": "MIT",

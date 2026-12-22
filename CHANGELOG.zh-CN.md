@@ -8,6 +8,9 @@
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-12-22
+
+- 扩展 npm 关键词并重写包描述，提升搜索可发现性。新增通用编码词（`iconv`、`codepage`、`cjk`、`legacy-encoding`）、语言词（`japanese`、`korean`）与 `coding-agent` 场景词，移除裸 `pi` 关键词。
 - **编辑引擎与补丁解析**：收紧 TS Hashline 回显前缀剥离，避免误删合法的 `HH:MM|...` 内容；修复删除无末尾换行符最后一行时与相邻插入误报 `OVERLAPPING_EDITS`；`EditError.toFaultMetadata().applied` 改为按 `commitState` 准确派生；对齐 TS `edit`/`apply_patch` 的 `STALE_READ` 与 `STALE_VERSION` 区分、单文件多补丁报错携带路径、`HASH_MISMATCH` 严格限制在 4 KiB UTF-8 字节内，并支持解码 Git `core.quotePath=true` 的 C 转义非 ASCII 路径；对齐 Rust unified/Codex 补丁的整行匹配、纯插入定位、`*** End of File` 锚定、`@@ <header>` 消歧、严格 `*** End Patch`/`*** Add File` 校验、按 `@@` 声明行数消费、单次剥离 `a/`/`b/`、Hashline 重叠拒绝及 120 字符 `HASH_MISMATCH` 截断。
 - **搜索（`grep`）**：修复 Rust 正则 `{n,m}` 量词泄漏为必含字面量导致的漏检；对齐 Rust `CompiledGlob` 的 `!` 取反与含 `/` 根锚定规则；将 `>2 MiB` 大文件按路径顺序归并，消除 indexed 与 `bypassIndex` 在 `limit` 下的顺序分歧；修复 TS `filesOnly` 恰好等于 `limit` 时的误报截断并统一字节序路径排序。
 - **MCP 服务、守护进程与 N-API**：加固 Rust JSON-RPC 分帧（仅识别合法头前缀、严格校验 `Content-Length`、有界读行、显式返回 `-32600` 分帧错误、fast-meta 前置重复 ID 检查、支持整型浮点参数，以及写后不确定状态回报 `applied: true`）；对齐 Antigravity/客户端名称匹配与 Node 通知/错误标签行为；补齐 Unix 守护进程 socket 排他锁、`setsid()` 与子进程回收、Windows 管道关闭限时取消、事件客户端归因及 N-API 空指针/整型安全校验。
@@ -18,10 +21,6 @@
 - **读取视图（`outline`/`symbol`）**：将完整多语言 TS 符号扫描器移植至 Rust（`enpin-core::read_view`），支持 Python docstring、Rust 嵌套注释与原始字符串、JS/TS 类方法与私有方法、C 函数指针 `typedef`、Unicode 标识符与单行压缩文件有界提示，并在双端加入线性正则扫描预算与 `open_braces` 门控消除 O(n²) 退化。
 - **ShellGuard**：补齐复合命令、`cd` 目录折叠、heredoc 管道、`>|`/`&>`、PowerShell、运行器包装与换行续行绕过，同时消除对 `perl -M`/`-F`、`ruby -r`、`Bun.file().text()`、Python 标准输出/内存流与只读 `iconv -l`/`iconv ... | grep` 的误杀。
 - **文档与 Schema**：同步中英文 `CONFIG-GUIDE`、`COMPATIBILITY`、`MCP-AND-MULTI-AGENT`、`README` 与 `schema/enpin.schema.json`，补全所有配置项、环境变量、UTF-8 原生扩展名零配置继承、`shellGuard` 边界及 Pi 直连 MCP `exposure`/`toolExposure` 配置说明。
-
-## [0.3.4] - 2026-12-21
-
-- 扩展 npm 关键词并重写包描述，提升搜索可发现性。新增通用编码词（`iconv`、`codepage`、`cjk`、`legacy-encoding`）、语言词（`japanese`、`korean`）与 `coding-agent` 场景词，移除裸 `pi` 关键词。
 
 ## [0.3.3] - 2026-12-20
 

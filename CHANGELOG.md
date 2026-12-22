@@ -9,6 +9,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-12-22
+
+- Broadened npm keywords and rewrote the package description for search discoverability. Added generic encoding terms (`iconv`, `codepage`, `cjk`, `legacy-encoding`), language keywords (`japanese`, `korean`), and the `coding-agent` scenario keyword; dropped the bare `pi` keyword.
 - **Edit engine & patch parser**: tightened TS Hashline echoed-prefix stripping so legitimate `HH:MM|...` lines are never mangled; fixed false `OVERLAPPING_EDITS` when deleting an unterminated last line alongside an insertion; derived `EditError.toFaultMetadata().applied` from `commitState`; aligned `STALE_READ` vs `STALE_VERSION` on TS `edit`/`apply_patch`, added failing file path for single-file multi-patch failures, strictly capped `HASH_MISMATCH` summaries to 4 KiB UTF-8 bytes, and decoded Git `core.quotePath=true` C-quoted non-ASCII diff paths; aligned Rust unified/Codex patch parsing with whole-line hunk matching, positioned pure insertions, `*** End of File` anchoring, `@@ <header>` disambiguation, strict `*** End Patch`/`*** Add File` handling, declared `@@` counts, single-pass `a/`/`b/` stripping, Hashline overlap rejection, and 120-character `HASH_MISMATCH` excerpts.
 - **Search (`grep`)**: fixed Rust regex `{n,m}` quantifier literals leaking into required prefilter needles; aligned Rust `CompiledGlob` with ripgrep `!` negation and root-anchored `/` globs; merged `>2 MiB` large files in path order so indexed and `bypassIndex` scans agree under `limit`; fixed TS `filesOnly` exact-limit truncation notice and aligned non-paged sorting with byte-order path comparison.
 - **MCP server, daemon & N-API**: hardened Rust JSON-RPC framing (header-prefix detection, strict `Content-Length`, bounded line reads, explicit `-32600` framing errors, duplicate-ID checks before fast-meta methods, integral-float numeric arguments, and `applied: true` on uncertain post-write errors); aligned Antigravity/client matching and Node notification/error-tag handling; added Unix daemon socket lockfile + `setsid()` + child reaper, bounded Windows pipe-drop cancellation, canonical incident client attribution, and N-API null/integer safety checks.
@@ -19,10 +22,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Read views (`outline`/`symbol`)**: ported the full multi-language TS symbol scanner to Rust (`enpin-core::read_view`) with Python docstring tracking, nested Rust comments/raw strings, JS/TS class methods and private fields, C function-pointer typedefs, Unicode identifiers, bounded minified single-line notices, and linear-time regex-scan budget & `open_braces` gating across both engines.
 - **ShellGuard**: closed compound-command, `cd`-folding, heredoc-pipeline, `>|`/`&>`, PowerShell, runner-wrapper, and line-continuation bypasses while eliminating false positives on `perl -M`/`-F`, `ruby -r`, `Bun.file().text()`, Python stdout/BytesIO writes, and read-only `iconv -l`/`iconv ... | grep`.
 - **Documentation & schema**: synchronized English and Simplified Chinese `CONFIG-GUIDE`, `COMPATIBILITY`, `MCP-AND-MULTI-AGENT`, `README`, and `schema/enpin.schema.json` covering all config keys, environment variables, UTF-8-native zero-config inheritance, `shellGuard` scope, and Pi direct MCP `exposure`/`toolExposure` configuration.
-
-## [0.3.4] - 2026-12-21
-
-- Broadened npm keywords and rewrote the package description for search discoverability. Added generic encoding terms (`iconv`, `codepage`, `cjk`, `legacy-encoding`), language keywords (`japanese`, `korean`), and the `coding-agent` scenario keyword; dropped the bare `pi` keyword.
 
 ## [0.3.3] - 2026-12-20
 

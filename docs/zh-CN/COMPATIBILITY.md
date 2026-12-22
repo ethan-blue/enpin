@@ -51,7 +51,7 @@ Pi 默认以 `codemode` 方式暴露 MCP 服务器工具；只有解析结果为
 
 CI（`.github/workflows/ci.yml`）在 `ubuntu-latest` 与 `windows-latest` 上以 Node 22 与 24 运行 `npm run build`、`check:release`、`typecheck` 与全量测试，宿主为锁文件中的 `1.8.0`（`PI_HOST_VERSION` 默认 `1.8.0`）；另有 Node 24 的 job 安装宿主 `0.84.0`（Ubuntu）、`1.4.0`（Ubuntu 与 Windows）与 `1.7.0`（Ubuntu 与 Windows），并将 `PI_HOST_VERSION` 固定为对应版本。
 
-本版本（v0.3.3）在本机的验证（Windows 11 / Node 24.18.0，锁文件宿主 `1.8.0`，`PI_HOST_VERSION=1.8.0`）：`npm run build` PASS、`npm run typecheck` PASS、全量测试 78 个文件通过、9 个文件跳过，共 775 项通过、51 项跳过，`check-release` PASS。首次在高并行负载下运行时 `test/review-setup.test.ts` 的一个用例触发了 5 秒超时；该用例单独运行（6/6）及重跑均通过。
+本版本（v0.3.4）在本机的验证（Windows 11 / Node 24.18.0，锁文件宿主 `1.8.0`，`PI_HOST_VERSION=1.8.0`，`ENPIN_REQUIRE_RUST=1`）：`cargo test --release --workspace` 246 项通过、0 项失败，`npm run build` PASS、`npm run typecheck` PASS、全量 Vitest 85 个文件通过、5 个文件跳过，共 1,000 项通过、2 项预期失败、14 项跳过，`check-release` PASS。
 
 v0.1.x 阶段的历史实测记录（用例数反映当时的测试规模）：
 
