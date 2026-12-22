@@ -48,6 +48,21 @@ npx enpin mcp-config --client claude
 
 Pi 向模型展示的文本上限为 20 KiB，批量读取共享这一额度。路径超过 512 个 UTF-8 字节时，标题用 `paths[i]` 标识请求中的文件，序号从零开始。普通读取按 `offset` 提示翻页。大纲、符号或多区间内容被截断时，请改用更小的行窗口。单行过长时，可用 `grep` 定位相关文本。以上行为仅适用于 MCP 直连，Pi 内置扩展保持原有行为。
 
+Pi 默认以 `codemode` 模式暴露 MCP 服务工具。要让四个文件工具以 `mcp__enpin__read`、`mcp__enpin__edit`、`mcp__enpin__grep`、`mcp__enpin__write` 直接暴露、不经 codemode 包装，`~/.pi/agent/mcp.json` 中的 `enpin` 条目必须把 `read`、`edit`、`grep`、`write` 解析为 `"direct"`：可设置服务级 `"exposure": "direct"`，或通过以精确工具名或 `*` 模式为键的 `"toolExposure"` 对象设置（Pi 先匹配精确键，再按插入顺序匹配模式，然后回退到 `exposure`，最后回退到 `codemode`）。`toolExposure` 必须是对象；`"toolExposure": "direct"` 这样的裸字符串无效。`npx enpin setup` 不会替 Pi 写入该文件；条目修正前，`npx enpin doctor` 会报 `Pi Enpin tools not exposed directly: ...`。
+
+```jsonc
+{
+  "mcpServers": {
+    "enpin": {
+      "command": "/absolute/path/to/node",
+      "args": ["/absolute/path/to/node_modules/enpin/tools/enpin-mcp.mjs", "--client", "pi"],
+      "exposure": "direct",
+      "toolExposure": { "patch": "hidden", "check": "hidden", "fix": "hidden" } // 可选：仅保留四个文件工具对模型可见
+    }
+  }
+}
+```
+
 ### 分享本地故障报告
 
 先在本地看过 `feedback preview <fingerprint>`，再打开[不带报告内容的 GitHub 新建问题页](https://github.com/ethan-blue/enpin/issues/new)，仅粘贴你愿意分享的文字。预览不会提交内容。
@@ -97,7 +112,7 @@ claude mcp add enpin -- npx -y -p enpin enpin-mcp
 | `write` | 经三道写安全门（写前 NUL 拦截、Gate 2 先于 `autoCommit`）、可选请求级 `expectedVersion`、Windows 原子重试替换与撤销日志写盘，返回结构化状态（`applied`/`verified`/`committed`/`undoId`/`version`/`encoding`/`eol`/`bytesOnDisk`） |
 | `edit` | 精确编辑，支持 `edits`（搜索替换）、`hashlines`、`patch` 与 `wholeFile`，支持请求级 `expectedVersion` 并回传新锚点与结构化状态，具体字段以服务声明为准：支持时可用 `dryRun` 和 `expectedPlanVersion` |
 | `patch` | 多文件预检与有序加锁补丁（对应 `apply_patch`，支持 Codex `*** Begin Patch` / Aider / unified diff），Move 删源前复核防丢外部修改，支持整批撤销 |
-| `grep` | 多编码 ripgrep（`UTF-8`、`GB18030`、`GBK`、`Big5`、`Shift_JIS`、`EUC-KR`、`EUC-JP`、`UTF-16`），支持 `filesOnly` 与 `hashlines`，显式传播正则/执行失败（不再伪装成无命中） |
+| `grep` | 多编码 ripgrep（`UTF-8`、`GB18030`、`GBK`、`Big5`、`Shift_JIS`、`EUC-KR`、`EUC-JP`、`UTF-16`），支持 `filesOnly` 与 `hashlines`，显式传播正则/执行失败（`isError: true`，不再伪装成无命中） |
 | `check` | 只读诊断：传 `path` 输出完整规则决策链；不传 `path` 执行工作区体检 |
 | `fix` | 受控维护：`normalize_eol`、`auto_fix_eol`、`convert` 与 `undo`（`dryRun: true` 严格零副作用预览），彻底避免 AI 动用 PowerShell/Python 绕过 |
 

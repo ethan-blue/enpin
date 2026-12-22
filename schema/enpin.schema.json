@@ -11,7 +11,12 @@
       "type": "string",
       "description": "Optional JSON Schema reference for editor validation and autocomplete."
     },
-    "durability": { "type": "string", "enum": ["strict", "write-through"], "default": "strict" },
+    "durability": {
+      "type": "string",
+      "enum": ["strict", "write-through"],
+      "default": "strict",
+      "description": "Durability of the staged temp file before the atomic rename: \"strict\" syncs it to storage first (default; also the effective tier when unset unless ENPIN_DURABILITY selects a write-through alias); \"write-through\" skips that sync for throughput. Aliases fsync/sync_all and write_through/normal/balanced are accepted. Enforced by the Rust core (enpin-napi, native enpin-mcp, shared daemon); the TypeScript fallback writer always syncs."
+    },
     "sourceEncoding": {
       "type": "string",
       "description": "Default source encoding for this directory tree (e.g. GBK, GB18030, UTF-8, Big5, Shift_JIS, EUC-KR, EUC-JP, UTF-16LE)."
@@ -59,7 +64,7 @@
         { "type": "string" }
       ],
       "default": false,
-      "description": "Stream-transcode bash/powershell output to UTF-8: false, true/\"auto\", or an explicit encoding name."
+      "description": "Stream-transcode bash/powershell output to UTF-8: false (also \"off\"), true/\"auto\" (also \"on\"), or an explicit encoding name."
     },
     "bashFileDump": {
       "type": "boolean",
@@ -86,7 +91,7 @@
       "type": "string",
       "enum": ["auto", "en", "zh-CN"],
       "default": "auto",
-      "description": "Diagnostic and command message language (auto, en, or zh-CN)."
+      "description": "Diagnostic and command message language: \"en\", \"zh-CN\", or \"auto\" (resolve ENPIN_LOCALE/PI_CHARSET_LOCALE, then default to zh-CN). Leaving the key unset behaves like \"auto\"."
     },
     "newFileLineEnding": {
       "type": "string",
@@ -101,7 +106,7 @@
         "additionalProperties": false,
         "required": ["pattern"],
         "properties": {
-          "durability": { "type": "string", "enum": ["strict", "write-through"] },
+          "durability": { "type": "string", "enum": ["strict", "write-through"], "description": "Per-override durability tier; falls back to the root \"durability\" when unset." },
           "pattern": { "type": "string", "description": "Glob pattern relative to config directory (e.g. docs/**, *.properties)." },
           "encoding": { "type": "string", "description": "Override read/default encoding for matching paths." },
           "writeEncoding": { "type": "string", "description": "Override write encoding for matching paths." },

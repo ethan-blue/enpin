@@ -78,7 +78,7 @@ The session journal records verified `write`, `edit`, and `apply_patch` operatio
 
 `enpin` works out-of-the-box without requiring a `.enpin.json` file:
 - **Existing Files**: Automatically read in their byte-classified encoding (`GBK`, `GB18030`, `Big5`, `UTF-16`, `UTF-8`) and written back preserving their original encoding, line endings (`CRLF` or `LF`), and BOM.
-- **New & Pure-ASCII Files**: When no `.enpin.json` is present, `enpin` inspects sibling files in the same directory (matching extension group first, e.g. `.c`/`.h`) and inherits the dominant encoding and line-ending style (defaulting to `UTF-8` when siblings are UTF-8 or ASCII).
+- **New & Pure-ASCII Files**: When no `.enpin.json` is present, `enpin` inspects sibling files in the same directory (matching extension group first, e.g. `.c`/`.h`) and inherits the dominant encoding and line-ending style (defaulting to `UTF-8` when siblings are UTF-8 or ASCII). UTF-8-native extensions (such as `.md`, `.json`, `.yaml`, `.toml`, `.ts`, `.rs`, and `.go`) skip sibling inference and default to `UTF-8` directly rather than inheriting a legacy encoding from unrelated siblings; see the [Configuration Guide](./docs/CONFIG-GUIDE.md).
 - **Multi-Encoding Search (`grep`)**: The first ripgrep pass searches UTF-8 and detects UTF-16 by BOM. Regex patterns and non-ASCII literals also run a GB18030 pass in zero-config mode, or the configured candidate passes when `.enpin.json` is present. Matches are verified against each file's classified encoding and deduplicated by `file:line`. A hit on a pure-ASCII line is exact in every encoding, so it is shown without reading the file — including in text whose encoding cannot be determined.
 
 ## Quick Start
@@ -174,7 +174,7 @@ npx enpin hints                              # Show .editorconfig / .gitattribut
 |---|---|---|
 | `read`, `write`, `edit`, `grep` tools | Yes | Works out-of-the-box in zero-config adaptive mode; customizable via optional `.enpin.json` |
 | `bash`, `powershell` stdout/stderr | Optional | Disabled by default; enable via `transcodeBash: "auto"` |
-| Shell output redirection (`echo >`, `Set-Content`) | No | Bypasses file tools; use `write` or `edit` instead |
+| Shell file writes (`echo >`, `Set-Content`, `iconv`, `sed -i`) | Blocked in Pi | Raw shell writes bypass the file tools and their gates if they execute. `shellGuard` hooks Pi's `tool_call` event and blocks them before execution by default (`"shellGuard": "block"` when `.enpin.json` applies; automatic in zero-config directories inferred as non-UTF-8), pointing you back to `write` or `edit`. Read-only commands (builds, tests, `git`, `sed` without `-i`, `Get-Content`, log or `/dev/null` redirects) and redirects whose targets all resolve to plain UTF-8 are allowed |
 | CLI startup `@file` arguments | No | Read by the host before extensions load |
 
 Atomic replacement avoids partially written files, but it is not a cross-process transaction or lock. Avoid editing the same file concurrently with external tools. Writes to symbolic links and to files with more than one hard link are rejected, because a replacement would silently break the link; edit the target directly or remove the extra link first. Existing permission modes are retained, but ownership, ACLs, extended attributes, and crash durability are not guaranteed by this replacement scheme.

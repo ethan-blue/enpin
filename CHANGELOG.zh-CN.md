@@ -14,6 +14,9 @@
 - **存储、锁与撤销**：修复 TS `edit`/`apply_patch` 跟随叶子符号链接的问题，与 `write` 拒绝策略保持一致；对齐 Node 与 Rust 无 passwd 容器的锁目录回退（`uid:<uid>`）；新增 Windows 崩溃写进程 `WAIT_ABANDONED` 互斥锁残留清理；补齐 macOS/Unix 创建提交防覆盖（`renamex_np`/`hard_link`）、Rust 随机暂存后缀与基线保护写入的 `STALE_READ` 错误码一致。
 - **CLI、配置与安装适配器**：对非 UTF-8/UTF-16 宿主规则与 Codex TOML 文件 fail-closed 拒绝修改，回滚改为原字节二进制写回；识别 Codex TOML 点号键与 Pi JSONC 注释；统一剥离 `.enpin.json` 前导 UTF-8 BOM；加固畸形 `overrides` 与工作区 `enpin check` 策略校验；`check --staged` 跳过 submodule 与符号链接；通过 Git 展开 `core.hooksPath` 中的 `~`；修复 `INVALID_CONFIG`/`READ_FAILED` 文本输出打印 `undefined`。
 - **属性测试**：新增 TS 与 Rust 种子确定性属性测试套件，覆盖分类器、编解码、二进制守卫、换行符、Gate 1 与流式转码器。
+- **读取视图（`outline`/`symbol`）**：将完整多语言 TS 符号扫描器移植至 Rust（`enpin-core::read_view`），支持 Python docstring、Rust 嵌套注释与原始字符串、JS/TS 类方法与私有方法、C 函数指针 `typedef`、Unicode 标识符与单行压缩文件有界提示，并在双端加入线性正则扫描预算与 `open_braces` 门控消除 O(n²) 退化。
+- **ShellGuard**：补齐复合命令、`cd` 目录折叠、heredoc 管道、`>|`/`&>`、PowerShell、运行器包装与换行续行绕过，同时消除对 `perl -M`/`-F`、`ruby -r`、`Bun.file().text()`、Python 标准输出/内存流与只读 `iconv -l`/`iconv ... | grep` 的误杀。
+- **文档与 Schema**：同步中英文 `CONFIG-GUIDE`、`COMPATIBILITY`、`MCP-AND-MULTI-AGENT`、`README` 与 `schema/enpin.schema.json`，补全所有配置项、环境变量、UTF-8 原生扩展名零配置继承、`shellGuard` 边界及 Pi 直连 MCP `exposure`/`toolExposure` 配置说明。
 
 ## [0.3.4] - 2026-12-21
 

@@ -362,6 +362,15 @@ fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
+/// Notice replacing a line too wide for `max_bytes`; quotes the raw line size and the full budget (TS parity).
+fn first_line_exceeds_notice(ln: usize, line_bytes: usize, max_bytes: usize) -> String {
+    format!(
+        "[Line {ln} is {}, exceeds {} limit. Use grep or inspect smaller slices.]",
+        format_pi_size(line_bytes),
+        format_pi_size(max_bytes)
+    )
+}
+
 /// Bounded 1-based line window reader enforcing a strict UTF-8 byte ceiling on every line.
 pub fn slice_lines_bounded(
     text: &str,
@@ -408,10 +417,12 @@ pub fn slice_lines_bounded(
         let extra = formatted.len() + if emitted > 0 { 1 } else { 0 };
         if out.len() + extra > budget {
             if emitted == 0 {
-                let prefix = truncate_utf8_prefix(&formatted, budget.saturating_sub(4));
-                out.push_str(prefix);
-                out.push('…');
-                emitted = 1;
+                // A line that cannot fit whole is reported, never emitted as a partial prefix (TS `sliceLinesBounded`).
+                return ViewResult {
+                    text: first_line_exceeds_notice(ln, lines[idx].len(), max_bytes),
+                    total_lines,
+                    truncated: true,
+                };
             }
             truncated = true;
             break;
@@ -535,149 +546,69 @@ enum LangFamily {
     Go,
     Java,
     Md,
+    Shell,
+    Cmake,
+    Ruby,
+    Lua,
+    Elixir,
+    Sql,
+    Schema,
+    Css,
+    Config,
     Other,
 }
 
-fn detect_lang(file_path: &Path) -> LangFamily {
+struct LangInfo {
+    family: LangFamily,
+    /// Headers (`.h`/`.hpp`/`.hh`/`.hxx`) and `.d.ts` files also declare symbols with a trailing `;`.
+    is_header: bool,
+    /// `.vue`/`.svelte` single-file components expose `<template>`/`<script>`/`<style>` blocks.
+    is_markup_script: bool,
+}
+
+fn detect_lang(file_path: &Path) -> LangInfo {
+    let base = file_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
     let ext = file_path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    match ext.as_str() {
-        "c" | "h" | "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "ino" => LangFamily::C,
-        "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts" => LangFamily::Js,
-        "py" | "pyi" => LangFamily::Py,
-        "rs" => LangFamily::Rust,
-        "go" => LangFamily::Go,
-        "java" | "kt" | "cs" => LangFamily::Java,
-        "md" | "mdx" => LangFamily::Md,
-        _ => LangFamily::Other,
+    let family = match base.as_str() {
+        "cmakelists.txt" => LangFamily::Cmake,
+        "makefile" | "gnumakefile" => LangFamily::Shell,
+        _ => match ext.as_str() {
+            "c" | "h" | "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "ino" | "s" | "asm" => LangFamily::C,
+            "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts" | "vue" | "svelte" => LangFamily::Js,
+            "py" | "pyi" => LangFamily::Py,
+            "rs" => LangFamily::Rust,
+            "go" => LangFamily::Go,
+            "java" | "kt" | "kts" | "cs" | "scala" | "swift" | "php" | "dart" => LangFamily::Java,
+            "md" | "mdx" | "markdown" | "rst" => LangFamily::Md,
+            "cmake" => LangFamily::Cmake,
+            "sh" | "bash" | "zsh" | "ps1" | "psm1" | "bat" | "cmd" | "mk" => LangFamily::Shell,
+            "rb" | "rake" => LangFamily::Ruby,
+            "lua" => LangFamily::Lua,
+            "ex" | "exs" => LangFamily::Elixir,
+            "sql" => LangFamily::Sql,
+            "proto" | "graphql" | "gql" => LangFamily::Schema,
+            "css" | "scss" | "sass" | "less" => LangFamily::Css,
+            "json" | "jsonc" | "yaml" | "yml" | "toml" | "ini" | "cfg" | "conf" | "properties" => LangFamily::Config,
+            _ => LangFamily::Other,
+        },
+    };
+    LangInfo {
+        family,
+        is_header: matches!(ext.as_str(), "h" | "hpp" | "hh" | "hxx") || base.ends_with(".d.ts"),
+        is_markup_script: matches!(ext.as_str(), "vue" | "svelte"),
     }
 }
 
 fn is_ident_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
-}
-
-fn extract_c_symbol_name(trimmed: &str) -> Option<String> {
-    if let Some(rest) = trimmed.strip_prefix("#define") {
-        let rest = rest.trim_start();
-        let name: String = rest
-            .bytes()
-            .take_while(|&b| is_ident_char(b))
-            .map(|b| b as char)
-            .collect();
-        return if name.is_empty() { None } else { Some(name) };
-    }
-    // struct / enum / union / typedef
-    for kw in ["struct ", "enum ", "union "] {
-        if let Some(pos) = trimmed.find(kw) {
-            let after = trimmed[pos + kw.len()..].trim_start();
-            let name: String = after
-                .bytes()
-                .take_while(|&b| is_ident_char(b))
-                .map(|b| b as char)
-                .collect();
-            if !name.is_empty() && name != "{" {
-                return Some(name);
-            }
-        }
-    }
-    // Function definition/declaration: identifier immediately before '('
-    if let Some(paren) = trimmed.find('(') {
-        let before = trimmed[..paren].trim_end();
-        let rev: String = before
-            .bytes()
-            .rev()
-            .take_while(|&b| is_ident_char(b))
-            .map(|b| b as char)
-            .collect();
-        let name: String = rev.chars().rev().collect();
-        if !name.is_empty()
-            && !matches!(
-                name.as_str(),
-                "if" | "for" | "while" | "switch" | "catch" | "return" | "sizeof" | "else" | "do"
-            )
-        {
-            return Some(name);
-        }
-    }
-    None
-}
-
-fn extract_generic_symbol_name(trimmed: &str, lang: LangFamily) -> Option<String> {
-    match lang {
-        LangFamily::C => extract_c_symbol_name(trimmed),
-        LangFamily::Rust => {
-            for kw in ["fn ", "struct ", "enum ", "trait ", "type ", "mod ", "const "] {
-                if let Some(pos) = trimmed.find(kw) {
-                    let after = trimmed[pos + kw.len()..].trim_start();
-                    let name: String = after
-                        .bytes()
-                        .take_while(|&b| is_ident_char(b))
-                        .map(|b| b as char)
-                        .collect();
-                    if !name.is_empty() {
-                        return Some(name);
-                    }
-                }
-            }
-            None
-        }
-        LangFamily::Py => {
-            for kw in ["def ", "class ", "async def "] {
-                if let Some(rest) = trimmed.strip_prefix(kw) {
-                    let name: String = rest
-                        .trim_start()
-                        .bytes()
-                        .take_while(|&b| is_ident_char(b))
-                        .map(|b| b as char)
-                        .collect();
-                    if !name.is_empty() {
-                        return Some(name);
-                    }
-                }
-            }
-            None
-        }
-        LangFamily::Js | LangFamily::Go | LangFamily::Java | LangFamily::Other => {
-            for kw in ["function ", "class ", "interface ", "type ", "func ", "const ", "let "] {
-                if let Some(pos) = trimmed.find(kw) {
-                    let after = trimmed[pos + kw.len()..].trim_start();
-                    let name: String = after
-                        .bytes()
-                        .take_while(|&b| is_ident_char(b))
-                        .map(|b| b as char)
-                        .collect();
-                    if !name.is_empty() {
-                        return Some(name);
-                    }
-                }
-            }
-            extract_c_symbol_name(trimmed)
-        }
-        LangFamily::Md => {
-            if trimmed.starts_with('#') {
-                Some(trimmed.trim_start_matches('#').trim().to_string())
-            } else {
-                None
-            }
-        }
-    }
-}
-
-/// Match declaration prefixes only. A callback passed to a call does not name the result.
-fn js_alias_or_arrow(line: &str) -> bool {
-    static DECL: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    DECL.get_or_init(|| {
-        regex::Regex::new(concat!(
-            r"^(?:export\s+)?(?:declare\s+)?(?:",
-            r"type\s+[A-Za-z_$][\w$]*(?:<[^>]+>)?\s*=",
-            r"|const\s+[A-Za-z_$][\w$]*(?:\s*:\s*[^=]+)?\s*=\s*(?:async\s*)?",
-            r"(?:<[^>]+>\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*(?::[^=;]+)?=>)",
-        )).expect("valid JS declaration pattern")
-    }).is_match(line)
 }
 
 /// JS-only regex-literal gate (port of the Node scanner's `canStartJsRegex`): a `/` starts
@@ -731,7 +662,1205 @@ fn skip_js_regex_literal(bytes: &[u8], start_slash: usize) -> usize {
     start_slash
 }
 
-/// Fast comment/string/brace-aware structural symbol extractor shared by `outline`, `read_symbol`, and the hot Symbol Index.
+/// Compiles one declaration regex per process. Every pattern is a literal, so a failure is a build-time bug.
+macro_rules! decl_regex {
+    ($($(#[$meta:meta])* fn $name:ident = $pattern:expr;)*) => {
+        $(
+            $(#[$meta])*
+            fn $name() -> &'static regex::Regex {
+                static CELL: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+                CELL.get_or_init(|| regex::Regex::new(&$pattern).expect("static declaration regex is valid"))
+            }
+        )*
+    };
+}
+
+/// ECMAScript identifier: Unicode ID_Start/ID_Continue plus `$` and ZWNJ/ZWJ (mirrors `src/read-view.ts`).
+macro_rules! js_ident {
+    () => {
+        r"[\p{ID_Start}$_][\p{ID_Continue}$\u{200C}\u{200D}]*"
+    };
+}
+
+/// Method names may additionally start with `#` (private class members).
+macro_rules! js_method_ident {
+    () => {
+        r"[#\p{ID_Start}$_][\p{ID_Continue}$\u{200C}\u{200D}]*"
+    };
+}
+
+decl_regex! {
+    /// Control-flow keywords that open blocks but never name a symbol.
+    fn control_kw_re = r"^(?:if|for|while|switch|else|return|case|goto|do|sizeof|catch|throw|delete|new|typeof|await|yield|assert|elif|except|try|finally|with|match)\b";
+    /// C/C++ declarations complete on one line: `#define`, `typedef`, storage-class/`struct` headers, `ret name(...)`.
+    fn c_single_decl_re = r"^(?:#\s*define\s+[A-Za-z_][0-9A-Za-z_]*|typedef\s|(?:static|inline|extern|const|volatile|unsigned|signed|struct|enum|union|class|namespace)\b[^;]{1,120}(?:\([^;]*\)\s*(?:\{|const\b|$)|\{)|template\s*<[^>]{1,120}>|[A-Za-z_][0-9A-Za-z_]*(?:\s*\*+)?\s+[A-Za-z_~][0-9A-Za-z_]*(?:::[A-Za-z_~][0-9A-Za-z_]*)?\s*\([^;]*\)\s*(?:\{|$))";
+    /// `static int foo(`: return type, whitespace, then the function name directly before `(`.
+    fn c_qualified_sig_start_re = r"^(?:(?:static|inline|extern|virtual|explicit|constexpr|consteval|friend|const|volatile|unsigned|signed|struct|enum|union)\s+)*[A-Za-z_][0-9A-Za-z_]*(?:::[A-Za-z_][0-9A-Za-z_]*)*(?:<[^>\n]{1,60}>)?(?:\s*[*&]+)?\s+[A-Za-z_~][0-9A-Za-z_]*(?:::[A-Za-z_~][0-9A-Za-z_]*)?\s*\(";
+    /// `foo(` or `~Foo(` at line start: constructor, destructor, or second line of a two-line return type.
+    fn c_ctor_dtor_start_re = r"^(?:(?:virtual|explicit|inline|constexpr)\s+)*~?[A-Za-z_][0-9A-Za-z_]*(?:::[A-Za-z_~][0-9A-Za-z_]*)?\s*\(";
+    /// A bare (qualified) return type such as `static inline void` on the line before a function name.
+    fn c_return_type_only_re = r"^(?:(?:static|inline|extern|virtual|constexpr|const|volatile|unsigned|signed|struct|enum|union)\s+)*[A-Za-z_][0-9A-Za-z_]*(?:::[A-Za-z_][0-9A-Za-z_]*)*(?:\s*[*&]+)?$";
+    /// Indented C++ `class`/`struct`/`enum`/`namespace` header inside an enclosing type body.
+    fn c_indented_type_re = r"^(?:  |\t)(?:virtual\s+|static\s+|inline\s+|explicit\s+|const\s+)*(?:class|struct|enum|namespace)\b";
+    /// C++ type header whose `{` opens a scope where indented method declarations are symbols.
+    fn c_type_scope_re = r"^(?:template\s*<[^>]{1,120}>\s*)?(?:(?:virtual|static|inline|explicit|const|export)\s+)*(?:class|struct|namespace)\b";
+    /// Unqualified `name(args) {` call-shaped line inside a type scope.
+    fn c_plain_call_re = r"^[A-Za-z_][0-9A-Za-z_]*\s*\([^)]*\)\s*\{";
+    fn c_storage_class_re = r"^(?:virtual|static|inline|explicit|constexpr|friend)\b";
+    /// `} name_t;`: the closing line of an anonymous `typedef struct {` supplies the typedef name.
+    fn c_closing_typedef_name_re = r"^\}\s*([A-Za-z_][0-9A-Za-z_]*)\s*;";
+    /// Tail tokens that continue a declaration onto the next line (Allman brace, `const`, `-> T`).
+    fn allman_tail_re = r"^(?:const|noexcept|override|final|throws\b|where\b|:\s*\S|->\s*\S)";
+    fn c_qualified_tail_re = r"^(?:const|override|final|noexcept)";
+    fn c_ternary_call_re = r"^:\s*[A-Za-z_$][0-9A-Za-z_$]*\s*\(";
+    fn js_decl_re = concat!(
+        r"^ {0,4}(?:export\s+(?:default\s+)?)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:function\b|class\b|interface\b|type\s+",
+        js_ident!(),
+        r"(?:<[^>\n]{1,60}>)?\s*=|enum\b|namespace\b|const\s+",
+        js_ident!(),
+        r"\s*=\s*(?:async\s*)?(?:\([^)]*\)|",
+        js_ident!(),
+        r")\s*=>|const\s+",
+        js_ident!(),
+        r"\s*=\s*(?:async\s+)?function\b)"
+    );
+    /// `const name = async (`: an arrow function whose parameter list may span lines.
+    fn js_arrow_start_re = concat!(
+        r"^ {0,4}(?:export\s+)?const\s+",
+        js_ident!(),
+        r"(?:\s*:\s*[^=\n]{1,80})?\s*=\s*(?:async\s+)?(?:<[^>\n]{1,60}>)?\s*\("
+    );
+    /// Indented class/object method: `  async execute(`, `  static create(`, `  get value(`.
+    fn js_method_start_re = concat!(
+        r"^(?: {2,8}|\t{1,3})(?:(?:public|private|protected|static|readonly|override|abstract|async|get|set)\s+)*\*?",
+        js_method_ident!(),
+        r"(?:<[^>\n]{1,60}>)?\s*\("
+    );
+    fn vue_block_re = r"(?i)^<(?:template|script|style)(?:\s|>)";
+    fn py_decl_re = r"^\s*(?:async\s+def|def|class)\s+[A-Za-z_][0-9A-Za-z_]*";
+    fn java_type_re = r"^\s*(?:(?:public|private|protected|internal|static|final|abstract|synchronized|override|open|sealed|data|value|inline|virtual|async|partial|readonly|extern|unsafe|fileprivate|mutating|nonmutating)\s+)*(?:class|interface|enum|record|struct|object|trait|protocol|extension|actor|namespace|delegate|fun|func|function|def)\b";
+    /// Modifier-led method header: `  public static List<String> loadAll(`.
+    fn java_method_start_re = r"^\s*(?:(?:public|private|protected|internal|static|final|abstract|synchronized|override|open|sealed|suspend|inline|virtual|async|native|default|fileprivate)\s+)+[^(;={]{1,100}\s+[A-Za-z_][0-9A-Za-z_]*(?:<[^>\n]{1,60}>)?\s*\(";
+    fn java_throws_tail_re = r"^(?:throws|where)\b";
+    fn go_decl_re = r"^(?:func\s+|type\s+[A-Za-z_][0-9A-Za-z_]*\b|package\s+)";
+    /// Anchored Rust item header: optional visibility and qualifiers, then one item keyword.
+    /// Anchored Rust item header: optional visibility and qualifiers, then one item keyword (`macro_rules!`
+    /// ends in `!`, so the boundary is a non-identifier character rather than `\b`).
+    fn rust_decl_re = r#"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:default\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern\s+(?:"[^"]*"\s+)?)?(?:fn|struct|enum|trait|impl|mod|type|macro_rules!|static)(?:[^0-9A-Za-z_]|$)"#;
+    fn md_decl_re = r"^#{1,6}\s+\S";
+    fn generic_decl_re = r"^(?:export\s+)?(?:async\s+)?(?:function|class|def|func|fn|struct|interface|type)\s+[0-9A-Za-z_]+";
+    /// ECMAScript identifier at the start of a string (the same class as `JS_IDENT` in `src/read-view.ts`).
+    fn js_ident_re = js_ident!();
+    /// Identifier without `$` at the start of a string; Unicode-aware like the ECMAScript class.
+    fn word_ident_re = r"[\p{ID_Start}_][\p{ID_Continue}\u{200C}\u{200D}]*";
+    /// Identifier ending a string (the method name before `(`); a JS `#` is not part of the name.
+    fn js_ident_at_end_re = r"[\p{ID_Start}$_][\p{ID_Continue}$\u{200C}\u{200D}]*$";
+    fn word_ident_at_end_re = r"[\p{ID_Start}_][\p{ID_Continue}\u{200C}\u{200D}]*$";
+    /// Shell functions, `name() {` definitions, and make-style `target:` labels (never `:=`).
+    fn shell_decl_re = r"^(?:function\s+[A-Za-z_][0-9A-Za-z_]*|[A-Za-z_][0-9A-Za-z_]*\s*\(\s*\)\s*\{?|[A-Za-z0-9_./-]+:(?:[^=]|$))";
+    fn cmake_decl_re = r"(?i)^(?:project|add_executable|add_library|function|macro|set_target_properties)\s*\(";
+    fn ruby_decl_re = r"^\s*(?:module|class|def)\s+[A-Za-z_][0-9A-Za-z_]*";
+    fn lua_decl_re = r"^\s*(?:local\s+)?function\s+[A-Za-z_][0-9A-Za-z_.:]*";
+    fn elixir_decl_re = r"^\s*(?:defmodule|defprotocol|defimpl|defmacro|defmacrop|defstruct|defp|def)\s+[A-Za-z_][0-9A-Za-z_]*";
+    fn sql_decl_re = r"(?i)^\s*create\s+(?:or\s+replace\s+)?(?:temp(?:orary)?\s+)?(?:unique\s+)?(?:materialized\s+)?(?:table|view|index|function|procedure|trigger|type|schema)\b";
+    fn schema_decl_re = r"^\s*(?:message|service|rpc|enum|oneof|type|interface|input|union|scalar|query|mutation|subscription|extend\s+type)\s+[A-Za-z_][0-9A-Za-z_]*";
+    fn css_decl_re = r"^(?:@(?:media|keyframes|mixin|layer|supports|font-face)\b|[.#A-Za-z_*:\[][^{;]{0,100}\{\s*$)";
+    fn config_decl_re = r#"^(?:\[[^\]\n]{1,120}\]|"[^"\n]{1,100}"\s*:|  "[^"\n]{1,100}"\s*:|[^\s":#;][^:\n]{0,80}\s*:(?:\s|$))"#;
+    /// `key:` of a config entry (optionally quoted) or the `[section]` name.
+    fn config_key_re = r#"^\[([^\]]{1,120})\]|^\s*"?([^"\s:]{1,100})"?\s*:"#;
+    /// Object created by `CREATE [OR REPLACE] ... <kind> name`.
+    fn sql_object_name_re = r#"(?i)^\s*create\s+(?:or\s+replace\s+)?(?:temp(?:orary)?\s+)?(?:unique\s+)?(?:materialized\s+)?(?:table|view|index|function|procedure|trigger|type|schema)\s+(?:if\s+not\s+exists\s+)?[`"]?([A-Za-z_][0-9A-Za-z_.$]*)"#;
+}
+
+/// Leading `(...)` group of `s` including both delimiters; `s` itself when it does not start with `(`.
+fn skip_paren_group(s: &str) -> &str {
+    if !s.starts_with('(') {
+        return s;
+    }
+    let mut depth = 0i32;
+    for (i, c) in s.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &s[i + 1..];
+                }
+            }
+            _ => {}
+        }
+    }
+    s
+}
+
+/// Leading `<...>` group of `s` including both delimiters; `s` itself when it does not start with `<`.
+fn skip_angle_group(s: &str) -> &str {
+    if !s.starts_with('<') {
+        return s;
+    }
+    let mut depth = 0i32;
+    for (i, c) in s.char_indices() {
+        match c {
+            '<' => depth += 1,
+            '>' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &s[i + 1..];
+                }
+            }
+            _ => {}
+        }
+    }
+    s
+}
+
+/// `s` with a trailing `// comment` removed and trailing whitespace trimmed.
+fn strip_line_comment(s: &str) -> &str {
+    let cut = s.find("//").unwrap_or(s.len());
+    s[..cut].trim_end()
+}
+
+/// Length in UTF-16 code units, matching the TypeScript reference's `string.length` checks.
+fn utf16_len(s: &str) -> usize {
+    s.chars().map(char::len_utf16).sum()
+}
+
+/// Longest prefix of `s` fitting `max_units` UTF-16 code units without splitting a scalar.
+fn truncate_utf16_prefix(s: &str, max_units: usize) -> &str {
+    let mut units = 0usize;
+    for (i, c) in s.char_indices() {
+        units += c.len_utf16();
+        if units > max_units {
+            return &s[..i];
+        }
+    }
+    s
+}
+
+/// `s` with `word` and the following whitespace removed when `s` starts with that whole word.
+fn strip_word<'a>(s: &'a str, word: &str) -> Option<&'a str> {
+    let rest = s.strip_prefix(word)?;
+    if rest.as_bytes().first().is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_') {
+        return None;
+    }
+    Some(rest.trim_start())
+}
+
+/// Byte offset of the first whole-word occurrence of `word` in `s`.
+fn find_word(s: &str, word: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    s.match_indices(word).find_map(|(pos, _)| {
+        let before_ok = pos == 0 || !is_ident(bytes[pos - 1]);
+        let after_ok = bytes.get(pos + word.len()).is_none_or(|b| !is_ident(*b));
+        (before_ok && after_ok).then_some(pos)
+    })
+}
+
+/// Leading identifier of `s` (`$` allowed only when `dollar`); empty when `s` does not start with one.
+/// Uses the same Unicode `ID_Start`/`ID_Continue` classes as the declaration regexes, so combining
+/// marks and non-ASCII names extract exactly as they match.
+fn leading_ident(s: &str, dollar: bool) -> &str {
+    let re = if dollar { js_ident_re() } else { word_ident_re() };
+    re.find(s).filter(|m| m.start() == 0).map_or("", |m| m.as_str())
+}
+
+/// Leading run of ECMAScript identifier characters.
+fn js_ident(s: &str) -> &str {
+    leading_ident(s, true)
+}
+
+/// `s` without a trailing balanced `<...>` group (generic parameters such as `compute<T>`).
+fn strip_trailing_angle_group(s: &str) -> &str {
+    if !s.ends_with('>') {
+        return s;
+    }
+    let mut depth = 0i32;
+    for (i, c) in s.char_indices().rev() {
+        match c {
+            '>' => depth += 1,
+            '<' => {
+                depth -= 1;
+                if depth == 0 {
+                    return s[..i].trim_end();
+                }
+            }
+            _ => {}
+        }
+    }
+    s
+}
+
+/// Identifier immediately before the first `(` of `s` (whitespace, a leading `~`, generic parameters,
+/// and a JS `#` excluded).
+fn ident_before_paren(s: &str, js: bool) -> Option<String> {
+    let paren = s.find('(')?;
+    let before = strip_trailing_angle_group(s[..paren].trim_end());
+    let re = if js { js_ident_at_end_re() } else { word_ident_at_end_re() };
+    named(re.find(before).map_or("", |m| m.as_str()))
+}
+
+fn named(name: &str) -> Option<String> {
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// Reserved words that may precede `(` but never name a symbol.
+const JS_RESERVED: [&str; 23] = [
+    "function", "class", "return", "if", "for", "while", "switch", "catch", "typeof", "new", "delete", "void", "do",
+    "else", "in", "of", "instanceof", "await", "yield", "case", "throw", "with", "default",
+];
+
+/// JS/TS: `function`/`class`/`type` names, else `const name =`, else the method name before `(`.
+fn js_name(trimmed: &str) -> Option<String> {
+    const KEYWORDS: [&str; 6] = ["function", "class", "interface", "enum", "namespace", "type"];
+    let keyword = KEYWORDS
+        .iter()
+        .filter_map(|kw| find_word(trimmed, kw).map(|pos| (kw, pos)))
+        .min_by_key(|(_, pos)| *pos);
+    // `const name = function g() {}` binds `name`; the named function expression is not the outer symbol.
+    if let Some(const_pos) = find_word(trimmed, "const").filter(|p| keyword.is_none_or(|(_, k)| *p < k)) {
+        if let Some(name) = named(js_ident(trimmed[const_pos + 5..].trim_start())) {
+            return Some(name);
+        }
+    }
+    if let Some((kw, pos)) = keyword {
+        let after = trimmed[pos + kw.len()..].trim_start();
+        let after = if *kw == "function" { after.trim_start_matches('*').trim_start() } else { after };
+        if let Some(name) = named(js_ident(after)) {
+            return Some(name);
+        }
+    }
+    let name = ident_before_paren(trimmed, true)?;
+    (!JS_RESERVED.contains(&name.as_str())).then_some(name)
+}
+
+/// Rust: the item name; `impl` resolves to the self type (after ` for ` when present).
+fn rust_name(trimmed: &str) -> Option<String> {
+    let mut rest = trimmed;
+    loop {
+        rest = rest.trim_start();
+        if let Some(after) = strip_word(rest, "pub") {
+            rest = skip_paren_group(after);
+        } else if let Some(after) = strip_word(rest, "default") {
+            rest = after;
+        } else if let Some(after) = strip_word(rest, "extern") {
+            let after = after.trim_start();
+            rest = match after.find('"').and_then(|q| after[q + 1..].find('"').map(|e| q + 1 + e + 1)) {
+                Some(end) => &after[end..],
+                None => after,
+            };
+        } else if let Some(after) = strip_word(rest, "async") {
+            rest = after;
+        } else if let Some(after) = strip_word(rest, "unsafe") {
+            rest = after;
+        } else if let Some(after) = strip_word(rest, "const") {
+            // `const fn`/`const impl` are qualifiers; `const NAME: T = ...` is the item itself.
+            let next = leading_ident(after.trim_start(), false);
+            if matches!(next, "fn" | "impl" | "extern" | "unsafe" | "async") {
+                rest = after;
+                continue;
+            }
+            break;
+        } else {
+            break;
+        }
+    }
+    for kw in ["fn", "struct", "enum", "trait", "mod", "type", "static", "const"] {
+        if let Some(after) = strip_word(rest, kw) {
+            return named(leading_ident(after.trim_start(), false));
+        }
+    }
+    if let Some(after) = strip_word(rest, "macro_rules") {
+        return named(leading_ident(after.trim_start().trim_start_matches('!').trim_start(), false));
+    }
+    if let Some(after) = strip_word(rest, "impl") {
+        return rust_impl_self_type(after);
+    }
+    None
+}
+
+/// Self type of an `impl` header: `impl<T> Display for Vec<T>` -> `Vec`, `impl Motor` -> `Motor`.
+fn rust_impl_self_type(after_impl: &str) -> Option<String> {
+    let head_end = after_impl.find(['{', ';']).unwrap_or(after_impl.len());
+    let head = after_impl[..head_end].trim_end();
+    let head = match head.rfind(" for ") {
+        Some(pos) => &head[pos + 5..],
+        None => head,
+    }
+    .trim();
+    let head = skip_angle_group(head);
+    let head = head.trim_start_matches(|c: char| c == '&' || c == '*' || c == '(' || c.is_whitespace());
+    let end = head
+        .find(['<', '>', ')', ','])
+        .unwrap_or_else(|| head.find(char::is_whitespace).unwrap_or(head.len()));
+    named(head[..end].trim_end().rsplit("::").next().unwrap_or(""))
+}
+
+/// C/C++: `#define NAME`, typedef declarator (`typedef int (*cb)(int)` -> `cb`), type header, or `name(`.
+fn c_name(trimmed: &str) -> Option<String> {
+    if let Some(after_hash) = trimmed.strip_prefix('#') {
+        return strip_word(after_hash.trim_start(), "define").and_then(|rest| named(leading_ident(rest, false)));
+    }
+    if let Some(after) = strip_word(trimmed, "typedef") {
+        if let Some(statement) = trimmed.strip_suffix(';') {
+            // Complete typedef: the declarator inside `(*name)` for function pointers, else the last identifier.
+            if let Some(paren) = after.find('(') {
+                let inner = after[paren + 1..].trim_start().trim_start_matches('*').trim_start();
+                if let Some(name) = named(leading_ident(inner, false)) {
+                    return Some(name);
+                }
+            }
+            let last = statement
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .rfind(|t| !t.is_empty() && !t.as_bytes()[0].is_ascii_digit())?;
+            return named(last);
+        }
+        // Incomplete multi-line typedef: `typedef struct tag` is addressed by its tag, while
+        // `typedef struct {` takes its name from the closing `} name;` line.
+        for kw in ["struct", "enum", "union"] {
+            if let Some(pos) = find_word(after, kw) {
+                let mut rest = after[pos + kw.len()..].trim_start();
+                for inner in ["class", "struct"] {
+                    if let Some(next) = strip_word(rest, inner) {
+                        rest = next;
+                    }
+                }
+                if let Some(name) = named(leading_ident(rest, false)) {
+                    return Some(name);
+                }
+            }
+        }
+        return None;
+    }
+    for kw in ["struct", "enum", "union", "class", "namespace"] {
+        if let Some(pos) = find_word(trimmed, kw) {
+            let mut after = trimmed[pos + kw.len()..].trim_start();
+            // `enum class Color` / `enum struct Color`.
+            for inner in ["class", "struct"] {
+                if let Some(next) = strip_word(after, inner) {
+                    after = next;
+                }
+            }
+            if let Some(name) = named(leading_ident(after, false)) {
+                return Some(name);
+            }
+        }
+    }
+    ident_before_paren(trimmed, false)
+}
+
+fn go_name(trimmed: &str) -> Option<String> {
+    if let Some(after) = strip_word(trimmed, "func") {
+        if after.starts_with('(') {
+            // Method with receiver: `func (r *Recv) name(`.
+            return ident_before_paren(skip_paren_group(after).trim_start(), false);
+        }
+        return named(leading_ident(after, false));
+    }
+    for kw in ["type", "package"] {
+        if let Some(after) = strip_word(trimmed, kw) {
+            return named(leading_ident(after, false));
+        }
+    }
+    None
+}
+
+fn java_name(trimmed: &str) -> Option<String> {
+    const TYPE_KEYWORDS: [&str; 15] = [
+        "class", "interface", "enum", "record", "struct", "object", "trait", "protocol", "extension", "actor", "namespace",
+        "delegate", "fun", "func", "function",
+    ];
+    if let Some((pos, kw)) = TYPE_KEYWORDS.iter().filter_map(|kw| find_word(trimmed, kw).map(|pos| (pos, *kw))).min_by_key(|(pos, _)| *pos) {
+        return named(leading_ident(trimmed[pos + kw.len()..].trim_start(), false));
+    }
+    if let Some(after) = strip_word(trimmed, "def") {
+        return named(leading_ident(after, false));
+    }
+    ident_before_paren(trimmed, false)
+}
+
+fn py_name(trimmed: &str) -> Option<String> {
+    let rest = strip_word(trimmed, "async").unwrap_or(trimmed);
+    for kw in ["def", "class"] {
+        if let Some(after) = strip_word(rest, kw) {
+            return named(leading_ident(after, false));
+        }
+    }
+    None
+}
+
+/// Identifier following the first whole-word keyword of `keywords` in `s`.
+fn keyword_name(s: &str, keywords: &[&str]) -> Option<String> {
+    let (pos, kw) = keywords
+        .iter()
+        .filter_map(|kw| find_word(s, kw).map(|pos| (pos, *kw)))
+        .min_by_key(|(pos, _)| *pos)?;
+    named(leading_ident(s[pos + kw.len()..].trim_start(), false))
+}
+
+/// Shell: `function name`, `name() {`, or a make-style `target:` label.
+fn shell_name(trimmed: &str) -> Option<String> {
+    if let Some(after) = strip_word(trimmed, "function") {
+        return named(leading_ident(after, false));
+    }
+    if let Some(name) = ident_before_paren(trimmed, false) {
+        return Some(name);
+    }
+    let colon = trimmed.find(':')?;
+    named(trimmed[..colon].trim_end())
+}
+
+/// Lua: `function M.init(` resolves to the final dotted segment.
+fn lua_name(trimmed: &str) -> Option<String> {
+    let rest = strip_word(trimmed, "local").unwrap_or(trimmed);
+    let after = strip_word(rest, "function")?;
+    let name: String = after
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':'))
+        .collect();
+    named(name.rsplit(['.', ':']).next().unwrap_or(&name))
+}
+
+fn css_selector_name(trimmed: &str) -> Option<String> {
+    named(trimmed.trim_end_matches(|c: char| c == '{' || c.is_whitespace()))
+}
+
+fn extract_symbol_name(lang: LangFamily, trimmed: &str) -> Option<String> {
+    match lang {
+        LangFamily::C => c_name(trimmed),
+        LangFamily::Js => js_name(trimmed),
+        LangFamily::Py => py_name(trimmed),
+        LangFamily::Rust => rust_name(trimmed),
+        LangFamily::Go => go_name(trimmed),
+        LangFamily::Java => java_name(trimmed),
+        LangFamily::Md => named(trimmed.trim_start_matches('#').trim()),
+        LangFamily::Shell => shell_name(trimmed),
+        LangFamily::Cmake => ident_before_paren(trimmed, false),
+        LangFamily::Ruby => keyword_name(trimmed, &["module", "class", "def"]),
+        LangFamily::Lua => lua_name(trimmed),
+        LangFamily::Elixir => keyword_name(
+            trimmed,
+            &["defmodule", "defprotocol", "defimpl", "defmacro", "defmacrop", "defstruct", "defp", "def"],
+        ),
+        LangFamily::Sql => sql_object_name_re().captures(trimmed).and_then(|c| c.get(1)).map(|m| m.as_str().to_string()),
+        LangFamily::Schema => keyword_name(
+            trimmed,
+            &["message", "service", "rpc", "enum", "oneof", "type", "interface", "input", "union", "scalar", "query", "mutation", "subscription"],
+        ),
+        LangFamily::Css => css_selector_name(trimmed),
+        LangFamily::Config => config_key_re()
+            .captures(trimmed)
+            .and_then(|c| c.get(1).or_else(|| c.get(2)))
+            .map(|m| m.as_str().to_string()),
+        LangFamily::Other => keyword_name(trimmed, &["function", "class", "def", "func", "fn", "struct", "interface", "type"])
+            .or_else(|| named(trimmed.trim_start_matches('#').trim())),
+    }
+}
+
+/// End index (at the closing `'`) of a Rust char literal starting at `start`; lifetimes return `None`.
+fn rust_char_literal_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start + 1;
+    match bytes.get(i) {
+        Some(b'\\') => {
+            i += 1;
+            while i < bytes.len() && i <= start + 10 {
+                if bytes[i] == b'\'' {
+                    return Some(i);
+                }
+                i += 1;
+            }
+            None
+        }
+        Some(&lead) => {
+            // The input is valid UTF-8, so the lead byte fixes the scalar length.
+            let len = if lead < 0x80 {
+                1
+            } else if lead >> 5 == 0b110 {
+                2
+            } else if lead >> 4 == 0b1110 {
+                3
+            } else {
+                4
+            };
+            i += len;
+            (bytes.get(i) == Some(&b'\'')).then_some(i)
+        }
+        None => None,
+    }
+}
+
+/// Per-file C-style scanner state: comments, braces, multi-line strings, macro continuations, type scopes.
+#[derive(Default)]
+struct CStyleState {
+    /// Block-comment nesting depth; Rust nests `/* /* */ */`, other languages do not.
+    comment_depth: usize,
+    brace_depth: i32,
+    /// Closing delimiter of the active multi-line string (backtick, `"""`, Rust raw, C++ raw, C# verbatim).
+    multiline_close: Option<Vec<u8>>,
+    /// The active multi-line string interprets `\` escapes (JS templates, Java text blocks).
+    multiline_escape: bool,
+    /// The active multi-line string escapes `"` as `""` (C# verbatim strings).
+    multiline_double_quote_escape: bool,
+    /// Scanning continuation lines of a backslash-continued C/C++ preprocessor directive.
+    in_macro_continuation: bool,
+    /// Brace depths where JS `${...}` interpolations opened, so the matching `}` resumes the template.
+    template_braces: Vec<i32>,
+    /// Brace depths (inside the opening `{`) of active C++ `class`/`struct`/`namespace` bodies.
+    type_scope_depths: Vec<i32>,
+    /// A C++ type header was seen and its `{` has not opened yet (Allman style).
+    pending_type_scope: bool,
+}
+
+struct CStyleScan {
+    /// The line began inside a comment, multi-line string, or macro continuation.
+    started_in_block: bool,
+    /// The line holds code outside comments and strings.
+    has_code: bool,
+    brace_before: i32,
+    in_type_scope: bool,
+}
+
+/// Advance comment, multi-line string, and brace/type-scope state across one line in O(line) time
+/// (port of `scanCStyleLine`).
+fn scan_c_style_line(body: &[u8], trimmed: &str, state: &mut CStyleState, lang: LangFamily) -> CStyleScan {
+    let started_in_block = state.comment_depth > 0 || state.multiline_close.is_some() || state.in_macro_continuation;
+    let brace_before = state.brace_depth;
+    let in_type_scope = state.type_scope_depths.last().is_some_and(|&d| d == brace_before);
+    let nested_comments = lang == LangFamily::Rust;
+    let skip_single_quotes = lang != LangFamily::Rust;
+    let mut has_code = false;
+    let mut prev_non_space: u8 = 0;
+    let mut prev_non_space_idx: i64 = -1;
+    let len = body.len();
+    // Each regex-literal attempt is charged the bytes it examined; once the budget is spent no further
+    // attempts start on this line, so a line of unclosed `/[/[/...` scans in O(line) instead of O(line²).
+    let mut regex_scan_budget = 2 * len;
+
+    // Backslash-continued `#define` bodies are skipped so macro contents neither emit symbols nor drift brace depth.
+    if lang == LangFamily::C {
+        let continues = trimmed.trim_end().ends_with('\\');
+        if state.in_macro_continuation {
+            state.in_macro_continuation = continues;
+            return CStyleScan { started_in_block: true, has_code: false, brace_before, in_type_scope };
+        }
+        if !started_in_block && trimmed.starts_with('#') {
+            state.in_macro_continuation = continues;
+            return CStyleScan { started_in_block: false, has_code: true, brace_before, in_type_scope };
+        }
+    }
+
+    if lang == LangFamily::C && !started_in_block && c_type_scope_re().is_match(trimmed) && !trimmed.ends_with(';') {
+        state.pending_type_scope = true;
+    }
+
+    let mut i = 0;
+    while i < len {
+        let c = body[i];
+        let n = if i + 1 < len { body[i + 1] } else { 0 };
+
+        if state.comment_depth > 0 {
+            if nested_comments && c == b'/' && n == b'*' {
+                state.comment_depth += 1;
+                i += 1;
+            } else if c == b'*' && n == b'/' {
+                state.comment_depth -= 1;
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+
+        if state.multiline_close.is_some() {
+            if state.multiline_escape && c == b'\\' {
+                i += 2;
+                continue;
+            }
+            if state.multiline_double_quote_escape && c == b'"' && n == b'"' {
+                i += 2;
+                continue;
+            }
+            let (is_backtick, closes, close_len) = state
+                .multiline_close
+                .as_ref()
+                .map_or((false, false, 0), |close| (close.as_slice() == b"`", body[i..].starts_with(close.as_slice()), close.len()));
+            if lang == LangFamily::Js && is_backtick && c == b'$' && n == b'{' {
+                state.template_braces.push(state.brace_depth);
+                state.brace_depth += 1;
+                state.multiline_close = None;
+                state.multiline_escape = false;
+                state.multiline_double_quote_escape = false;
+                prev_non_space = b'{';
+                prev_non_space_idx = i as i64 + 1;
+                i += 2;
+                continue;
+            }
+            if closes {
+                i += close_len - 1;
+                state.multiline_close = None;
+                state.multiline_escape = false;
+                state.multiline_double_quote_escape = false;
+                prev_non_space = b'"';
+                prev_non_space_idx = i as i64;
+            }
+            i += 1;
+            continue;
+        }
+
+        if c == b'/' && n == b'/' {
+            break;
+        }
+        if c == b'/' && n == b'*' {
+            state.comment_depth += 1;
+            i += 2;
+            continue;
+        }
+
+        if c > 32 {
+            has_code = true;
+        }
+
+        // JS/TS regex literals so embedded backticks, quotes, `//`, or `/*` never corrupt state.
+        if lang == LangFamily::Js && regex_scan_budget > 0 && c == b'/' && can_start_js_regex(body, i, prev_non_space, prev_non_space_idx) {
+            let end = skip_js_regex_literal(body, i);
+            regex_scan_budget = regex_scan_budget.saturating_sub(if end > i { end + 1 - i } else { len - i });
+            if end > i {
+                prev_non_space = b'/';
+                prev_non_space_idx = end as i64;
+                i = end + 1;
+                continue;
+            }
+            // Unclosed: not a regex literal; the `/` is ordinary code.
+        }
+
+        // JS/TS template literals (`...`) with `${...}` nesting and Go raw strings.
+        if c == b'`' && (lang == LangFamily::Js || lang == LangFamily::Go) {
+            state.multiline_close = Some(vec![b'`']);
+            state.multiline_escape = lang == LangFamily::Js;
+            i += 1;
+            continue;
+        }
+
+        // Java/Kotlin/Swift/C# triple-quoted text blocks.
+        if lang == LangFamily::Java && c == b'"' && body[i..].starts_with(b"\"\"\"") {
+            state.multiline_close = Some(b"\"\"\"".to_vec());
+            state.multiline_escape = true;
+            state.multiline_double_quote_escape = false;
+            i += 3;
+            continue;
+        }
+
+        // C# verbatim strings (`@"..."`, `$@"..."`) escape a quote as `""`.
+        if lang == LangFamily::Java && c == b'@' && n == b'"' {
+            state.multiline_close = Some(vec![b'"']);
+            state.multiline_escape = false;
+            state.multiline_double_quote_escape = true;
+            i += 2;
+            continue;
+        }
+
+        // Rust raw strings: r"...", r#"..."#, br#"..."#, cr#"..."#.
+        if lang == LangFamily::Rust && c == b'r' {
+            let prev = if i > 0 { body[i - 1] } else { 0 };
+            let prev2 = if i > 1 { body[i - 2] } else { 0 };
+            let valid_prefix = !is_ident_char(prev) || ((prev == b'b' || prev == b'c') && !is_ident_char(prev2));
+            if valid_prefix {
+                let mut hashes = 0;
+                while i + 1 + hashes < len && body[i + 1 + hashes] == b'#' {
+                    hashes += 1;
+                }
+                if i + 1 + hashes < len && body[i + 1 + hashes] == b'"' {
+                    let mut close = vec![b'"'];
+                    close.extend(std::iter::repeat_n(b'#', hashes));
+                    state.multiline_close = Some(close);
+                    state.multiline_escape = false;
+                    i += 2 + hashes;
+                    continue;
+                }
+            }
+        }
+
+        // C++ raw strings: R"delim(...)delim" (optional u8/u/U/L prefix) end at `)delim"`.
+        if lang == LangFamily::C && c == b'R' && n == b'"' {
+            let prev = if i > 0 { body[i - 1] } else { 0 };
+            let prev2 = if i > 1 { body[i - 2] } else { 0 };
+            let prev3 = if i > 2 { body[i - 3] } else { 0 };
+            let valid_prefix = !is_ident_char(prev)
+                || ((prev == b'L' || prev == b'U' || prev == b'u') && !is_ident_char(prev2))
+                || (prev == b'8' && prev2 == b'u' && !is_ident_char(prev3));
+            if valid_prefix {
+                let max_delim = len.min(i + 19);
+                let mut lp = None;
+                let mut k = i + 2;
+                while k < max_delim {
+                    let dc = body[k];
+                    if dc == b'(' {
+                        lp = Some(k);
+                        break;
+                    }
+                    if dc <= 32 || dc == b')' || dc == b'\\' {
+                        break;
+                    }
+                    k += 1;
+                }
+                if let Some(lp) = lp {
+                    let mut close = vec![b')'];
+                    close.extend_from_slice(&body[i + 2..lp]);
+                    close.push(b'"');
+                    state.multiline_close = Some(close);
+                    state.multiline_escape = false;
+                    i = lp + 1;
+                    continue;
+                }
+            }
+        }
+
+        // Single-line string literals: braces and comment markers inside them are text.
+        if c == b'"' || c == b'`' || (skip_single_quotes && c == b'\'') {
+            i += 1;
+            while i < len {
+                if body[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if body[i] == c {
+                    break;
+                }
+                i += 1;
+            }
+            prev_non_space = c;
+            prev_non_space_idx = i.min(len - 1) as i64;
+            i += 1;
+            continue;
+        }
+
+        // Rust char literals (`'{'`, `'\n'`) are text; lifetimes (`'a`, `'static`) stay code.
+        if lang == LangFamily::Rust && c == b'\'' {
+            if let Some(end) = rust_char_literal_end(body, i) {
+                prev_non_space = b'\'';
+                prev_non_space_idx = end as i64;
+                i = end + 1;
+                continue;
+            }
+        }
+
+        if c == b'{' {
+            state.brace_depth += 1;
+            if state.pending_type_scope {
+                state.type_scope_depths.push(state.brace_depth);
+                state.pending_type_scope = false;
+            }
+        } else if c == b'}' {
+            if state.brace_depth > 0 {
+                state.brace_depth -= 1;
+            }
+            while state.type_scope_depths.last().is_some_and(|&d| d > state.brace_depth) {
+                state.type_scope_depths.pop();
+            }
+            if lang == LangFamily::Js && state.template_braces.last().is_some_and(|&d| d == state.brace_depth) {
+                state.template_braces.pop();
+                state.multiline_close = Some(vec![b'`']);
+                state.multiline_escape = true;
+            }
+        } else if c == b';' && state.pending_type_scope {
+            state.pending_type_scope = false;
+        }
+
+        if c > 32 {
+            prev_non_space = c;
+            prev_non_space_idx = i as i64;
+        }
+        i += 1;
+    }
+
+    CStyleScan { started_in_block, has_code, brace_before, in_type_scope }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PyTriple {
+    Double,
+    Single,
+}
+
+impl PyTriple {
+    fn seq(self) -> &'static [u8] {
+        match self {
+            PyTriple::Double => b"\"\"\"",
+            PyTriple::Single => b"'''",
+        }
+    }
+}
+
+/// Track Python triple-quoted strings across lines (port of `scanPythonLine`) so docstring examples
+/// never become outline hits. Returns whether the line started inside a triple and the state after it.
+fn scan_python_line(body: &[u8], triple: Option<PyTriple>) -> (bool, Option<PyTriple>) {
+    let started_in_triple = triple.is_some();
+    let mut cur = triple;
+    let len = body.len();
+    let mut i = 0;
+    while i < len {
+        let c = body[i];
+        if let Some(t) = cur {
+            if c == b'\\' {
+                i += 2;
+                continue;
+            }
+            if body[i..].starts_with(t.seq()) {
+                cur = None;
+                i += 3;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if c == b'#' {
+            break;
+        }
+        if body[i..].starts_with(b"\"\"\"") {
+            cur = Some(PyTriple::Double);
+            i += 3;
+            continue;
+        }
+        if body[i..].starts_with(b"'''") {
+            cur = Some(PyTriple::Single);
+            i += 3;
+            continue;
+        }
+        if c == b'"' || c == b'\'' {
+            let q = c;
+            i += 1;
+            while i < len {
+                if body[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if body[i] == q {
+                    break;
+                }
+                i += 1;
+            }
+        }
+        i += 1;
+    }
+    (started_in_triple, cur)
+}
+
+const MAX_LOOKAHEAD: usize = 8;
+
+/// Bounded lookahead from the first `(` on line `line_idx` to its matching `)`: the trimmed tail after
+/// the `)` plus (for Allman-style continuations) the next line's first token. `None` when no balanced
+/// `)` is reached within `MAX_LOOKAHEAD` lines.
+fn tail_after_balanced_paren(lines: &[&str], line_idx: usize) -> Option<String> {
+    let open_pos = memchr::memchr(b'(', lines[line_idx].as_bytes())?;
+    let max_line = (lines.len() - 1).min(line_idx + MAX_LOOKAHEAD);
+    let mut depth = 0i32;
+    for li in line_idx..=max_line {
+        let line = lines[li].as_bytes();
+        let mut j = if li == line_idx { open_pos } else { 0 };
+        while j < line.len() {
+            let c = line[j];
+            let n = if j + 1 < line.len() { line[j + 1] } else { 0 };
+            if c == b'/' && n == b'/' {
+                break;
+            }
+            if c == b'"' || c == b'\'' || c == b'`' {
+                let q = c;
+                j += 1;
+                while j < line.len() {
+                    if line[j] == b'\\' {
+                        j += 2;
+                        continue;
+                    }
+                    if line[j] == q {
+                        break;
+                    }
+                    j += 1;
+                }
+                j += 1;
+                continue;
+            }
+            if c == b'(' {
+                depth += 1;
+            } else if c == b')' {
+                depth -= 1;
+                if depth == 0 {
+                    let mut tail = strip_line_comment(&lines[li][j + 1..]).trim().to_string();
+                    let continues = tail.is_empty() || allman_tail_re().is_match(&tail);
+                    if li + 1 < lines.len() && continues && !tail.contains('{') && !tail.contains(';') && !tail.contains("=>") {
+                        let next = strip_line_comment(lines[li + 1]).trim();
+                        if !next.is_empty() {
+                            if tail.is_empty() {
+                                tail = next.to_string();
+                            } else {
+                                tail.push(' ');
+                                tail.push_str(next);
+                            }
+                        }
+                    }
+                    return Some(tail);
+                }
+            }
+            j += 1;
+        }
+    }
+    None
+}
+
+fn is_js_method_tail(tail: &str, is_header: bool) -> bool {
+    if tail.starts_with('{') {
+        return true;
+    }
+    if is_header && tail.starts_with(';') {
+        return true;
+    }
+    // TypeScript return type annotation before `{` (or `;` in `.d.ts`), excluding ternary calls like `foo(a) : bar({ ... })`.
+    if tail.starts_with(':') && !c_ternary_call_re().is_match(tail) {
+        return tail.contains('{') || (is_header && tail.contains(';'));
+    }
+    false
+}
+
+fn match_c_line(
+    lines: &[&str],
+    idx: usize,
+    body: &str,
+    trimmed: &str,
+    brace_before: i32,
+    in_type_scope: bool,
+    is_header: bool,
+) -> bool {
+    if control_kw_re().is_match(trimmed) {
+        return false;
+    }
+    let indented = body.as_bytes().first().is_some_and(|b| *b == b' ' || *b == b'\t');
+
+    if !indented {
+        if c_single_decl_re().is_match(trimmed) {
+            return true;
+        }
+        // Multi-line function signature or header prototype: `static int foo(\n  int a\n) {`
+        if c_qualified_sig_start_re().is_match(trimmed) {
+            if let Some(tail) = tail_after_balanced_paren(lines, idx) {
+                if tail.contains('{') || (is_header && tail.starts_with(';')) {
+                    return true;
+                }
+            }
+        }
+        // Two-line return type + function name: the previous non-empty line is a return type, current starts `name(`.
+        if idx > 0 && c_ctor_dtor_start_re().is_match(trimmed) {
+            let prev = strip_line_comment(lines[idx - 1]).trim();
+            if !prev.is_empty() && !control_kw_re().is_match(prev) && c_return_type_only_re().is_match(prev) {
+                if let Some(tail) = tail_after_balanced_paren(lines, idx) {
+                    if tail.contains('{') || (is_header && tail.starts_with(';')) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    // Indented C++ declarations inside class/struct/namespace bodies (not deep inside function bodies).
+    if c_indented_type_re().is_match(body) {
+        return true;
+    }
+    if (1..=2).contains(&brace_before) && (c_qualified_sig_start_re().is_match(trimmed) || c_ctor_dtor_start_re().is_match(trimmed)) {
+        // Reject obvious function calls like `foo(a, b);` in .c/.cpp; allow C++ constructors/methods inside
+        // type scopes or qualified methods/header declarations.
+        let Some(tail) = tail_after_balanced_paren(lines, idx) else {
+            return false;
+        };
+        if ["&&", "||", "?", ",", "."].iter().any(|p| tail.starts_with(p)) {
+            return false;
+        }
+        let const_tail = tail.contains('{') || c_qualified_tail_re().is_match(&tail) || tail.starts_with(": ") || tail.starts_with("= 0") || tail.starts_with("= default") || tail.starts_with("= delete");
+        if in_type_scope && const_tail {
+            return true;
+        }
+        if tail.contains('{') && !c_plain_call_re().is_match(trimmed) {
+            return true;
+        }
+        if c_storage_class_re().is_match(trimmed)
+            && (tail.contains('{') || tail.starts_with(';') || c_qualified_tail_re().is_match(&tail))
+        {
+            return true;
+        }
+        if c_qualified_sig_start_re().is_match(trimmed)
+            && (tail.contains('{') || (is_header && (tail.starts_with(';') || c_qualified_tail_re().is_match(&tail))))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn match_js_line(
+    lines: &[&str],
+    idx: usize,
+    body: &str,
+    trimmed: &str,
+    brace_before: i32,
+    is_markup_script: bool,
+    is_header: bool,
+) -> bool {
+    if is_markup_script && vue_block_re().is_match(trimmed) {
+        return true;
+    }
+    if control_kw_re().is_match(trimmed) {
+        return false;
+    }
+    if js_decl_re().is_match(body) {
+        return true;
+    }
+    // Multi-line arrow function: `export const fn = async (\n  a: number\n) =>`
+    if js_arrow_start_re().is_match(body) {
+        if let Some(tail) = tail_after_balanced_paren(lines, idx) {
+            if tail.contains("=>") {
+                return true;
+            }
+        }
+    }
+    // Single- or multi-line class/object method: `  async execute(\n  ...\n): Promise<R> {`
+    if brace_before >= 1 && js_method_start_re().is_match(body) {
+        if let Some(tail) = tail_after_balanced_paren(lines, idx) {
+            if is_js_method_tail(&tail, is_header) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn match_java_line(lines: &[&str], idx: usize, body: &str, trimmed: &str) -> bool {
+    if control_kw_re().is_match(trimmed) {
+        return false;
+    }
+    if java_type_re().is_match(body) {
+        return true;
+    }
+    if java_method_start_re().is_match(body) {
+        if let Some(tail) = tail_after_balanced_paren(lines, idx) {
+            if tail.contains('{') || tail.starts_with(';') || java_throws_tail_re().is_match(&tail) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Triple-backtick or triple-tilde fence opener at line start, as (fence char, run length).
+fn md_fence_start(trimmed: &str) -> Option<(u8, usize)> {
+    let bytes = trimmed.as_bytes();
+    let first = *bytes.first()?;
+    if first != b'`' && first != b'~' {
+        return None;
+    }
+    let len = bytes.iter().take_while(|&&b| b == first).count();
+    (len >= 3).then_some((first, len))
+}
+
+/// Whether a preprocessor directive body starts with one of `keywords` as a whole word (`#if` but not `#ifx`).
+fn is_directive(directive: &str, keywords: &[&str]) -> bool {
+    keywords.iter().any(|kw| {
+        directive.strip_prefix(kw).is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_'))
+    })
+}
+
+fn display_line(body: &str) -> String {
+    if utf16_len(body) > MAX_OUTLINE_LINE_LEN {
+        format!("{}…", truncate_utf16_prefix(body, MAX_OUTLINE_LINE_LEN - 1))
+    } else {
+        body.to_string()
+    }
+}
+
+fn last_non_empty_line(lines: &[&str]) -> usize {
+    (1..=lines.len()).rev().find(|&ln| !lines[ln - 1].trim().is_empty()).unwrap_or(1)
+}
+
+/// Brace-delimited symbol ranges: entries whose body `{` has opened, then entries still waiting for it
+/// (`entries[..opened_count]` are opened). Invariants: an opened entry's target depth is below the current
+/// depth and a pending entry's is at or above it, so each line only touches the region that can change.
+#[derive(Default)]
+struct OpenBraces {
+    /// (symbol index, brace depth before the declaration).
+    entries: Vec<(usize, i32)>,
+    opened_count: usize,
+}
+
+impl OpenBraces {
+    fn push(&mut self, sym_idx: usize, target: i32, opened: bool) {
+        if opened {
+            self.entries.insert(self.opened_count, (sym_idx, target));
+            self.opened_count += 1;
+        } else {
+            self.entries.push((sym_idx, target));
+        }
+    }
+
+    /// Applies the transitions driven by one scanned line, appending the symbol indices whose block closed.
+    /// Nothing can change while the depth holds and the line has no `;`, which keeps imbalanced files linear.
+    fn update(&mut self, depth_before: i32, depth_after: i32, has_semicolon: bool, closed: &mut Vec<usize>) {
+        if depth_after == depth_before && !has_semicolon {
+            return;
+        }
+        if depth_after > depth_before {
+            // Depth rose: opened entries cannot close; pending entries below the new depth open, and a
+            // pending entry exactly at it is cancelled by `;`.
+            let mut write = self.opened_count;
+            let mut newly_opened = Vec::new();
+            for k in self.opened_count..self.entries.len() {
+                let entry = self.entries[k];
+                if depth_after > entry.1 {
+                    newly_opened.push(entry);
+                } else if !(has_semicolon && depth_after == entry.1) {
+                    self.entries[write] = entry;
+                    write += 1;
+                }
+            }
+            self.entries.truncate(write);
+            let count = newly_opened.len();
+            if count > 0 {
+                self.entries.splice(self.opened_count..self.opened_count, newly_opened);
+                self.opened_count += count;
+            }
+            return;
+        }
+        // Depth fell (or held with `;`): pending entries cannot open; `;` at their target depth cancels them.
+        if has_semicolon {
+            let mut write = self.opened_count;
+            for k in self.opened_count..self.entries.len() {
+                let entry = self.entries[k];
+                if depth_after != entry.1 {
+                    self.entries[write] = entry;
+                    write += 1;
+                }
+            }
+            self.entries.truncate(write);
+        }
+        if depth_after < depth_before {
+            // Opened entries close once the depth returns to their target; pending entries stay.
+            let mut write = 0;
+            for k in 0..self.opened_count {
+                let entry = self.entries[k];
+                if depth_after <= entry.1 {
+                    closed.push(entry.0);
+                } else {
+                    self.entries[write] = entry;
+                    write += 1;
+                }
+            }
+            let removed = self.opened_count - write;
+            if removed > 0 {
+                self.entries.copy_within(self.opened_count.., write);
+                self.entries.truncate(self.entries.len() - removed);
+                self.opened_count = write;
+            }
+        }
+    }
+}
+
+/// Fast comment/string/brace-aware structural symbol extractor shared by `outline`, `read_symbol`, and the
+/// hot Symbol Index. Mirrors `src/read-view.ts` so both engines emit the same declaration lines.
 pub fn extract_all_symbols(text: &str, file_path: &Path) -> (usize, Vec<SymbolEntry>) {
     let clean = strip_leading_bom(text);
     let lines = split_lines_preserve_count(clean);
@@ -740,277 +1869,163 @@ pub fn extract_all_symbols(text: &str, file_path: &Path) -> (usize, Vec<SymbolEn
         return (0, Vec::new());
     }
 
-    let lang = detect_lang(file_path);
+    let lang_info = detect_lang(file_path);
+    let lang = lang_info.family;
     let c_like = matches!(
         lang,
-        LangFamily::C | LangFamily::Js | LangFamily::Rust | LangFamily::Go | LangFamily::Java
+        LangFamily::C | LangFamily::Js | LangFamily::Rust | LangFamily::Go | LangFamily::Java | LangFamily::Schema | LangFamily::Css
     );
 
     let mut symbols: Vec<SymbolEntry> = Vec::new();
     let mut guard_stack: Vec<String> = Vec::new();
-    let mut open_braces: Vec<(usize, i32, bool)> = Vec::new(); // (sym_idx, target_depth, opened)
-    let mut brace_depth: i32 = 0;
-    let mut in_block_comment = false;
-    // JS template-literal state: inside a backtick template (spans lines), plus the brace
-    // depths where its `${...}` interpolations opened so the matching `}` resumes the template.
-    let mut in_template = false;
-    let mut template_braces: Vec<i32> = Vec::new();
+    let mut open_braces = OpenBraces::default();
+    let mut closed_braces: Vec<usize> = Vec::new();
+    let mut open_py_blocks: Vec<(usize, usize)> = Vec::new(); // (sym_idx, header indent)
+    let mut state = CStyleState::default();
+    let mut py_triple: Option<PyTriple> = None;
+    let mut md_fence: Option<(u8, usize)> = None;
 
     for (idx, &body) in lines.iter().enumerate() {
         let ln = idx + 1;
         let trimmed = body.trim_start();
 
-        if lang == LangFamily::C && !in_block_comment && trimmed.starts_with('#') {
-            let after_hash = trimmed[1..].trim_start();
-            if after_hash.starts_with("if") {
-                let g = format!("L{ln}: {}", truncate_utf8_prefix(trimmed, 120));
-                guard_stack.push(g);
-            } else if after_hash.starts_with("elif") || after_hash.starts_with("else") {
-                let g = format!("L{ln}: {}", truncate_utf8_prefix(trimmed, 120));
+        if lang == LangFamily::C && state.comment_depth == 0 && trimmed.starts_with('#') {
+            let directive = trimmed[1..].trim_start();
+            let guard = format!("L{ln}: {}", truncate_utf16_prefix(trimmed, 120));
+            if is_directive(directive, &["if", "ifdef", "ifndef"]) {
+                guard_stack.push(guard);
+            } else if is_directive(directive, &["elif", "else"]) {
                 if let Some(top) = guard_stack.last_mut() {
-                    *top = g;
+                    *top = guard;
                 }
-            } else if after_hash.starts_with("endif") {
+            } else if is_directive(directive, &["endif"]) {
                 guard_stack.pop();
             }
         }
 
-        let brace_before = brace_depth;
-        let started_in_comment = in_block_comment;
-        let started_in_template = in_template;
-        let mut has_code = false;
-
-        if c_like {
-            let bytes = body.as_bytes();
-            let mut i = 0;
-            let mut in_str: u8 = 0;
-            // Previous non-space byte on this line (0 = none yet); drives the JS regex-vs-division call.
-            let mut prev_non_space: u8 = 0;
-            let mut prev_non_space_idx: i64 = -1;
-            while i < bytes.len() {
-                if in_block_comment {
-                    if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                        in_block_comment = false;
-                        i += 2;
-                    } else {
-                        i += 1;
-                    }
-                    continue;
-                }
-                // Inside a JS template literal: only `\` escapes, `${` interpolations, and the
-                // closing backtick are significant; everything else (including `//` and `/*`)
-                // is template text and never touches comment, string, or brace state.
-                if in_template {
-                    if bytes[i] == b'\\' {
-                        i += 2;
-                        continue;
-                    }
-                    if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
-                        template_braces.push(brace_depth);
-                        brace_depth += 1;
-                        in_template = false;
-                        prev_non_space = b'{';
-                        prev_non_space_idx = i as i64 + 1;
-                        i += 2;
-                        continue;
-                    }
-                    if bytes[i] == b'`' {
-                        in_template = false;
-                        prev_non_space = b'"';
-                        prev_non_space_idx = i as i64;
-                    }
-                    i += 1;
-                    continue;
-                }
-                if in_str != 0 {
-                    if bytes[i] == b'\\' {
-                        i += 2;
-                        continue;
-                    }
-                    if bytes[i] == in_str {
-                        prev_non_space = in_str;
-                        prev_non_space_idx = i as i64;
-                        in_str = 0;
-                    }
-                    i += 1;
-                    continue;
-                }
-                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-                    break;
-                }
-                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                    in_block_comment = true;
-                    i += 2;
-                    continue;
-                }
-                let b = bytes[i];
-                // JS regex literals: skip the whole `/.../` so braces, quotes, and `//`/`/*`
-                // sequences inside the pattern never corrupt string/brace state.
-                if lang == LangFamily::Js
-                    && b == b'/'
-                    && can_start_js_regex(bytes, i, prev_non_space, prev_non_space_idx)
-                {
-                    let end = skip_js_regex_literal(bytes, i);
-                    if end > i {
-                        has_code = true;
-                        i = end;
-                        prev_non_space = b'/';
-                        prev_non_space_idx = i as i64;
-                        i += 1;
-                        continue;
-                    }
-                    // Unclosed: not a regex literal; treat the `/` as ordinary code.
-                }
-                // JS template literals: backtick strings span lines and nest `${...}` code.
-                if lang == LangFamily::Js && b == b'`' {
-                    in_template = true;
-                    has_code = true;
-                    i += 1;
-                    continue;
-                }
-                if b == b'"' || b == b'\'' {
-                    in_str = b;
-                    has_code = true;
-                } else if b == b'{' {
-                    brace_depth += 1;
-                    has_code = true;
-                } else if b == b'}' {
-                    if brace_depth > 0 {
-                        brace_depth -= 1;
-                    }
-                    has_code = true;
-                    if template_braces.last().is_some_and(|&d| d == brace_depth) {
-                        template_braces.pop();
-                        in_template = true;
-                    }
-                } else if !b.is_ascii_whitespace() {
-                    has_code = true;
-                }
-                if !b.is_ascii_whitespace() {
-                    prev_non_space = b;
-                    prev_non_space_idx = i as i64;
-                }
-                i += 1;
-            }
-
-            // Close open brace-delimited symbols
-            let mut k = open_braces.len();
-            while k > 0 {
-                k -= 1;
-                let (sym_idx, target_depth, opened) = open_braces[k];
-                if !opened && brace_depth > target_depth {
-                    open_braces[k].2 = true;
-                } else if !opened && brace_depth == target_depth && trimmed.contains(';') {
-                    open_braces.remove(k);
-                    continue;
-                }
-                if open_braces[k].2 && brace_depth <= target_depth {
-                    if ln > symbols[sym_idx].start_line {
-                        symbols[sym_idx].end_line = ln;
-                    }
-                    open_braces.remove(k);
+        // Close Python indentation-scoped ranges once indentation returns to the header indent.
+        if lang == LangFamily::Py && !trimmed.is_empty() && !trimmed.starts_with('#') && py_triple.is_none() {
+            let indent = body.len() - trimmed.len();
+            while open_py_blocks.last().is_some_and(|&(_, ind)| indent <= ind) {
+                let (sym_idx, _) = open_py_blocks.pop().unwrap();
+                let end = (symbols[sym_idx].start_line + 1..ln).rev().find(|&l| !lines[l - 1].trim().is_empty());
+                if let Some(end) = end {
+                    symbols[sym_idx].end_line = end;
                 }
             }
+        }
 
-            if started_in_comment || started_in_template || !has_code {
+        if lang == LangFamily::Md {
+            if let Some((ch, len)) = md_fence_start(trimmed) {
+                match md_fence {
+                    None => {
+                        md_fence = Some((ch, len));
+                        continue;
+                    }
+                    Some((open_ch, open_len)) if ch == open_ch && len >= open_len && trimmed[len..].trim().is_empty() => {
+                        md_fence = None;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            if md_fence.is_some() {
                 continue;
             }
         }
 
-        if trimmed.is_empty() || body.len() > 400 {
-            continue;
-        }
+        let mut brace_before = 0;
+        let mut in_type_scope = false;
+        if c_like {
+            let scan = scan_c_style_line(body.as_bytes(), trimmed, &mut state, lang);
+            brace_before = scan.brace_before;
+            in_type_scope = scan.in_type_scope;
 
-        let is_decl = match lang {
-            LangFamily::C => {
-                if trimmed.starts_with("#define ") {
-                    true
-                } else if brace_before == 0 && !trimmed.starts_with('#') {
-                    let has_paren = trimmed.contains('(');
-                    let looks_type = trimmed.starts_with("typedef ")
-                        || trimmed.starts_with("struct ")
-                        || trimmed.starts_with("enum ")
-                        || trimmed.starts_with("union ");
-                    let is_ctrl = trimmed.starts_with("if")
-                        || trimmed.starts_with("for")
-                        || trimmed.starts_with("while")
-                        || trimmed.starts_with("switch")
-                        || trimmed.starts_with("return")
-                        || trimmed.starts_with("else");
-                    let ends_stmt_call = trimmed.ends_with(';') && !trimmed.contains(' ') && !looks_type;
-                    !is_ctrl && !ends_stmt_call && (has_paren || looks_type)
-                } else {
-                    false
+            // Update brace-delimited symbol ranges whose block opened or closed on this line.
+            closed_braces.clear();
+            open_braces.update(brace_before, state.brace_depth, trimmed.contains(';'), &mut closed_braces);
+            for &sym_idx in &closed_braces {
+                if ln > symbols[sym_idx].start_line {
+                    symbols[sym_idx].end_line = ln;
+                    if lang == LangFamily::C && symbols[sym_idx].name.is_empty() {
+                        if let Some(name) = c_closing_typedef_name_re().captures(trimmed).and_then(|c| c.get(1)) {
+                            symbols[sym_idx].name = name.as_str().to_string();
+                        }
+                    }
                 }
             }
-            LangFamily::Rust => {
-                brace_before <= 1
-                    && (trimmed.contains("fn ")
-                        || trimmed.contains("struct ")
-                        || trimmed.contains("enum ")
-                        || trimmed.contains("trait ")
-                        || trimmed.starts_with("impl ")
-                        || trimmed.starts_with("pub impl "))
-            }
-            LangFamily::Py => {
-                trimmed.starts_with("def ")
-                    || trimmed.starts_with("async def ")
-                    || trimmed.starts_with("class ")
-            }
-            LangFamily::Js => {
-                brace_before <= 1
-                    && (trimmed.contains("function ")
-                        || trimmed.contains("class ")
-                        || trimmed.contains("interface ")
-                        || trimmed.starts_with("export ")
-                        || js_alias_or_arrow(trimmed))
-            }
-            LangFamily::Go => trimmed.starts_with("func ") || trimmed.starts_with("type "),
-            LangFamily::Java => {
-                brace_before <= 1
-                    && (trimmed.contains("class ")
-                        || trimmed.contains("interface ")
-                        || (trimmed.contains('(') && !trimmed.starts_with("if") && !trimmed.starts_with("for")))
-            }
-            LangFamily::Md => trimmed.starts_with('#'),
-            LangFamily::Other => {
-                trimmed.starts_with("function ")
-                    || trimmed.starts_with("def ")
-                    || trimmed.starts_with("fn ")
-                    || trimmed.starts_with("class ")
-                    || trimmed.starts_with('#')
-            }
-        };
 
-        if !is_decl {
+            if scan.started_in_block || !scan.has_code {
+                continue;
+            }
+        }
+
+        if lang == LangFamily::Py {
+            let (started_in_triple, next) = scan_python_line(body.as_bytes(), py_triple);
+            py_triple = next;
+            if started_in_triple {
+                continue;
+            }
+        }
+
+        if trimmed.is_empty() || utf16_len(body) > 400 {
             continue;
         }
 
-        let Some(name) = extract_generic_symbol_name(trimmed, lang) else {
+        let matched = match lang {
+            LangFamily::C => match_c_line(&lines, idx, body, trimmed, brace_before, in_type_scope, lang_info.is_header),
+            LangFamily::Js => match_js_line(&lines, idx, body, trimmed, brace_before, lang_info.is_markup_script, lang_info.is_header),
+            LangFamily::Py => py_decl_re().is_match(body),
+            LangFamily::Java => match_java_line(&lines, idx, body, trimmed),
+            LangFamily::Go => go_decl_re().is_match(body),
+            LangFamily::Rust => rust_decl_re().is_match(body),
+            LangFamily::Md => md_decl_re().is_match(body),
+            LangFamily::Shell => !trimmed.starts_with('#') && shell_decl_re().is_match(trimmed),
+            LangFamily::Cmake => !trimmed.starts_with('#') && cmake_decl_re().is_match(trimmed),
+            LangFamily::Ruby => !trimmed.starts_with('#') && ruby_decl_re().is_match(body),
+            LangFamily::Lua => !trimmed.starts_with("--") && lua_decl_re().is_match(body),
+            LangFamily::Elixir => !trimmed.starts_with('#') && elixir_decl_re().is_match(body),
+            LangFamily::Sql => !trimmed.starts_with("--") && sql_decl_re().is_match(body),
+            LangFamily::Schema => !trimmed.starts_with('#') && schema_decl_re().is_match(body),
+            LangFamily::Css => brace_before == 0 && css_decl_re().is_match(body),
+            LangFamily::Config => {
+                !trimmed.starts_with('#') && !trimmed.starts_with(';') && !trimmed.starts_with("//") && config_decl_re().is_match(body)
+            }
+            LangFamily::Other => md_decl_re().is_match(body) || generic_decl_re().is_match(trimmed),
+        };
+        if !matched {
             continue;
-        };
-
-        let display = if body.len() > MAX_OUTLINE_LINE_LEN {
-            format!("{}…", truncate_utf8_prefix(body, MAX_OUTLINE_LINE_LEN - 3))
-        } else {
-            body.to_string()
-        };
+        }
 
         let sym_idx = symbols.len();
         symbols.push(SymbolEntry {
-            name,
+            name: extract_symbol_name(lang, trimmed).unwrap_or_default(),
             start_line: ln,
             end_line: ln,
-            signature: display,
+            signature: display_line(body),
             hash: line_hash(body),
             guards: guard_stack.clone(),
         });
 
-        if c_like && !trimmed.starts_with('#') {
-            let opened = brace_depth > brace_before;
-            let single_line = !opened && body.contains('{') && body.contains('}');
-            if !single_line {
-                open_braces.push((sym_idx, brace_before, opened));
+        if c_like {
+            if !trimmed.starts_with('#') {
+                let opened = state.brace_depth > brace_before;
+                let single_line = !opened && body.contains('{') && body.contains('}');
+                if !single_line {
+                    open_braces.push(sym_idx, brace_before, opened);
+                }
+            }
+        } else if lang == LangFamily::Py {
+            open_py_blocks.push((sym_idx, body.len() - trimmed.len()));
+        }
+    }
+
+    // Python blocks still open at EOF end on the last non-empty line.
+    if lang == LangFamily::Py && !open_py_blocks.is_empty() {
+        let last = last_non_empty_line(&lines);
+        for (sym_idx, _) in open_py_blocks {
+            if last > symbols[sym_idx].start_line {
+                symbols[sym_idx].end_line = last;
             }
         }
     }
@@ -1029,6 +2044,51 @@ pub fn build_file_outline(
 ) -> ViewResult {
     let (total_lines, symbols) = extract_all_symbols(text, file_path);
     build_file_outline_from_symbols(text, total_lines, &symbols, offset, limit, encoding_label, max_bytes)
+}
+
+/// Fallback preview for files without symbols: the first 10 lines with Hashline anchors, each clipped to
+/// `MAX_OUTLINE_LINE_LEN`; a line wider than the whole budget yields the grep notice instead of partial noise.
+fn outline_line_sample(text: &str, total_lines: usize, enc_tag: &str, max_bytes: usize) -> ViewResult {
+    let clean = strip_leading_bom(text);
+    let lines = split_lines_preserve_count(clean);
+    let sample_budget = max_bytes.saturating_sub(NOTICE_RESERVE_BYTES).max(128);
+    let mut sample: Vec<String> = Vec::new();
+    let mut sample_bytes = 0usize;
+    let mut clipped = false;
+    for (idx, &body) in lines.iter().take(total_lines.min(10)).enumerate() {
+        // A line wider than the whole budget is never partially shown: reported first, or the sample stops before it.
+        if body.len() > max_bytes {
+            if sample.is_empty() {
+                return ViewResult {
+                    text: first_line_exceeds_notice(idx + 1, body.len(), max_bytes),
+                    total_lines,
+                    truncated: true,
+                };
+            }
+            clipped = true;
+            break;
+        }
+        let row = format!("{}:{}|{}", idx + 1, line_hash(body), display_line(body));
+        let row_bytes = row.len() + usize::from(!sample.is_empty());
+        if !sample.is_empty() && sample_bytes + row_bytes > sample_budget {
+            clipped = true;
+            break;
+        }
+        sample_bytes += row_bytes;
+        sample.push(row);
+    }
+    let shown = sample.len();
+    let truncated = total_lines > shown || clipped;
+    let footer = if truncated {
+        format!("\n[outline: no symbols in {total_lines} lines{enc_tag}; showing L1..{shown}. Use ranges or offset/limit.]")
+    } else {
+        String::new()
+    };
+    ViewResult {
+        text: format!("{}{footer}", sample.join("\n")),
+        total_lines,
+        truncated,
+    }
 }
 
 /// Zero-reparse outline builder reusing a version-validated cached symbol list.
@@ -1069,7 +2129,7 @@ pub fn build_file_outline_from_symbols(
                 truncated: false,
             };
         }
-        return slice_lines_bounded(text, 1, 10, true, budget);
+        return outline_line_sample(text, total_lines, &enc_tag, max_bytes);
     }
 
     let range_tag = if min_line > 1 { format!(" from L{min_line}") } else { String::new() };

@@ -365,6 +365,9 @@ function scanCStyleLine(
   let prevNonSpace = 0;
   let prevNonSpaceIdx = -1;
   const len = body.length;
+  // Each regex-literal attempt is charged the code units it examined; once the budget is spent no further
+  // attempts start on this line, so a line of unclosed `/[/[/...` scans in O(line) instead of O(line²).
+  let regexScanBudget = 2 * len;
 
   // C/C++ backslash-continued preprocessor directives (`#define ... \`) are skipped on continuation lines so
   // multi-line macro bodies neither emit fake declarations nor drift brace depth.
@@ -440,8 +443,9 @@ function scanCStyleLine(
     if (c > 32) hasCode = true;
 
     // JS/TS regex literals (`/pattern/`) so embedded backticks, quotes, or `/*` never corrupt state.
-    if (lang === "js" && c === 47 && canStartJsRegex(body, i, prevNonSpace, prevNonSpaceIdx)) {
+    if (lang === "js" && regexScanBudget > 0 && c === 47 && canStartJsRegex(body, i, prevNonSpace, prevNonSpaceIdx)) {
       const end = skipJsRegexLiteral(body, i);
+      regexScanBudget -= Math.max(1, (end > i ? end + 1 : len) - i);
       if (end > i) {
         i = end;
         prevNonSpace = 47;
@@ -651,9 +655,21 @@ const C_CTOR_DTOR_START_RE = /^(?:(?:virtual|explicit|inline|constexpr)\s+)*~?[A
 const C_RETURN_TYPE_ONLY_RE = /^(?:(?:static|inline|extern|virtual|constexpr|const|volatile|unsigned|signed|struct|enum|union)\s+)*[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*(?:\s*[*&]+)?$/;
 const C_INDENTED_TYPE_RE = /^(?:  |\t)(?:virtual\s+|static\s+|inline\s+|explicit\s+|const\s+)*(?:class|struct|enum|namespace)\b/;
 
-const JS_DECL_RE = /^ {0,4}(?:export\s+(?:default\s+)?)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:function\b|class\b|interface\b|type\s+[A-Za-z_$]\w*(?:<[^>\n]{1,60}>)?\s*=|enum\b|namespace\b|const\s+\w+\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_]\w*)\s*=>|const\s+\w+\s*=\s*(?:async\s+)?function\b)/;
-const JS_ARROW_START_RE = /^ {0,4}(?:export\s+)?const\s+[A-Za-z_$]\w*(?:\s*:\s*[^=\n]{1,80})?\s*=\s*(?:async\s+)?(?:<[^>\n]{1,60}>)?\s*\(/;
-const JS_METHOD_START_RE = /^(?: {2,8}|\t{1,3})(?:(?:public|private|protected|static|readonly|override|abstract|async|get|set)\s+)*\*?[A-Za-z_#$]\w*(?:<[^>\n]{1,60}>)?\s*\(/;
+/** ECMAScript identifier: Unicode `ID_Start`/`ID_Continue` plus `$` and ZWNJ/ZWJ; method names may also start with `#`. */
+const JS_IDENT = String.raw`[\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*`;
+const JS_METHOD_IDENT = String.raw`[#\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*`;
+const JS_DECL_RE = new RegExp(
+  String.raw`^ {0,4}(?:export\s+(?:default\s+)?)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:function\b|class\b|interface\b|type\s+${JS_IDENT}(?:<[^>\n]{1,60}>)?\s*=|enum\b|namespace\b|const\s+${JS_IDENT}\s*=\s*(?:async\s*)?(?:\([^)]*\)|${JS_IDENT})\s*=>|const\s+${JS_IDENT}\s*=\s*(?:async\s+)?function\b)`,
+  "u",
+);
+const JS_ARROW_START_RE = new RegExp(
+  String.raw`^ {0,4}(?:export\s+)?const\s+${JS_IDENT}(?:\s*:\s*[^=\n]{1,80})?\s*=\s*(?:async\s+)?(?:<[^>\n]{1,60}>)?\s*\(`,
+  "u",
+);
+const JS_METHOD_START_RE = new RegExp(
+  String.raw`^(?: {2,8}|\t{1,3})(?:(?:public|private|protected|static|readonly|override|abstract|async|get|set)\s+)*\*?${JS_METHOD_IDENT}(?:<[^>\n]{1,60}>)?\s*\(`,
+  "u",
+);
 const VUE_BLOCK_RE = /^<(?:template|script|style)(?:\s|>)/i;
 
 const PY_DECL_RE = /^\s*(?:async\s+def|def|class)\s+[A-Za-z_]\w*/;
@@ -661,7 +677,8 @@ const JAVA_TYPE_RE = /^\s*(?:(?:public|private|protected|internal|static|final|a
 const JAVA_METHOD_START_RE = /^\s*(?:(?:public|private|protected|internal|static|final|abstract|synchronized|override|open|sealed|suspend|inline|virtual|async|native|default|fileprivate)\s+)+[^(;={]{1,100}\s+[A-Za-z_]\w*(?:<[^>\n]{1,60}>)?\s*\(/;
 
 const GO_DECL_RE = /^(?:func\s+|type\s+[A-Za-z_]\w*\b|package\s+)/;
-const RUST_DECL_RE = /^\s*(?:pub(?:\([^)]*\))?\s+)?(?:default\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern\s+(?:"[^"]*"\s+)?)?(?:fn|struct|enum|trait|impl|mod|type|macro_rules!|static)\b/;
+// `macro_rules!` ends in `!`, so the keyword boundary must be "no identifier character next" rather than `\b`.
+const RUST_DECL_RE = /^\s*(?:pub(?:\([^)]*\))?\s+)?(?:default\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern\s+(?:"[^"]*"\s+)?)?(?:fn|struct|enum|trait|impl|mod|type|macro_rules!|static)(?!\w)/;
 const MD_DECL_RE = /^#{1,6}\s+\S/;
 const SHELL_DECL_RE = /^(?:function\s+[A-Za-z_]\w*|[A-Za-z_]\w*\s*\(\s*\)\s*\{?|[A-Za-z0-9_./-]+:(?!=))/;
 const CMAKE_DECL_RE = /^(?:project|add_executable|add_library|function|macro|set_target_properties)\s*\(/i;
@@ -885,18 +902,21 @@ export function buildFileOutline(
       const scan = scanCStyleLine(body, trimmed, cState, lang);
       braceBefore = scan.braceBefore;
       inTypeScope = scan.inTypeScope;
-      // Update any open brace-delimited symbol ranges whose block just opened or closed on this line.
-      for (let k = openBraces.length - 1; k >= 0; k--) {
-        const ob = openBraces[k];
-        if (!ob.opened && cState.braceDepth > ob.targetDepth) {
-          ob.opened = true;
-        } else if (!ob.opened && cState.braceDepth === ob.targetDepth && trimmed.includes(";")) {
-          openBraces.splice(k, 1);
-          continue;
-        }
-        if (ob.opened && cState.braceDepth <= ob.targetDepth) {
-          if (sp.line > ob.hit.line) ob.hit.endLine = sp.line;
-          openBraces.splice(k, 1);
+      // Update any open brace-delimited symbol ranges whose block just opened or closed on this line. Nothing
+      // can change while the depth holds and the line has no `;`, which keeps imbalanced files linear.
+      if (cState.braceDepth !== braceBefore || trimmed.includes(";")) {
+        for (let k = openBraces.length - 1; k >= 0; k--) {
+          const ob = openBraces[k];
+          if (!ob.opened && cState.braceDepth > ob.targetDepth) {
+            ob.opened = true;
+          } else if (!ob.opened && cState.braceDepth === ob.targetDepth && trimmed.includes(";")) {
+            openBraces.splice(k, 1);
+            continue;
+          }
+          if (ob.opened && cState.braceDepth <= ob.targetDepth) {
+            if (sp.line > ob.hit.line) ob.hit.endLine = sp.line;
+            openBraces.splice(k, 1);
+          }
         }
       }
       if (scan.startedInBlock || !scan.hasCode) continue;
@@ -1148,17 +1168,19 @@ function extractSymbolCandidates(clean: string, filePath: string, symbolName: st
       const scan = scanCStyleLine(body, trimmed, cState, lang);
       braceBefore = scan.braceBefore;
       inTypeScope = scan.inTypeScope;
-      for (let k = openBraces.length - 1; k >= 0; k--) {
-        const ob = openBraces[k];
-        if (!ob.opened && cState.braceDepth > ob.targetDepth) {
-          ob.opened = true;
-        } else if (!ob.opened && cState.braceDepth === ob.targetDepth && trimmed.includes(";")) {
-          openBraces.splice(k, 1);
-          continue;
-        }
-        if (ob.opened && cState.braceDepth <= ob.targetDepth) {
-          if (sp.line > ob.hit.line) ob.hit.endLine = sp.line;
-          openBraces.splice(k, 1);
+      if (cState.braceDepth !== braceBefore || trimmed.includes(";")) {
+        for (let k = openBraces.length - 1; k >= 0; k--) {
+          const ob = openBraces[k];
+          if (!ob.opened && cState.braceDepth > ob.targetDepth) {
+            ob.opened = true;
+          } else if (!ob.opened && cState.braceDepth === ob.targetDepth && trimmed.includes(";")) {
+            openBraces.splice(k, 1);
+            continue;
+          }
+          if (ob.opened && cState.braceDepth <= ob.targetDepth) {
+            if (sp.line > ob.hit.line) ob.hit.endLine = sp.line;
+            openBraces.splice(k, 1);
+          }
         }
       }
       if (scan.startedInBlock || !scan.hasCode) continue;
@@ -1212,7 +1234,8 @@ function extractSymbolCandidates(clean: string, filePath: string, symbolName: st
     }
   }
 
-  const identRe = new RegExp(`(?<![\\w$])${escapeRegExp(symbolName)}(?![\\w$])`);
+  // Identifier boundaries must be Unicode-aware so `数据` never matches inside `数据处理`.
+  const identRe = new RegExp(`(?<![\\p{ID_Continue}$])${escapeRegExp(symbolName)}(?![\\p{ID_Continue}$])`, "u");
   const candidates: SymbolCandidate[] = [];
   for (const h of allHits) {
     // Match exact identifier in the declaration header (excluding trailing arguments when possible).

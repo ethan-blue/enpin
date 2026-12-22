@@ -48,6 +48,21 @@ Start the server with `--client pi` for either backend. The Pi 1.10 direct clien
 
 Pi limits model-visible text to 20 KiB. Batch reads share that budget. Headers use `paths[i]` for paths longer than 512 UTF-8 bytes, where `i` starts at zero. Follow the `offset` hint for ordinary windows. If an outline, symbol or range is truncated, read narrower line windows. For a line that cannot fit, use `grep` to locate the relevant text. These rules apply to direct MCP connections, not the built-in Pi extension.
 
+Pi exposes MCP server tools in `codemode` mode by default. For the four file tools to appear as plain `mcp__enpin__read`, `mcp__enpin__edit`, `mcp__enpin__grep`, and `mcp__enpin__write` without codemode wrapping, the `enpin` entry in `~/.pi/agent/mcp.json` must resolve `read`, `edit`, `grep`, and `write` to `"direct"`: either through a server-level `"exposure": "direct"`, or through a `"toolExposure"` object keyed by exact tool name or `*` pattern (Pi checks exact keys first, then patterns in insertion order, then falls back to `exposure`, then to `codemode`). `toolExposure` must be an object; a bare `"toolExposure": "direct"` string is invalid. `npx enpin setup` does not write this file for Pi; until the entry is corrected, `npx enpin doctor` reports `Pi Enpin tools not exposed directly: ...`.
+
+```jsonc
+{
+  "mcpServers": {
+    "enpin": {
+      "command": "/absolute/path/to/node",
+      "args": ["/absolute/path/to/node_modules/enpin/tools/enpin-mcp.mjs", "--client", "pi"],
+      "exposure": "direct",
+      "toolExposure": { "patch": "hidden", "check": "hidden", "fix": "hidden" } // optional: keep only the four file tools model-visible
+    }
+  }
+}
+```
+
 ### Share a local diagnostic
 
 Review `feedback preview <fingerprint>` locally, then open the [plain GitHub issue page](https://github.com/ethan-blue/enpin/issues/new) and paste only the text you choose to share. The preview does not submit anything.
@@ -97,7 +112,7 @@ All 7 tools share one in-memory session `ReadScope` (SHA-1 read baselines + boun
 | `write` | Full-file write through Gate 1/2/3 (pre-write NUL guard, Gate 2 before `autoCommit`), optional `expectedVersion`, atomic Windows retry, undo, and structured status (`applied`/`verified`/`committed`/`undoId`/`version`/`encoding`/`eol`/`bytesOnDisk`) |
 | `edit` | Exact edit supporting `edits` (S/R), `hashlines`, `patch`, and `wholeFile` with optional `expectedVersion`, updated anchors, and structured status; may advertise `dryRun` and `expectedPlanVersion` |
 | `patch` | Pre-validated multi-file patch (corresponds to `apply_patch`: `*** Begin Patch`, Aider S/R, unified diff) with deadlock-free path locks, move source re-verification before unlink, and batch undo |
-| `grep` | Multi-encoding ripgrep (`UTF-8`, `GB18030`, `GBK`, `Big5`, `Shift_JIS`, `EUC-KR`, `EUC-JP`, `UTF-16`) with explicit failure propagation (`isError: true` on invalid regex) |
+| `grep` | Multi-encoding ripgrep (`UTF-8`, `GB18030`, `GBK`, `Big5`, `Shift_JIS`, `EUC-KR`, `EUC-JP`, `UTF-16`) with `filesOnly` and `hashlines`, and explicit failure propagation (`isError: true` on invalid regex or execution failure; never disguised as no matches) |
 | `check` | Read-only file rule trace (`path` provided) or workspace health scan (`path` omitted) |
 | `fix` | Controlled `normalize_eol`, `auto_fix_eol`, `convert`, and `undo` (with zero-side-effect `dryRun: true` preview) without touching shell scripts |
 
