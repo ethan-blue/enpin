@@ -102,7 +102,8 @@ describe("扩展注册与工具调用", () => {
       "enpin-status",
       "enpin-undo",
     ];
-    expect([...commands.keys()].sort()).toEqual([...names, ...names.map(name => name.replace(/^enpin/, "charset"))].sort());
+    expect([...commands.keys()].sort()).toEqual(names);
+    expect([...commands.keys()].some((name) => name.startsWith("charset"))).toBe(false);
   });
 
   it("/enpin-init 支持预设模板与自动扫描脚手架，并拒绝无 --force 覆盖", async () => {

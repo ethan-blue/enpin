@@ -14,7 +14,7 @@ enpin-mcp --help
 
 ## Migrating from pi-charset
 
-- Use `enpin` and `enpin-mcp` after installing Enpin. The old commands remain aliases. Avoid installing both packages in the same global directory because their command names overlap.
+- Use `enpin`, `enpin-mcp`, and `/enpin*` after installing Enpin. The legacy `pi-charset` / `pi-charset-mcp` bin aliases and `/charset*` Pi slash aliases have been removed. Uninstall any standalone `pi-charset` package (`npm uninstall -g pi-charset` and `pi remove npm:pi-charset`) before installing Enpin.
 - Preview client changes with `enpin setup --dry-run`, then run `enpin setup`. New registrations use `enpin`. Existing `pi-charset` registrations are updated in place. Update manual absolute paths and keep one registration. Reconnect or refresh tool discovery in your client to pick up the short MCP tool names (`read`, `write`, `edit`, `grep`, `patch`, `check`, `fix`, where `patch` corresponds to `apply_patch`). Migrate any host permission rules (for example, to `mcp__enpin__read`). The server still accepts legacy `enpin_*` and `charset_*` calls as hidden compatibility aliases, and Pi's own tools (`read`, `write`, `edit`, `apply_patch`, `grep`) remain unchanged.
 - The nearest configuration wins. Within each directory, `.enpin.json` takes precedence over `.pi-charset.json`. Each `ENPIN_*` variable overrides its `PI_CHARSET_*` equivalent.
 - Recovery uses `.enpin-recovery` first and falls back to an existing `.pi-charset-recovery`. Keep a single vault. Both versions share file locks.

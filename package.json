@@ -45,8 +45,6 @@
     "node": ">=22.19.0"
   },
   "bin": {
-    "pi-charset": "tools/enpin-cli.mjs",
-    "pi-charset-mcp": "tools/enpin-mcp.mjs",
     "enpin": "tools/enpin-cli.mjs",
     "enpin-mcp": "tools/enpin-mcp.mjs"
   },

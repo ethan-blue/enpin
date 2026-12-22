@@ -14,7 +14,7 @@ enpin-mcp --help
 
 ## 从 pi-charset 迁移
 
-- 安装 Enpin 后，使用 `enpin` 和 `enpin-mcp`。旧命令仍可用。两个包共用旧命令名，避免在同一全局目录同时安装。
+- 安装 Enpin 后，请统一使用 `enpin`、`enpin-mcp` 与 `/enpin*` 命令；旧版 `pi-charset` / `pi-charset-mcp` CLI 别名与 Pi `/charset*` 斜杠命令别名均已移除。安装前建议先执行 `npm uninstall -g pi-charset` 与 `pi remove npm:pi-charset` 清理旧包。
 - 运行 `enpin setup --dry-run` 检查客户端，再运行 `enpin setup`。新注册使用 `enpin`，已有的 `pi-charset` 注册原位更新。手动配置的绝对路径需指向新入口，避免同时注册两个服务。升级后请重新连接或刷新客户端的工具发现，以获取短名称 MCP 工具（`read`、`write`、`edit`、`grep`、`patch`、`check`、`fix`，其中 `patch` 对应 `apply_patch`），并将宿主权限配置迁移到新短名（例如 `mcp__enpin__read`）。服务端仍将旧的 `enpin_*` 与 `charset_*` 作为隐藏兼容别名接受调用；Pi 自身工具（`read`、`write`、`edit`、`apply_patch`、`grep`）保持不变。
 - 从目标目录逐级向上查找配置，同目录优先使用 `.enpin.json`，其次是 `.pi-charset.json`。`ENPIN_*` 环境变量优先于对应的 `PI_CHARSET_*`。
 - 恢复记录优先使用 `.enpin-recovery`，也可继续使用原有的 `.pi-charset-recovery`。请勿同时创建两个目录。新旧版本沿用同一文件锁。

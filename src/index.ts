@@ -93,7 +93,6 @@ function formatCharsetBadge(meta: ReadFileMeta | undefined): string | undefined 
 export default function (pi: ExtensionAPI) {
   const registerCommand: ExtensionAPI["registerCommand"] = (name, options) => {
     pi.registerCommand(name, options);
-    pi.registerCommand(name.replace(/^enpin/, "charset"), options);
   };
   const cwd = process.cwd();
 

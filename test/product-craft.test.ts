@@ -513,12 +513,13 @@ describe("Foolproof zero-config magic: full-CJK grep, .editorconfig/pom inherita
     const ctx = { cwd: dir, ui: { notify: (t: string) => notices.push(t) } };
 
     // 1. `/enpin` health check surfaces the 2 mixed files and tells user to run `/enpin fix`
-    await commands.get("charset")!.handler("", ctx);
+    expect(commands.get("charset")).toBeUndefined();
+    await commands.get("enpin")!.handler("", ctx);
     expect(notices[0]).toContain("混合换行：2");
     expect(notices[0]).toContain("/enpin fix");
 
     // 2. `/enpin fix` normalizes f1 -> CRLF (preserving GBK!) and f2 -> LF in ONE undo batch!
-    await commands.get("charset")!.handler("fix", ctx);
+    await commands.get("enpin")!.handler("fix", ctx);
     expect(readFileSync(f1).equals(iconv.encode("// 中文1\r\n// 中文2\r\n// 中文3\r\nint a = 1;\r\n", "GBK"))).toBe(true);
     expect(readFileSync(f2).equals(Buffer.from("const a = 1;\nconst b = 2;\nconst c = 3;\nconst d = 4;\n", "utf8"))).toBe(true);
 

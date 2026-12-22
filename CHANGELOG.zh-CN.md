@@ -8,6 +8,8 @@
 
 ## [Unreleased]
 
+- **移除旧版别名（`package.json`、`src/index.ts`）**：移除 npm `"bin"` 中的旧 `pi-charset` / `pi-charset-mcp` 命令 shim，并停止在 Pi 扩展中为 `/enpin*` 双注册 `/charset*` 斜杠命令别名。
+
 ## [0.3.4] - 2026-12-22
 
 - 扩展 npm 关键词并重写包描述，提升搜索可发现性。新增通用编码词（`iconv`、`codepage`、`cjk`、`legacy-encoding`）、语言词（`japanese`、`korean`）与 `coding-agent` 场景词，移除裸 `pi` 关键词。

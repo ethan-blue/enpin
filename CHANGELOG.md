@@ -9,6 +9,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+- **Legacy alias removal (`package.json`, `src/index.ts`)**: Removed the legacy `pi-charset` / `pi-charset-mcp` npm `"bin"` shims and stopped double-registering `/charset*` Pi slash-command aliases alongside `/enpin*`.
+
 ## [0.3.4] - 2026-12-22
 
 - Broadened npm keywords and rewrote the package description for search discoverability. Added generic encoding terms (`iconv`, `codepage`, `cjk`, `legacy-encoding`), language keywords (`japanese`, `korean`), and the `coding-agent` scenario keyword; dropped the bare `pi` keyword.

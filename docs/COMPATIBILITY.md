@@ -78,7 +78,7 @@ The root `overrides` entry keeps the checkout's host dependency on a patched `un
 |---|---|---|
 | `src/grep.ts` tool `execute` 5th parameter | `ExtensionContext` in `0.84.3` -> `ExtensionToolContext` in `1.2.0+` (adds `tools` and `executeTool`) | Derived via `Parameters<typeof builtin.execute>[4]` so all versions typecheck cleanly |
 | `test/host-integration.test.ts` | Extension loader verification | Calls `discoverAndLoadExtensions` exported by `@earendil-works/pi-coding-agent` |
-| `src/index.ts` command registration | `pi.registerCommand` | Registers `/enpin`, `/enpin-status`, `/enpin-init`, `/enpin-undo`, `/enpin-scan`, `/enpin-explain`, `/enpin-normalize-eol`, and `/enpin-convert` (eight commands, each also under its legacy `/charset-*` alias), verified across host versions |
+| `src/index.ts` command registration | `pi.registerCommand` | Registers `/enpin`, `/enpin-status`, `/enpin-init`, `/enpin-undo`, `/enpin-scan`, `/enpin-explain`, `/enpin-normalize-eol`, and `/enpin-convert` (eight commands), verified across host versions |
 | `src/mcp/server.ts` | MCP client identification | `--client pi` and the initialize handshake both select the Pi direct output budget (`20 KiB` text, `[expectedVersion=...]` headers); other clients keep the generic `50 KiB` read cap |
 
 ## 5. Host Junction Verification Workflow (Windows)

@@ -78,7 +78,7 @@ v0.1.x 阶段的历史实测记录（用例数反映当时的测试规模）：
 |---|---|---|
 | `src/grep.ts` 工具 `execute` 第 5 参数 | `0.84.3` 为 `ExtensionContext`，`1.2.0+` 为 `ExtensionToolContext`（新增 `tools` 与 `executeTool`） | 使用 `Parameters<typeof builtin.execute>[4]` 从内置工具定义推导类型 |
 | `test/host-integration.test.ts` | 验证真实扩展加载器行为 | 直接调用 `@earendil-works/pi-coding-agent` 导出的 `discoverAndLoadExtensions` 加载 `src/index.ts` |
-| `src/index.ts` 命令注册 | `pi.registerCommand` | 注册 `/enpin`、`/enpin-status`、`/enpin-init`、`/enpin-undo`、`/enpin-scan`、`/enpin-explain`、`/enpin-normalize-eol` 与 `/enpin-convert`（共八个命令，每个同时提供旧版 `/charset-*` 别名），跨宿主版本均通过注册与执行断言 |
+| `src/index.ts` 命令注册 | `pi.registerCommand` | 注册 `/enpin`、`/enpin-status`、`/enpin-init`、`/enpin-undo`、`/enpin-scan`、`/enpin-explain`、`/enpin-normalize-eol` 与 `/enpin-convert`（共八个命令），跨宿主版本均通过注册与执行断言 |
 | `src/mcp/server.ts` | MCP 客户端识别 | `--client pi` 与 initialize 握手都会选中 Pi 直接输出的预算（`20 KiB` 文本、`[expectedVersion=...]` 头部）；其他客户端保持通用的 `50 KiB` 读取上限 |
 
 ## 5. 宿主副本验证流程（Windows）
