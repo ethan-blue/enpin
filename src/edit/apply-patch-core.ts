@@ -76,7 +76,7 @@ async function assertPathAbsent(absPath: string, expectAbsentConflict = false): 
   try {
     await lstat(absPath);
     throw new EditError(
-      expectAbsentConflict ? "STALE_READ" : "INVALID_INPUT",
+      expectAbsentConflict ? "STALE_VERSION" : "INVALID_INPUT",
       expectAbsentConflict
         ? `Expected absent file, but target already exists: ${absPath}. Re-read before retrying.`
         : `Destination path already exists: ${absPath}`,
@@ -162,7 +162,7 @@ export async function executeApplyPatch(
         const expectedVer = expectedByKey.get(key);
         if (op.type === "add") {
           if (expectedVer !== undefined && expectedVer !== "absent") {
-            throw new EditError("STALE_READ", `Expected version ${expectedVer} does not match absent target ${absPath}.`);
+            throw new EditError("STALE_VERSION", `Expected version ${expectedVer} does not match absent target ${absPath}.`);
           }
           await assertPathAbsent(absPath, expectedVer === "absent");
           const prepared = await prepareNewFileWrite(absPath, op.content);
@@ -175,7 +175,7 @@ export async function executeApplyPatch(
           const destKey = await canonicalKey(destAbsPath);
           const destExpectedVer = expectedByKey.get(destKey);
           if (destExpectedVer !== undefined && destExpectedVer !== "absent") {
-            throw new EditError("STALE_READ", `Expected version ${destExpectedVer} does not match absent destination ${destAbsPath}.`);
+            throw new EditError("STALE_VERSION", `Expected version ${destExpectedVer} does not match absent destination ${destAbsPath}.`);
           }
           await assertPathAbsent(destAbsPath, destExpectedVer === "absent");
           const prepared = await prepareEditWithPlan(absPath, plannerForPatchOp(op), scope, expectedVer, opts?.callerId);
@@ -196,7 +196,24 @@ export async function executeApplyPatch(
         preflightErrors.push({ path: op.path, error: err });
       }
     }
-    if (preflightErrors.length === 1) throw preflightErrors[0].error;
+    if (preflightErrors.length === 1) {
+      const { path: p, error } = preflightErrors[0];
+      if (resolvedOps.length > 1) {
+        if (error instanceof EditError) {
+          const prefix = `[${error.code}; ${error.commitState}] `;
+          const body = error.message.startsWith(prefix) ? error.message.slice(prefix.length) : error.message;
+          throw new EditError(error.code, `${p}: ${body}`, error.commitState);
+        }
+        if (isCharsetFault(error)) {
+          const prefixMatch = error.message.match(/^(\[[^\]]+\]\s*)/);
+          const message = prefixMatch
+            ? `${prefixMatch[1]}${p}: ${error.message.slice(prefixMatch[1].length)}`
+            : `${p}: ${error.message}`;
+          throw new CharsetFault(message, error.fault);
+        }
+      }
+      throw error;
+    }
     if (preflightErrors.length > 1) {
       const first = preflightErrors[0].error;
       const code = first instanceof EditError ? first.code : "INVALID_INPUT";

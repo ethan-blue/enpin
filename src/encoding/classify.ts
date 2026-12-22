@@ -57,16 +57,27 @@ const FAMILY_OF: Readonly<Record<string, string>> = {
 const SCRIPT_SAMPLE_BYTES = 8192;
 const CONFIDENT_SCORE = 0.25;
 const CONFIDENT_MARGIN = 0.15;
+// Share of non-ASCII characters that must be kana before a Japanese decode counts as kana-dominant.
+const KANA_DOMINANCE = 0.8;
+// Full-width kana exist only in Japanese codecs, so a kana-dominant decode outweighs any coincidental hanzi score
+// (Big5 reads the JIS kana rows as its most common hanzi rows, up to 3.0).
+const FULL_KANA_DOMINANCE_BONUS = 3.0;
+// Half-width katakana also appear when GBK/Big5 hanzi bytes (rows 0xA1-0xDF) are read as Shift_JIS, so they only
+// tip the balance against top-free "common hanzi" readings (1.0) while staying below one top-frequency hanzi (1.5).
+const HALF_KANA_DOMINANCE_BONUS = 0.75;
+const HALF_KANA_MIN_EVIDENCE = 6;
 
 export const familyOf = (encoding: string): string => FAMILY_OF[encoding.toUpperCase()] ?? encoding;
 
 function scriptProfile(text: string) {
   const commonHan = getCommonHan();
-  let han = 0, common = 0, top = 0, jpKanji = 0, kana = 0, hangul = 0, commonHangul = 0, fffd = 0, other = 0;
+  let han = 0, common = 0, top = 0, jpKanji = 0, kana = 0, halfKana = 0, hangul = 0, commonHangul = 0, fffd = 0, other = 0;
   for (const ch of text) {
     const c = ch.codePointAt(0)!;
     if (c < 0x80) continue;
     if (c >= 0x3040 && c <= 0x30ff) kana++;
+    // Exclude U+FF61..U+FF65 halfwidth CJK punctuation so Big5 0xA1xx bytes read as Shift_JIS `｡` do not count as kana.
+    else if (c >= 0xff66 && c <= 0xff9f) halfKana++;
     else if (c >= 0xac00 && c <= 0xd7a3) {
       hangul++;
       if (COMMON_HANGUL.has(ch)) commonHangul++;
@@ -78,7 +89,7 @@ function scriptProfile(text: string) {
     } else if (c === 0xfffd) fffd++;
     else other++;
   }
-  return { han, common, top, jpKanji, kana, hangul, commonHangul, fffd, other };
+  return { han, common, top, jpKanji, kana, halfKana, hangul, commonHangul, fffd, other };
 }
 
 function firstNonAsciiSlice(sample: Buffer, maxBytes = SCRIPT_SAMPLE_BYTES): Buffer {
@@ -98,7 +109,7 @@ export function decideFamilyFromBuffers(
   const scores: [string, number, boolean][] = [];
   for (const [family, enc] of FAMILY_REPRESENTATIVES) {
     if (!families.has(family)) continue;
-    let han = 0, common = 0, top = 0, jpKanji = 0, kana = 0, hangul = 0, commonHangul = 0, fffd = 0, other = 0;
+    let han = 0, common = 0, top = 0, jpKanji = 0, kana = 0, halfKana = 0, hangul = 0, commonHangul = 0, fffd = 0, other = 0;
     let ok = false;
     for (const slice of slices) {
       let text: string;
@@ -106,13 +117,14 @@ export function decideFamilyFromBuffers(
       ok = true;
       const p = scriptProfile(text);
       han += p.han; common += p.common; top += p.top; jpKanji += p.jpKanji;
-      kana += p.kana; hangul += p.hangul; commonHangul += p.commonHangul;
+      kana += p.kana; halfKana += p.halfKana; hangul += p.hangul; commonHangul += p.commonHangul;
       fffd += p.fffd; other += p.other;
     }
     if (!ok) continue;
-    const nonAscii = han + kana + hangul + fffd + other;
+    const kanaTotal = kana + halfKana;
+    const nonAscii = han + kanaTotal + hangul + fffd + other;
     if (!nonAscii) { scores.push([family, 0, false]); continue; }
-    const kanaRatio = kana / nonAscii, hangulRatio = hangul / nonAscii;
+    const kanaRatio = kanaTotal / nonAscii, hangulRatio = hangul / nonAscii;
     // Common hanzi are strong evidence, but GBK hanzi rows overlap the Hangul rows of EUC-KR, so script
     // bonuses only count when the decoded script itself looks real: kana capped below a strong hanzi score,
     // Hangul gated by its own frequency skew.
@@ -122,11 +134,24 @@ export function decideFamilyFromBuffers(
     const hanWeight = hangul > 0 ? 1 - hangulRatio : 1;
     let score = hanWeight * (common / Math.max(1, han) + (2 * top) / Math.max(1, han)) - (2 * fffd) / nonAscii;
     let hasScriptEvidence = false;
+    const japanese = family === "Shift_JIS" || family === "EUC-JP";
     // Script bonuses need enough evidence: a handful of noise syllables can hit the common set by chance.
-    if ((family === "Shift_JIS" || family === "EUC-JP") && kana >= 4) {
+    if (japanese && kanaTotal >= 4) {
       // Kana rows are shared with GB2312, so the kanji decide: real Japanese kanji are common words.
       score += Math.min(kanaRatio, 0.5) + jpKanji / Math.max(1, han);
       hasScriptEvidence = true;
+    }
+    // Kana-dominant decodes are unambiguous Japanese: Chinese and Korean text never reads as kana under its
+    // own codec, and a clean sample cannot be a misread (those always contain U+FFFD).
+    if (japanese && fffd === 0 && kanaRatio >= KANA_DOMINANCE) {
+      if (kana >= 2) {
+        score += (FULL_KANA_DOMINANCE_BONUS * kana) / nonAscii;
+        hasScriptEvidence = true;
+      }
+      if (halfKana >= HALF_KANA_MIN_EVIDENCE) {
+        score += (HALF_KANA_DOMINANCE_BONUS * halfKana) / nonAscii;
+        hasScriptEvidence = true;
+      }
     }
     if (family === "EUC-KR" && hangul >= 3) {
       const pure = commonHangul / hangul;

@@ -686,4 +686,36 @@ describe("shellGuard Wave-3 review fixes", () => {
     expect((await evaluateShellGuard("cd legacy && \\\ncd .. && sed -i 's/a/b/' x.c", dir)).action).toBe("allow");
     expect((await evaluateShellGuard("sed \\\n-i 's/a/b/' x.c", dir)).action).toBe("allow");
   });
+
+  it("blocks inline-value switches followed by -i and bash >& file redirects", () => {
+    for (const cmd of [
+      `perl -MEncode -i -e 's/a/b/' a.c`,
+      `perl -MFile::Basename -i -e 's/a/b/' a.c`,
+      `ruby -rdate -i -e 'gsub(/a/,"b")' a.c`,
+      `ruby -C /tmp -i -e 'gsub(/a/,"b")' a.c`,
+      `sed -es/a/b/e -i x.c`,
+      `sed -ef -i x.c`,
+      `parallel --colsep , "sed -i s/a/b/ x.c" ::: 1`,
+    ]) {
+      expect(detectShellEncodingHazard(cmd)?.rule, cmd).toBe("inplace-stream-edit");
+    }
+    for (const cmd of [
+      `echo hi >& b.c`,
+      `echo hi >&b.c`,
+      `echo hi >&123.c`,
+      `cat a.c | cat >& b.c`,
+      `iconv -f gbk -t utf-8 a.c | cat >& b.c`,
+      `iconv -f gbk -t utf-8 a.c |& cat >& b.c`,
+    ]) {
+      expect(detectShellEncodingHazard(cmd)?.rule, cmd).toBe("shell-redirect-write");
+    }
+    for (const cmd of [
+      `echo hi >&2`,
+      `echo hi 2>&1`,
+      `echo hi >&-`,
+      `iconv -f gbk -t utf-8 a.c 2>&1 | grep foo`,
+    ]) {
+      expect(detectShellEncodingHazard(cmd), cmd).toBeNull();
+    }
+  });
 });

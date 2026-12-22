@@ -925,7 +925,7 @@ describe("Seeded property tests: Gate 1 unmappable policies", () => {
 });
 
 describe("Documented gaps exposed by these properties (isolated; each `it.fails` flips to failing once the gap is fixed)", () => {
-  it.fails("KNOWN BUG 1: iconv-lite's streaming GB18030 decoder drops the low surrogate when a 1-byte chunk completes a 4-byte sequence (DBCSDecoder.write sizes its UTF-16 output as buf.length*2)", () => {
+  it("KNOWN BUG 1: iconv-lite's streaming GB18030 decoder drops the low surrogate when a 1-byte chunk completes a 4-byte sequence (DBCSDecoder.write sizes its UTF-16 output as buf.length*2)", () => {
     // Counterexample: "中文🚀B\r\n" in GB18030 = d6d0 cec4 95308b34 42 0d0a; after the 4-byte sample window is
     // classified, the emoji's last byte 0x34 arrives alone and iconv-lite returns only U+D83D, which becomes U+FFFD.
     const bytes = iconv.encode("中文🚀B\r\n", "GB18030");
@@ -937,7 +937,7 @@ describe("Documented gaps exposed by these properties (isolated; each `it.fails`
     expect(Buffer.concat(out).toString("utf8")).toBe("中文🚀B\r\n");
   });
 
-  it.fails("KNOWN BUG 2: sampleBytes <= 2 lets a lone CJK lead byte masquerade as a truncated UTF-8 prefix, so the whole GBK stream is passed through raw", () => {
+  it("KNOWN BUG 2: sampleBytes <= 2 lets a lone CJK lead byte masquerade as a truncated UTF-8 prefix, so the whole GBK stream is passed through raw", () => {
     // Counterexample: GBK "中文字\r\n" = d6d0 cec4 d7d6 0d0a pushed one byte at a time with sampleBytes=1;
     // decide() sees the single byte 0xD6 (a valid 2-byte UTF-8 lead), treats it as a cut UTF-8 character and
     // emits binary-passthrough. The same stream transcodes correctly with sampleBytes >= 3.
@@ -949,7 +949,7 @@ describe("Documented gaps exposed by these properties (isolated; each `it.fails`
     expect(Buffer.concat(out).toString("utf8")).toBe("中文字\r\n");
   });
 
-  it.fails("KNOWN BUG 5: without priorityEncoding/fallbackEncoding (the default on UTF-8 POSIX locales and chcp 65001) the transcoder sets classifier sourceEncoding=GB18030, which suppresses family detection, so Big5, Shift_JIS, EUC-KR and EUC-JP streams are all decoded as GB18030 mojibake", () => {
+  it("KNOWN BUG 5: without priorityEncoding/fallbackEncoding (the default on UTF-8 POSIX locales and chcp 65001) the transcoder sets classifier sourceEncoding=GB18030, which suppresses family detection, so Big5, Shift_JIS, EUC-KR and EUC-JP streams are all decoded as GB18030 mojibake", () => {
     // Counterexample: Big5 text, single chunk, default options; verdict cjk/GB18030 with crossFamilyAmbiguous=false.
     const text = "這是一個繁體中文的測試檔案，內容包含常見的字與標點符號。\r\n第二行：錯誤發生了，請檢查配置。\r\n";
     const tr = createOutputTranscoder({ candidates: [...AUTO_CJK_CANDIDATES], fallbackEncoding: null });
@@ -957,7 +957,7 @@ describe("Documented gaps exposed by these properties (isolated; each `it.fails`
     expect(out.toString("utf8")).toBe(text);
   });
 
-  it.fails("KNOWN BUG 6: with a non-candidate fallbackEncoding (\"UTF-8\" from a UTF-8 locale config, or \"windows-1252\" from chcp 1252) a sample window that no candidate round-trips yields config/<fallback>/undecidable instead of unknown, so the transcoder's boundary extension never runs and the whole stream is decoded with the fallback (UTF-8: U+FFFD garbage; windows-1252: mojibake)", () => {
+  it("KNOWN BUG 6: with a non-candidate fallbackEncoding (\"UTF-8\" from a UTF-8 locale config, or \"windows-1252\" from chcp 1252) a sample window that no candidate round-trips yields config/<fallback>/undecidable instead of unknown, so the transcoder's boundary extension never runs and the whole stream is decoded with the fallback (UTF-8: U+FFFD garbage; windows-1252: mojibake)", () => {
     // Counterexample A: 91 KB EUC-KR stream in 4096-byte chunks, default sample size. classifyBuffer() alone
     // returns cjk/EUC-KR for a clean window, but the transcoder's 0x20 probe byte shifts the window parity after
     // the ASCII prefix, the window ends mid-character, and the verdict becomes config/UTF-8/undecidable.
@@ -974,14 +974,14 @@ describe("Documented gaps exposed by these properties (isolated; each `it.fails`
     expect(Buffer.concat([tr2.push(iconv.encode("电机位置环参数错误", "GBK")), tr2.finish()]).toString("utf8")).toBe("电机位置环参数错误");
   });
 
-  it.fails("KNOWN BUG 7: a tiny sample window cut mid-character can round-trip byte-exactly as Shift_JIS (0xA1-0xDF are single-byte kana there), producing a cjk/Shift_JIS verdict that bypasses the boundary extension even when the caller declared priorityEncoding", () => {
+  it("KNOWN BUG 7: a tiny sample window cut mid-character can round-trip byte-exactly as Shift_JIS (0xA1-0xDF are single-byte kana there), producing a cjk/Shift_JIS verdict that bypasses the boundary extension even when the caller declared priorityEncoding", () => {
     // Counterexample: Big5 "中文字測試" = a440 a446 a472 b4fa b855; the 3-byte window a4 40 a4 is "､@､" in Shift_JIS.
     const tr = createOutputTranscoder({ candidates: [...AUTO_CJK_CANDIDATES], fallbackEncoding: null, priorityEncoding: "Big5", sampleBytes: 3 });
     const out = Buffer.concat([tr.push(iconv.encode("中文字測試", "Big5")), tr.finish()]);
     expect(out.toString("utf8")).toBe("中文字測試");
   });
 
-  it.fails("KNOWN BUG 8: a UTF-16 surrogate pair split across decoder.write() calls is emitted as two U+FFFD (iconv-lite's StringDecoder returns the high and low surrogates separately and the transcoder UTF-8-encodes each result on its own) while stats.lossy stays false", () => {
+  it("KNOWN BUG 8: a UTF-16 surrogate pair split across decoder.write() calls is emitted as two U+FFFD (iconv-lite's StringDecoder returns the high and low surrogates separately and the transcoder UTF-8-encodes each result on its own) while stats.lossy stays false", () => {
     // Counterexample: UTF-16LE "a🛠b" = ff fe 6100 3dd8 e0de 6200. Node's StringDecoder holds back a complete
     // trailing high surrogate but not "high surrogate + one byte of the low surrogate" (an odd boundary).
     const tr = createOutputTranscoder({ candidates: [...AUTO_CJK_CANDIDATES], fallbackEncoding: null, sampleBytes: 4 });

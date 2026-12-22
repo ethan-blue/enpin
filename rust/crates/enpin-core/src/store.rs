@@ -11,9 +11,9 @@ pub use wal_recovery::{
 
 use crate::config::{DurabilityMode, EffectiveRule, UnmappablePolicy};
 use crate::encoding::{
-    classify_bytes, decode_strict, detect_line_ending, dominant_line_ending, encode_strict, exact_round_trip,
-    is_image_header, leading_bom_len, normalize_encoding, restore_line_endings_cow, EncodeError, FileKind,
-    LineEndingKind, Verdict,
+    classify_bytes, classify_bytes_with_policy, decode_strict, detect_line_ending, dominant_line_ending,
+    encode_strict, exact_round_trip, is_image_header, leading_bom_len, normalize_encoding,
+    restore_line_endings_cow, EncodeError, FileKind, LineEndingKind, Verdict,
 };
 #[cfg(windows)]
 use crate::lock::{canonical_path_from_handle, canonical_path_from_handle_fast};
@@ -192,11 +192,12 @@ impl FileStamp {
 pub struct DecodePolicy {
     pub(crate) source: Option<String>,
     pub(crate) prefer_source: bool,
+    pub(crate) force: bool,
 }
 
 impl DecodePolicy {
     pub(crate) fn classify(&self, raw: &[u8]) -> Verdict {
-        classify_bytes(raw, self.source.as_deref(), self.prefer_source)
+        classify_bytes_with_policy(raw, self.source.as_deref(), self.prefer_source, self.force)
     }
 }
 
@@ -1344,6 +1345,7 @@ impl CharsetStore {
                 r.prefer_source_over_utf8
                     || (r.force && matches!(r.source_encoding.as_deref(), Some("GBK" | "GB18030")))
             }),
+            force: rule.is_some_and(|r| r.force),
         }
     }
 
@@ -1947,7 +1949,7 @@ impl CharsetStore {
                         let bom = matches!(enc.as_str(), "UTF-16LE" | "UTF-16BE");
                         (enc, bom, snap.eol)
                     }
-                    FileKind::Cjk => {
+                    FileKind::Cjk | FileKind::Config => {
                         let detected = if rule.write_intent.is_none() { Some(v.encoding.clone()) } else { None };
                         let enc = detected.clone().unwrap_or_else(|| target.clone());
                         let already_verified_codec = enc == v.encoding || v.candidates.iter().any(|c| c == &enc);

@@ -225,8 +225,67 @@ function parseHunkLines(lines: readonly string[], startIndex: number, stopAt: (l
   return { hunks, nextIndex: i };
 }
 
-function stripGitPrefix(raw: string, prefix: "a/" | "b/"): string {
+const UTF8_ENCODER = new TextEncoder();
+const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
+
+/** Unquote a Git C-style quoted header path (core.quotePath=true) before stripping a/ or b/. */
+function unquoteGitPath(raw: string): string {
   const clean = raw.replace(/\t.*$/, "").trim();
+  if (clean.length < 2 || clean[0] !== '"' || clean[clean.length - 1] !== '"') {
+    return clean;
+  }
+  const bytes: number[] = [];
+  const end = clean.length - 1;
+  for (let i = 1; i < end; ) {
+    const ch = clean[i];
+    if (ch === "\\") {
+      if (i + 1 >= end) {
+        throw new EditError("INVALID_INPUT", `Unterminated escape in quoted Git path: ${clean}`);
+      }
+      const next = clean[i + 1];
+      if (i + 3 < end && /^[0-7]{3}$/.test(clean.slice(i + 1, i + 4))) {
+        const val = parseInt(clean.slice(i + 1, i + 4), 8);
+        if (val > 0xff) {
+          throw new EditError("INVALID_INPUT", `Invalid octal byte escape in quoted Git path: ${clean}`);
+        }
+        bytes.push(val);
+        i += 4;
+      } else {
+        let b: number;
+        switch (next) {
+          case "a": b = 0x07; break;
+          case "b": b = 0x08; break;
+          case "f": b = 0x0c; break;
+          case "n": b = 0x0a; break;
+          case "r": b = 0x0d; break;
+          case "t": b = 0x09; break;
+          case "v": b = 0x0b; break;
+          case "\\": b = 0x5c; break;
+          case '"': b = 0x22; break;
+          default:
+            throw new EditError("INVALID_INPUT", `Unsupported escape "\\${next}" in quoted Git path: ${clean}`);
+        }
+        bytes.push(b);
+        i += 2;
+      }
+    } else if (ch === '"') {
+      throw new EditError("INVALID_INPUT", `Unescaped quote in quoted Git path: ${clean}`);
+    } else {
+      const cp = clean.codePointAt(i)!;
+      const step = cp > 0xffff ? 2 : 1;
+      for (const b of UTF8_ENCODER.encode(clean.slice(i, i + step))) bytes.push(b);
+      i += step;
+    }
+  }
+  try {
+    return UTF8_DECODER.decode(new Uint8Array(bytes));
+  } catch {
+    throw new EditError("INVALID_INPUT", `Invalid UTF-8 byte sequence in quoted Git path: ${clean}`);
+  }
+}
+
+function stripGitPrefix(raw: string, prefix: "a/" | "b/"): string {
+  const clean = unquoteGitPath(raw);
   return clean.startsWith(prefix) ? clean.slice(prefix.length) : clean;
 }
 
@@ -459,10 +518,10 @@ export function parseMultiFilePatch(patchText: string): MultiFilePatchOp[] {
     if (lines[i].startsWith("diff --git ")) i++;
     while (i < lines.length && !lines[i].startsWith("@@") && !lines[i].startsWith("diff --git ")) {
       const l = lines[i];
-      if (l.startsWith("--- ")) oldPath = l.slice(4).replace(/\t.*$/, "").trim();
-      else if (l.startsWith("+++ ")) newPath = l.slice(4).replace(/\t.*$/, "").trim();
-      else if (l.startsWith("rename from ")) renameFrom = l.slice(12).trim();
-      else if (l.startsWith("rename to ")) renameTo = l.slice(10).trim();
+      if (l.startsWith("--- ")) oldPath = unquoteGitPath(l.slice(4));
+      else if (l.startsWith("+++ ")) newPath = unquoteGitPath(l.slice(4));
+      else if (l.startsWith("rename from ")) renameFrom = unquoteGitPath(l.slice(12));
+      else if (l.startsWith("rename to ")) renameTo = unquoteGitPath(l.slice(10));
       i++;
       if (oldPath !== null && newPath !== null) break;
     }

@@ -345,4 +345,115 @@ describe("Git auto text only applies LF policy to Git-text index contents", () =
     expect(git("--literal-pathspecs", "ls-files", "--eol", "--", source)).toMatch(/^i\/-text/);
     expect(check().violations.map((v) => v.code)).toContain("EOL_MISMATCH");
   });
+
+  it("reports unmerged (U) index conflict entries as unchecked READ_FAILED instead of skipping them", () => {
+    const conflictFile = "conflict.c";
+    git("config", "user.name", "Test");
+    git("config", "user.email", "test@example.com");
+    put(conflictFile, "int x = 0;\n");
+    add(conflictFile);
+    git("commit", "-q", "-m", "base");
+    const baseBranch = git("branch", "--show-current") || "master";
+    git("checkout", "-q", "-b", "side");
+    put(conflictFile, "int x = 1;\n");
+    add(conflictFile);
+    git("commit", "-q", "-m", "side");
+    git("checkout", "-q", baseBranch);
+    put(conflictFile, "int x = 2;\n");
+    add(conflictFile);
+    git("commit", "-q", "-m", "main");
+    const merge = spawnSync("git", ["merge", "--no-commit", "side"], { cwd: dir, env, encoding: "utf8", windowsHide: true });
+    expect(merge.status).not.toBe(0);
+    expect(git("ls-files", "-u")).toContain(conflictFile);
+
+    const res = check(["--staged"]);
+    expect(res.status).toBe(1);
+    expect(res.ok).toBe(false);
+    expect(res.violations).toContainEqual(
+      expect.objectContaining({ file: conflictFile, code: "READ_FAILED", unchecked: true }),
+    );
+  });
+
+  it("falls back to git config --get core.autocrlf when --type=bool-or-str fails on older Git", () => {
+    // Stage CRLF while autocrlf=false, then enable autocrlf=true so index-normalized LF is expected.
+    put(source, "// plain\r\nint v = 1;\r\n");
+    add(source);
+    git("config", "core.autocrlf", "true");
+    // Simulate Git < 2.18 rejecting --type=bool-or-str by shimming git in PATH (POSIX; on Windows CreateProcess skips .cmd).
+    if (process.platform !== "win32") {
+      const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim().split(/\r?\n/)[0].trim();
+      const shimDir = join(temp, "git-shim");
+      mkdirSync(shimDir);
+      const marker = join(shimDir, "fallback-used.txt");
+      const shimScript = join(shimDir, "git-shim.mjs");
+      writeFileSync(
+        shimScript,
+        [
+          'import { spawnSync } from "node:child_process";',
+          'import { writeFileSync } from "node:fs";',
+          'const args = process.argv.slice(2);',
+          'if (args.includes("--type=bool-or-str")) {',
+          `  writeFileSync(${JSON.stringify(marker)}, "1");`,
+          '  process.stderr.write("error: unknown option `type=bool-or-str\'\\n");',
+          '  process.exit(129);',
+          '}',
+          `const res = spawnSync(${JSON.stringify(realGit)}, args, { stdio: "inherit" });`,
+          'process.exit(res.status ?? 1);',
+        ].join("\n"),
+      );
+      writeFileSync(join(shimDir, "git"), `#!/bin/sh\nexec "${process.execPath}" "${shimScript}" "$@"\n`, { mode: 0o755 });
+      const shimEnv = { ...env, PATH: `${shimDir}:${env.PATH ?? ""}` };
+      const result = spawnSync(process.execPath, [cli, "check", "--staged", "--encoding", "UTF-8", "--eol", "CRLF", "--strict-eol", "--json"], {
+        cwd: dir, env: shimEnv, encoding: "utf8",
+      });
+      expect(result.error).toBeUndefined();
+      expect(result.stderr).toBe("");
+      const parsed = JSON.parse(result.stdout) as { ok: boolean; violations: Violation[] };
+      expect(parsed.ok).toBe(false);
+      expect(readFileSync(marker, "utf8")).toBe("1");
+      expect(parsed.violations).toContainEqual({
+        file: source,
+        code: "EOL_MISMATCH",
+        detail: "Expected LF (Git index-normalized), found CRLF",
+      });
+      return;
+    }
+    const res = check(["--staged", "--encoding", "UTF-8", "--eol", "CRLF"]);
+    expect(res.ok).toBe(false);
+    expect(res.violations).toContainEqual({
+      file: source,
+      code: "EOL_MISMATCH",
+      detail: "Expected LF (Git index-normalized), found CRLF",
+    });
+  });
+
+  it("walks up to 3 parent directories for enpin hints and stops at .git boundaries", () => {
+    const hintsRoot = join(temp, "hints-root");
+    const d1 = join(hintsRoot, "a");
+    const d2 = join(d1, "b");
+    const d3 = join(d2, "c");
+    const d4 = join(d3, "d");
+    mkdirSync(d4, { recursive: true });
+    writeFileSync(join(hintsRoot, ".editorconfig"), "[*]\ncharset = utf-8\nend_of_line = lf\n");
+
+    const runHints = (target: string) =>
+      spawnSync(process.execPath, [cli, "hints", target], { cwd: dir, env, encoding: "utf8", windowsHide: true });
+
+    // Depth 3 finds inherited hint with its full source path.
+    const at3 = runHints(d3);
+    expect(at3.status, at3.stderr).toBe(0);
+    expect(at3.stdout).toContain(join(hintsRoot, ".editorconfig"));
+    expect(at3.stdout).toContain("charset=utf-8");
+
+    // Depth 4 exceeds MAX_PARENT_HINT_DEPTH (3) and reports none.
+    const at4 = runHints(d4);
+    expect(at4.status, at4.stderr).toBe(0);
+    expect(at4.stdout).toContain("No .editorconfig");
+
+    // A .git directory between child and parent stops the walk.
+    mkdirSync(join(d1, ".git"));
+    const blocked = runHints(d3);
+    expect(blocked.status, blocked.stderr).toBe(0);
+    expect(blocked.stdout).toContain("No .editorconfig");
+  });
 });

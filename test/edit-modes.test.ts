@@ -703,4 +703,53 @@ describe("Multi-file apply_patch: all-or-nothing pre-flight, heterogeneous encod
     expect(patchMs).toBeLessThan(200);
     expect(wholeMs).toBeLessThan(200);
   });
+
+  it("includes the failing file path while preserving [CODE; outcome] when 1 file fails in a multi-file apply_patch", async () => {
+    const scope = createReadScope();
+    writeFileSync(join(root, "ok.txt"), "alpha\n", "utf8");
+    const patch = [
+      "*** Begin Patch",
+      "*** Update File: ok.txt",
+      "@@",
+      "-alpha",
+      "+beta",
+      "*** Update File: missing-one.txt",
+      "@@",
+      "-old",
+      "+new",
+      "*** End Patch",
+    ].join("\n");
+    let err: unknown;
+    try {
+      await executeApplyPatch(root, patch, scope);
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(EditError);
+    expect((err as EditError).code).toBe("NOT_FOUND");
+    expect((err as EditError).message).toMatch(/^\[NOT_FOUND; not_applied\] missing-one\.txt:/);
+    // All-or-nothing pre-flight leaves ok.txt untouched.
+    expect(readFileSync(join(root, "ok.txt"), "utf8")).toBe("alpha\n");
+  });
+
+  it("strictly bounds HASH_MISMATCH summary to 4096 UTF-8 bytes even for 40 stale 120-char CJK anchors", () => {
+    const lines = Array.from({ length: 40 }, (_, i) => `中${String(i).padStart(2, "0")}${"测".repeat(117)}`);
+    const src = lines.join("\n") + "\n";
+    const ops: HashlineOp[] = lines.map((line, i) => ({
+      op: "replace",
+      start: `${i + 1}:${lineHash(line) === "00" ? "ff" : "00"}`,
+      content: "改",
+    }));
+    let err: unknown;
+    try {
+      planHashlineEdits(src, ops);
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(EditError);
+    const message = (err as EditError).message;
+    expect(message).toMatch(/^\[HASH_MISMATCH; not_applied\] /);
+    expect(Buffer.byteLength(message, "utf8")).toBeLessThanOrEqual(4096);
+    expect(message).toMatch(/\.\.\. \(\+\d+ more stale anchors\)$/);
+  });
 });

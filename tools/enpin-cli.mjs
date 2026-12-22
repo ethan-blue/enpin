@@ -80,8 +80,28 @@ function gitTopLevel(cwd) {
   return gitText(cwd, ["rev-parse", "--show-toplevel"]).trim();
 }
 
+/** List unmerged index paths (stages 1/2/3) directly via `ls-files -u -z`. */
+function gitUnmergedPaths(topLevel) {
+  const raw = gitBuffer(topLevel, ["ls-files", "-u", "-z"]);
+  const paths = new Set();
+  let start = 0;
+  for (let i = 0; i < raw.length; i++) {
+    if (raw[i] === 0) {
+      const entry = raw.subarray(start, i).toString("utf8");
+      start = i + 1;
+      const tab = entry.indexOf("\t");
+      if (tab >= 0) {
+        const relPath = entry.slice(tab + 1);
+        if (relPath) paths.add(relPath);
+      }
+    }
+  }
+  return [...paths].sort();
+}
+
 /**
- * Resolve the exact staged index blob (stage-0) and raw unquoted path for every staged A/C/M/R file.
+ * Resolve the exact staged index blob (stage-0) and raw unquoted path for every staged A/C/M/R file,
+ * plus any unmerged conflict paths (stage > 0) that `--diff-filter=ACMR` would omit.
  * Uses `-z` so non-ASCII (e.g. Chinese) filenames, spaces, and brackets are never mangled or trimmed.
  */
 function gitStagedBlobs(cwd) {
@@ -114,7 +134,8 @@ function gitStagedBlobs(cwd) {
       topLevel,
     });
   }
-  return { topLevel, items };
+  const unmerged = gitUnmergedPaths(topLevel);
+  return { topLevel, items, unmerged };
 }
 
 function gitDiffFiles(cwd, ref) {
@@ -132,15 +153,28 @@ function gitDiffFiles(cwd, ref) {
   return { topLevel, items };
 }
 
+function readGitAutocrlf(topLevel) {
+  let raw = "";
+  try {
+    raw = gitText(topLevel, ["config", "--type=bool-or-str", "--get", "core.autocrlf"]);
+  } catch (e) {
+    // Exit status 1 means the key is unset; older Git (< 2.18) rejects --type=bool-or-str with non-1 status.
+    if (e && e.status === 1) return false;
+    try {
+      raw = gitText(topLevel, ["config", "--get", "core.autocrlf"]);
+    } catch {
+      return false;
+    }
+  }
+  const value = raw.trim().toLowerCase();
+  // Both modes normalize on check-in; only "true" also produces CRLF on checkout.
+  return value === "true" || value === "input";
+}
+
 function gitAttributesFor(topLevel, relPaths) {
   const attrs = new Map();
   if (relPaths.length === 0) return attrs;
-  let autocrlf = false;
-  try {
-    const value = gitText(topLevel, ["config", "--type=bool-or-str", "--get", "core.autocrlf"]).trim().toLowerCase();
-    // Both modes normalize on check-in; only "true" also produces CRLF on checkout.
-    autocrlf = value === "true" || value === "input";
-  } catch { /* unset */ }
+  const autocrlf = readGitAutocrlf(topLevel);
 
   try {
     const raw = execFileSync(
@@ -406,6 +440,10 @@ async function runCheck(args, core) {
       const res = gitStagedBlobs(cwd);
       baseDir = res.topLevel;
       items = res.items;
+      for (const relPath of res.unmerged) {
+        const message = "Unchecked file: unmerged Git index conflict entry; resolve the conflict before checking";
+        violations.push({ file: relPath, code: "READ_FAILED", unchecked: true, message, detail: message });
+      }
       stagedAttrs = gitAttributesFor(res.topLevel, items.map((it) => it.relPath));
       if (items.length) stagedConfig = stagedConfigLoader(res.topLevel, core, violations);
     } catch (e) {
@@ -1347,6 +1385,31 @@ async function runFeedbackCmd(args, core) {
   process.exit(sub === "help" || sub === "--help" || sub === "-h" ? 0 : 2);
 }
 
+const MAX_PARENT_HINT_DEPTH = 3;
+
+function isTempBoundaryDir(dir) {
+  const a = path.resolve(dir);
+  const b = path.resolve(os.tmpdir());
+  return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+/** Match zero-config inference in src/config.ts: walk up to 3 parents, stopping at .git root or tmpdir. */
+function detectProjectHintsWithParents(startDir, detectProjectHints) {
+  let cur = path.resolve(startDir);
+  for (let depth = 0; depth <= MAX_PARENT_HINT_DEPTH; depth++) {
+    if (depth > 0 && isTempBoundaryDir(cur)) break;
+    const hints = detectProjectHints(cur);
+    if (hints.length > 0) {
+      return hints.map((h) => ({ ...h, sourcePath: path.join(cur, h.source), depth }));
+    }
+    if (fs.existsSync(path.join(cur, ".git"))) break;
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return [];
+}
+
 const [cmd, ...rest] = process.argv.slice(2);
 if (!cmd || cmd === "--help" || cmd === "-h") {
   console.log([
@@ -1404,8 +1467,12 @@ else if (cmd === "scan") {
   process.exit(res.ok ? 0 : 1);
 } else if (cmd === "hints") {
   const core = await loadCore();
-  const hints = core.detectProjectHints(path.resolve(process.cwd(), rest[0] || "."));
-  console.log(hints.length ? hints.map((h) => `${h.source}: ${h.detail}`).join("\n") : "No .editorconfig / .gitattributes / pom.xml / CMakeLists.txt encoding hints found.");
+  const hints = detectProjectHintsWithParents(path.resolve(process.cwd(), rest[0] || "."), core.detectProjectHints);
+  console.log(
+    hints.length
+      ? hints.map((h) => `${h.depth > 0 ? h.sourcePath : h.source}: ${h.detail}`).join("\n")
+      : "No .editorconfig / .gitattributes / pom.xml / CMakeLists.txt encoding hints found.",
+  );
 } else {
   failArg(`Unknown subcommand "${cmd}". Run "enpin --help".`);
 }

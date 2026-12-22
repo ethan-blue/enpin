@@ -84,7 +84,7 @@ const WRAPPER_VALUE_FLAGS: Readonly<Record<string, { readonly skip: RegExp; read
   nice: { skip: /^-n$|^--adjustment$/ },
   time: { skip: /^-[of]$|^--(?:output|format)$/ },
   exec: { skip: /^-a$|^--argv0$/ },
-  parallel: { skip: /^-[jnlINS]$|^--(?:jobs|max-args|max-lines|replace|results|tmpdir|sshlogin|sshdelay|delay|joblog|header|retries|timeout|workdir|tagstring|nice|memfree)$/ },
+  parallel: { skip: /^-[jnlINSd]$|^--(?:jobs|max-args|max-lines|replace|results|tmpdir|sshlogin|sshdelay|delay|joblog|header|retries|timeout|workdir|tagstring|nice|memfree|colsep|delimiter)$/ },
   npx: { skip: /^-p$|^--package$/, nested: /^-c$|^--call$/ },
   bunx: { skip: /^-p$|^--package$/ },
   uv: { skip: /^-p$|^--(?:python|directory|project)$/ },
@@ -291,9 +291,21 @@ function parseShellSegments(command: string): ShellSegment[] {
         const clobber = command[p] === "|";
         if (clobber) p++;
         if (command[p] === "&") {
-          // Descriptor duplication such as `2>&1` or `1>&2` — consume and ignore.
+          // Descriptor duplication (`2>&1`, `>&2`, `>&-`) only when immediately followed by `[0-9-]+`
+          // and a word/operator boundary; bash `>& word` redirects stdout+stderr to file `word`.
+          let q = p + 1;
+          while (q < len && /[0-9-]/.test(command[q])) q++;
+          const isDup = q > p + 1 && (q >= len || /[\s;|&<>()\r\n]/.test(command[q]));
+          if (isDup) {
+            i = q;
+            continue;
+          }
           p++;
-          while (p < len && /[0-9-]/.test(command[p])) p++;
+          if (fd === "1") {
+            tokens.push({ text: isAppend ? ">>" : ">", quoted: false, op: isAppend ? ">>" : ">" });
+          } else {
+            tokens.push({ text: `${fd}${isAppend ? ">>" : ">"}&`, quoted: false });
+          }
           i = p;
           continue;
         }
@@ -565,23 +577,28 @@ function headCommand(tokens: readonly ShellToken[]): string | null {
 /**
  * Bundled short-switch scan for sed/perl/ruby: `i` is in-place editing, while letters in `consuming`
  * (`-e`, `-M`, `-r`, `-f`, ...) take the rest of the token as their argument, so `-MFile::Copy`
- * or `-rminitest/autorun` never register as in-place.
+ * or `-rminitest/autorun` never register as in-place. Returns `takesNext` only when the first
+ * consuming letter ends the token and belongs to `separateValue`, preventing inline values like
+ * `-MEncode` or `-rdate` from skipping the following `-i` flag.
  */
-function hasInPlaceSwitch(arg: string, consuming: string): boolean {
-  if (!arg.startsWith("-") || arg === "--") return false;
-  if (arg.startsWith("--")) return /^--in-place(?:=|$)/.test(arg);
+function scanInPlaceSwitch(arg: string, consuming: string, separateValue: string): { inPlace: boolean; takesNext: boolean } {
+  if (!arg.startsWith("-") || arg === "--") return { inPlace: false, takesNext: false };
+  if (arg.startsWith("--")) return { inPlace: /^--in-place(?:=|$)/.test(arg), takesNext: false };
   for (let k = 1; k < arg.length; k++) {
     const ch = arg[k];
-    if (ch === "i") return true;
-    if (consuming.includes(ch)) return false;
+    if (ch === "i") return { inPlace: true, takesNext: false };
+    if (consuming.includes(ch)) {
+      return { inPlace: false, takesNext: k === arg.length - 1 && separateValue.includes(ch) };
+    }
   }
-  return false;
+  return { inPlace: false, takesNext: false };
 }
 
 /**
- * Scan interpreter/sed arguments up to the script name. A short switch ending in a `separateValue` letter
- * (`-sf x.sed`, `-ne 's/a/b/'`, `-M File::Copy`) and the long options in `longValueFlags` (`--expression`)
- * take the next token as their value, so that value is never mistaken for the script name.
+ * Scan interpreter/sed arguments up to the script name. A short switch whose consuming letter ends the
+ * token and belongs to `separateValue` (`-sf x.sed`, `-ne 's/a/b/'`, `-M File::Copy`) and the long
+ * options in `longValueFlags` (`--expression`) take the next token as their value, so that value is
+ * never mistaken for the script name.
  */
 function hasInPlaceFlag(args: readonly ShellToken[], consuming: string, separateValue: string, longValueFlags?: RegExp): boolean {
   for (let j = 0; j < args.length; j++) {
@@ -589,8 +606,9 @@ function hasInPlaceFlag(args: readonly ShellToken[], consuming: string, separate
     if (a.op || a.text === "--") break;
     if (!a.text.trim()) continue;
     if (!a.text.startsWith("-")) break;
-    if (hasInPlaceSwitch(a.text, consuming)) return true;
-    if ((!a.text.startsWith("--") && separateValue.includes(a.text[a.text.length - 1])) || longValueFlags?.test(a.text)) j++;
+    const sw = scanInPlaceSwitch(a.text, consuming, separateValue);
+    if (sw.inPlace) return true;
+    if (sw.takesNext || longValueFlags?.test(a.text)) j++;
   }
   return false;
 }
@@ -833,7 +851,7 @@ function inspectSegment(seg: ShellSegment, fullRaw: string, depth: number, cwd: 
   }
 
   if (cmd === "perl" || cmd === "ruby") {
-    if (hasInPlaceFlag(args, cmd === "perl" ? "eEMIdxCDF" : "reEIKFxXC", cmd === "perl" ? "eEMI" : "reEIKF")) return inplaceHazard(raw, inplaceDetail);
+    if (hasInPlaceFlag(args, cmd === "perl" ? "eEMIdxCDF" : "reEIKFxXC", cmd === "perl" ? "eEMI" : "reEIKFC")) return inplaceHazard(raw, inplaceDetail);
   }
 
   if (cmd === "awk" || cmd === "gawk") {

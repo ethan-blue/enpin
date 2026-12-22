@@ -1185,12 +1185,118 @@ pub enum PatchFileOp {
     Update { path: String, move_to: Option<String>, hunks: Vec<Vec<String>> },
 }
 
+#[derive(Debug, Clone)]
+struct ParsedHunk {
+    old_start: Option<usize>,
+    header: Option<String>,
+    at_end_of_file: bool,
+    old_no_newline_at_eof: bool,
+    new_no_newline_at_eof: bool,
+    old_lines: Vec<String>,
+    new_lines: Vec<String>,
+}
+
+fn is_codex_header(line: &str) -> bool {
+    line.trim() == "*** End Patch"
+        || line.starts_with("*** Update File: ")
+        || line.starts_with("*** Add File: ")
+        || line.starts_with("*** Delete File: ")
+}
+
+fn parse_hunk_header(line: &str) -> (Option<usize>, Option<String>) {
+    if let Some(cap) = unified_eof::HEADER.captures(line) {
+        let old_start = cap.get(1).and_then(|m| m.as_str().parse::<usize>().ok());
+        // Extract optional function/context header after the closing `@@`.
+        let header = line
+            .strip_prefix("@@ ")
+            .and_then(|rest| rest.split_once(" @@"))
+            .map(|(_, tail)| tail.trim())
+            .filter(|t| !t.is_empty())
+            .map(str::to_string);
+        (old_start, header)
+    } else if let Some(rest) = line.strip_prefix("@@") {
+        let header = rest.trim();
+        let header = (!header.is_empty()).then(|| header.to_string());
+        (None, header)
+    } else {
+        (None, None)
+    }
+}
+
+fn build_parsed_hunk(
+    hunk: &[String],
+    old_start: Option<usize>,
+    header: Option<String>,
+    mut at_end_of_file: bool,
+) -> ParsedHunk {
+    let mut old_lines = Vec::new();
+    let mut new_lines = Vec::new();
+    let mut old_no_newline_at_eof = false;
+    let mut new_no_newline_at_eof = false;
+    let mut last_kind: Option<char> = None;
+
+    for l in hunk {
+        if l == unified_eof::NO_NEWLINE {
+            match last_kind {
+                Some('-') => old_no_newline_at_eof = true,
+                Some('+') => new_no_newline_at_eof = true,
+                Some(' ') => {
+                    old_no_newline_at_eof = true;
+                    new_no_newline_at_eof = true;
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if l == "*** End of File" {
+            at_end_of_file = true;
+            break;
+        }
+        if let Some(rest) = l.strip_prefix('-') {
+            old_lines.push(rest.to_string());
+            last_kind = Some('-');
+        } else if let Some(rest) = l.strip_prefix('+') {
+            new_lines.push(rest.to_string());
+            last_kind = Some('+');
+        } else if let Some(rest) = l.strip_prefix(' ') {
+            old_lines.push(rest.to_string());
+            new_lines.push(rest.to_string());
+            last_kind = Some(' ');
+        } else {
+            old_lines.push(l.clone());
+            new_lines.push(l.clone());
+            last_kind = Some(' ');
+        }
+    }
+
+    ParsedHunk {
+        old_start,
+        header,
+        at_end_of_file,
+        old_no_newline_at_eof,
+        new_no_newline_at_eof,
+        old_lines,
+        new_lines,
+    }
+}
+
 /// Parse Codex `*** Begin Patch` or standard unified diff multi-file patches cleanly in memory.
 pub fn parse_multi_file_patch(patch_text: &str) -> Result<Vec<PatchFileOp>, String> {
     if unified_batch_eof::matches(patch_text) {
         return unified_batch_eof::parse(patch_text).map(|(ops, _)| ops);
     }
-    parse_legacy_multi_file_patch(patch_text)
+    parse_legacy_multi_file_patch_meta(patch_text).map(|(ops, _)| ops)
+}
+
+fn parse_multi_file_patch_with_meta(
+    patch_text: &str,
+) -> Result<(Vec<PatchFileOp>, Vec<Option<Vec<ParsedHunk>>>), String> {
+    if unified_batch_eof::matches(patch_text) {
+        let (ops, _) = unified_batch_eof::parse(patch_text)?;
+        let meta = vec![None; ops.len()];
+        return Ok((ops, meta));
+    }
+    parse_legacy_multi_file_patch_meta(patch_text)
 }
 
 /// Resolve a `--- `/`+++ ` header field: drop an optional GNU `\t<timestamp>` suffix and strip `a/` or `b/`
@@ -1258,10 +1364,13 @@ fn consume_hunk_body(raw_lines: &[&str], mut i: usize, counts: Option<(usize, us
     Ok((hunk, i))
 }
 
-fn parse_legacy_multi_file_patch(patch_text: &str) -> Result<Vec<PatchFileOp>, String> {
+fn parse_legacy_multi_file_patch_meta(
+    patch_text: &str,
+) -> Result<(Vec<PatchFileOp>, Vec<Option<Vec<ParsedHunk>>>), String> {
     let lf = normalize_lf(patch_text);
     let raw_lines: Vec<&str> = lf.lines().collect();
     let mut ops: Vec<PatchFileOp> = Vec::new();
+    let mut parsed_meta: Vec<Option<Vec<ParsedHunk>>> = Vec::new();
     let mut i = 0usize;
 
     // Codex `*** Begin Patch` envelope
@@ -1270,66 +1379,137 @@ fn parse_legacy_multi_file_patch(patch_text: &str) -> Result<Vec<PatchFileOp>, S
             i += 1;
         }
         i += 1;
+        let mut saw_end = false;
         while i < raw_lines.len() {
             let line = raw_lines[i];
             if line.trim() == "*** End Patch" {
+                saw_end = true;
                 break;
+            }
+            if line.trim().is_empty() {
+                i += 1;
+                continue;
             }
             if let Some(p) = line.strip_prefix("*** Add File: ") {
                 let path = p.trim().to_string();
+                if path.is_empty() {
+                    return Err(format!("[INVALID_INPUT; not_applied] Missing path in \"{line}\"."));
+                }
                 i += 1;
                 let mut content_lines = Vec::new();
-                while i < raw_lines.len() && !raw_lines[i].starts_with("*** ") {
+                let mut no_trailing_nl = false;
+                while i < raw_lines.len() && !is_codex_header(raw_lines[i]) {
                     let l = raw_lines[i];
-                    content_lines.push(l.strip_prefix('+').unwrap_or(l));
-                    i += 1;
+                    if l == "*** End of File" || l.starts_with(unified_eof::NO_NEWLINE) {
+                        no_trailing_nl = true;
+                        i += 1;
+                        continue;
+                    }
+                    if l.starts_with("*** ") {
+                        return Err(format!(
+                            "[INVALID_INPUT; not_applied] Unexpected directive in Add File \"{path}\" at line {}: {l}",
+                            i + 1
+                        ));
+                    }
+                    if let Some(rest) = l.strip_prefix('+') {
+                        content_lines.push(rest);
+                        i += 1;
+                    } else {
+                        return Err(format!(
+                            "[INVALID_INPUT; not_applied] Add File \"{path}\" line {} must start with '+'.",
+                            i + 1
+                        ));
+                    }
                 }
                 let mut content = content_lines.join("\n");
-                if !content.is_empty() {
+                if !content.is_empty() && !no_trailing_nl {
                     content.push('\n');
                 }
+                parsed_meta.push(None);
                 ops.push(PatchFileOp::Add { path, content });
             } else if let Some(p) = line.strip_prefix("*** Delete File: ") {
-                ops.push(PatchFileOp::Delete { path: p.trim().to_string() });
+                let path = p.trim().to_string();
+                if path.is_empty() {
+                    return Err(format!("[INVALID_INPUT; not_applied] Missing path in \"{line}\"."));
+                }
+                parsed_meta.push(None);
+                ops.push(PatchFileOp::Delete { path });
                 i += 1;
             } else if let Some(p) = line.strip_prefix("*** Update File: ") {
                 let path = p.trim().to_string();
+                if path.is_empty() {
+                    return Err(format!("[INVALID_INPUT; not_applied] Missing path in \"{line}\"."));
+                }
                 i += 1;
                 let mut move_to = None;
                 if i < raw_lines.len() {
                     if let Some(mp) = raw_lines[i].strip_prefix("*** Move to: ") {
-                        move_to = Some(mp.trim().to_string());
+                        let dest = mp.trim().to_string();
+                        if dest.is_empty() {
+                            return Err(format!(
+                                "[INVALID_INPUT; not_applied] Missing destination in \"{}\".",
+                                raw_lines[i]
+                            ));
+                        }
+                        move_to = Some(dest);
                         i += 1;
                     }
                 }
                 let mut hunks: Vec<Vec<String>> = Vec::new();
-                while i < raw_lines.len() && !raw_lines[i].starts_with("*** ") {
-                    if raw_lines[i].starts_with("@@") {
+                let mut parsed_hunks: Vec<ParsedHunk> = Vec::new();
+                while i < raw_lines.len() && !is_codex_header(raw_lines[i]) {
+                    let hdr_line = raw_lines[i];
+                    if hdr_line.starts_with("@@") {
+                        let (old_start, header) = parse_hunk_header(hdr_line);
                         i += 1;
                         let mut hunk = Vec::new();
+                        let mut at_end_of_file = false;
                         while i < raw_lines.len()
                             && !raw_lines[i].starts_with("@@")
-                            && !raw_lines[i].starts_with("*** ")
+                            && !is_codex_header(raw_lines[i])
                         {
+                            if raw_lines[i] == "*** End of File" {
+                                at_end_of_file = true;
+                                i += 1;
+                                break;
+                            }
                             hunk.push(raw_lines[i].to_string());
                             i += 1;
                         }
                         if !hunk.is_empty() {
+                            parsed_hunks.push(build_parsed_hunk(
+                                &hunk,
+                                old_start,
+                                header,
+                                at_end_of_file,
+                            ));
                             hunks.push(hunk);
                         }
-                    } else {
+                    } else if hdr_line.trim().is_empty() {
                         i += 1;
+                    } else {
+                        return Err(format!(
+                            "[INVALID_INPUT; not_applied] Unexpected directive or line in Update File \"{path}\" at line {}: {hdr_line}",
+                            i + 1
+                        ));
                     }
                 }
+                parsed_meta.push(Some(parsed_hunks));
                 ops.push(PatchFileOp::Update { path, move_to, hunks });
             } else {
-                i += 1;
+                return Err(format!(
+                    "[INVALID_INPUT; not_applied] Unexpected Codex patch directive at line {}: {line}",
+                    i + 1
+                ));
             }
+        }
+        if !saw_end {
+            return Err("[INVALID_INPUT; not_applied] Missing \"*** End Patch\" terminator.".into());
         }
         return if ops.is_empty() {
             Err("[INVALID_INPUT; not_applied] Patch contains no file operations.".into())
         } else {
-            Ok(ops)
+            Ok((ops, parsed_meta))
         };
     }
 
@@ -1340,18 +1520,23 @@ fn parse_legacy_multi_file_patch(patch_text: &str) -> Result<Vec<PatchFileOp>, S
             let new_p = diff_header_path(&raw_lines[i + 1][4..], "b/");
             i += 2;
             let mut hunks: Vec<Vec<String>> = Vec::new();
+            let mut parsed_hunks: Vec<ParsedHunk> = Vec::new();
             while i < raw_lines.len() {
                 if let Some(h) = unified_eof::HEADER.captures(raw_lines[i]) {
+                    let (old_start, header) = parse_hunk_header(raw_lines[i]);
                     let count = |idx: usize| h.get(idx).and_then(|m| m.as_str().parse::<usize>().ok()).unwrap_or(1);
                     let (hunk, next) = consume_hunk_body(&raw_lines, i + 1, Some((count(2), count(4))))?;
                     i = next;
                     if !hunk.is_empty() {
+                        parsed_hunks.push(build_parsed_hunk(&hunk, old_start, header, false));
                         hunks.push(hunk);
                     }
                 } else if raw_lines[i].starts_with("@@") {
+                    let (old_start, header) = parse_hunk_header(raw_lines[i]);
                     let (hunk, next) = consume_hunk_body(&raw_lines, i + 1, None)?;
                     i = next;
                     if !hunk.is_empty() {
+                        parsed_hunks.push(build_parsed_hunk(&hunk, old_start, header, false));
                         hunks.push(hunk);
                     }
                 } else if raw_lines[i].starts_with("diff --git ")
@@ -1375,10 +1560,13 @@ fn parse_legacy_multi_file_patch(patch_text: &str) -> Result<Vec<PatchFileOp>, S
                 }
                 let mut s = content.join("\n");
                 if !s.is_empty() { s.push('\n'); }
+                parsed_meta.push(None);
                 ops.push(PatchFileOp::Add { path: new_p.to_string(), content: s });
             } else if new_p == "/dev/null" {
+                parsed_meta.push(None);
                 ops.push(PatchFileOp::Delete { path: old_p.to_string() });
             } else {
+                parsed_meta.push(Some(parsed_hunks));
                 ops.push(PatchFileOp::Update { path: new_p.to_string(), move_to: None, hunks });
             }
         } else {
@@ -1389,7 +1577,7 @@ fn parse_legacy_multi_file_patch(patch_text: &str) -> Result<Vec<PatchFileOp>, S
     if ops.is_empty() {
         Err("[INVALID_INPUT; not_applied] Unrecognized or empty patch format.".into())
     } else {
-        Ok(ops)
+        Ok((ops, parsed_meta))
     }
 }
 
@@ -1459,6 +1647,9 @@ fn try_indexed_line_hunks(before: &str, hunks: &[Vec<String>]) -> Option<Result<
     let mut blocks = Vec::with_capacity(hunks.len());
     let mut pattern_bytes = 0usize;
     for hunk in hunks {
+        if hunk.iter().any(|l| l == unified_eof::NO_NEWLINE || l == "*** End of File") {
+            return None;
+        }
         let (mut needle, mut repl) = (String::new(), String::new());
         build_hunk_blocks(hunk, &mut needle, &mut repl);
         if !(8..=2048).contains(&needle.len()) || repl.len() > 4096
@@ -1486,6 +1677,9 @@ fn try_indexed_line_hunks(before: &str, hunks: &[Vec<String>]) -> Option<Result<
     let mut total = 0usize;
     for (line_id, line) in lines.iter().enumerate() {
         for hit in finder.find_overlapping_iter(line.as_bytes()) {
+            if hit.start() != 0 || hit.end() != line.len() {
+                continue;
+            }
             total += 1;
             if total > max_matches { return None; }
             *matches[hit.pattern().as_usize()].entry(line_id).or_default() += 1;
@@ -1501,16 +1695,21 @@ fn try_indexed_line_hunks(before: &str, hunks: &[Vec<String>]) -> Option<Result<
         }
         if needle == repl { continue; }
         let line = &mut lines[line_id];
-        let pos = line.find(needle)?;
-        if line.len() - needle.len() + repl.len() > 64 * 1024 { return None; }
+        if line.as_ref() != needle.as_str() { return None; }
+        if repl.len() > 64 * 1024 { return None; }
         for hit in finder.find_overlapping_iter(line.as_bytes()) {
-            // Multiple hits of the same pattern on this line remove one entry.
+            if hit.start() != 0 || hit.end() != line.len() {
+                continue;
+            }
             if let Some(count) = matches[hit.pattern().as_usize()].remove(&line_id) {
                 total -= count;
             }
         }
-        line.to_mut().replace_range(pos..pos + needle.len(), repl);
+        *line = Cow::Owned(repl.clone());
         for hit in finder.find_overlapping_iter(line.as_bytes()) {
+            if hit.start() != 0 || hit.end() != line.len() {
+                continue;
+            }
             total += 1;
             if total > max_matches { return None; }
             *matches[hit.pattern().as_usize()].entry(line_id).or_default() += 1;
@@ -1522,6 +1721,289 @@ fn try_indexed_line_hunks(before: &str, hunks: &[Vec<String>]) -> Option<Result<
         result.push_str(&line);
     }
     Some(Ok(result))
+}
+
+fn lines_match_at(lines: &[String], at: usize, expected: &[String]) -> bool {
+    at.checked_add(expected.len())
+        .is_some_and(|end| end <= lines.len() && lines[at..end] == *expected)
+}
+
+fn find_whole_line_matches(lines: &[String], pattern: &[String]) -> Vec<usize> {
+    if pattern.is_empty() || pattern.len() > lines.len() {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    let max_start = lines.len() - pattern.len();
+    for pos in 0..=max_start {
+        if lines[pos..pos + pattern.len()] == *pattern {
+            hits.push(pos);
+        }
+    }
+    hits
+}
+
+fn find_unique_header_line(lines: &[String], header: &str) -> Option<usize> {
+    let mut found = None;
+    for (pos, line) in lines.iter().enumerate() {
+        if !line.contains(header) {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        found = Some(pos);
+    }
+    found
+}
+
+fn try_indexed_parsed_hunks(before: &str, hunks: &[ParsedHunk]) -> Option<Result<String, String>> {
+    use std::collections::{BTreeMap, HashSet};
+
+    if !(64 * 1024..=16 * 1024 * 1024).contains(&before.len())
+        || !(MIN_DENSE_HUNKS..=2048).contains(&hunks.len())
+    {
+        return None;
+    }
+    let mut blocks = Vec::with_capacity(hunks.len());
+    let mut pattern_bytes = 0usize;
+    for h in hunks {
+        if h.old_start.is_some()
+            || h.header.is_some()
+            || h.at_end_of_file
+            || h.old_no_newline_at_eof
+            || h.new_no_newline_at_eof
+            || h.old_lines.len() != 1
+            || h.new_lines.len() != 1
+        {
+            return None;
+        }
+        let needle = &h.old_lines[0];
+        let repl = &h.new_lines[0];
+        if !(8..=2048).contains(&needle.len())
+            || repl.len() > 4096
+            || memchr::memchr2(b'\n', b'\r', needle.as_bytes()).is_some()
+            || memchr::memchr2(b'\n', b'\r', repl.as_bytes()).is_some()
+        {
+            return None;
+        }
+        pattern_bytes += needle.len();
+        if pattern_bytes > MAX_DENSE_HUNK_PATTERN_BYTES {
+            return None;
+        }
+        blocks.push((needle, repl));
+    }
+    let mut distinct = HashSet::with_capacity(blocks.len());
+    if !blocks.iter().all(|(needle, _)| distinct.insert(*needle)) {
+        return None;
+    }
+    let finder = build_dense_hunk_matcher(blocks.iter().map(|(needle, _)| *needle))?;
+    let mut lines = Vec::new();
+    for line in before.split('\n') {
+        if lines.len() == 256 * 1024 || line.len() > 64 * 1024 {
+            return None;
+        }
+        lines.push(Cow::Borrowed(line));
+    }
+    let mut matches = vec![BTreeMap::<usize, usize>::new(); blocks.len()];
+    let max_matches = hunks.len() * 8;
+    let mut total = 0usize;
+    for (line_id, line) in lines.iter().enumerate() {
+        for hit in finder.find_overlapping_iter(line.as_bytes()) {
+            if hit.start() != 0 || hit.end() != line.len() {
+                continue;
+            }
+            total += 1;
+            if total > max_matches {
+                return None;
+            }
+            *matches[hit.pattern().as_usize()].entry(line_id).or_default() += 1;
+        }
+    }
+    for (hi, (needle, repl)) in blocks.iter().enumerate() {
+        let line_hits = &matches[hi];
+        let Some((&line_id, &count)) = line_hits.first_key_value() else {
+            return Some(Err(format!("[NO_MATCH; not_applied] Hunk #{hi} context not found in target file.")));
+        };
+        if line_hits.len() > 1 || count > 1 {
+            return Some(Err(format!("[AMBIGUOUS_MATCH; not_applied] Hunk #{hi} matched multiple locations.")));
+        }
+        if needle == repl {
+            continue;
+        }
+        let line = &mut lines[line_id];
+        if line.as_ref() != needle.as_str() {
+            return None;
+        }
+        for hit in finder.find_overlapping_iter(line.as_bytes()) {
+            if hit.start() != 0 || hit.end() != line.len() {
+                continue;
+            }
+            if let Some(count) = matches[hit.pattern().as_usize()].remove(&line_id) {
+                total -= count;
+            }
+        }
+        *line = Cow::Owned((*repl).clone());
+        for hit in finder.find_overlapping_iter(line.as_bytes()) {
+            if hit.start() != 0 || hit.end() != line.len() {
+                continue;
+            }
+            total += 1;
+            if total > max_matches {
+                return None;
+            }
+            *matches[hit.pattern().as_usize()].entry(line_id).or_default() += 1;
+        }
+    }
+    let mut result = String::with_capacity(before.len());
+    for (i, line) in lines.into_iter().enumerate() {
+        if i != 0 {
+            result.push('\n');
+        }
+        result.push_str(&line);
+    }
+    Some(Ok(result))
+}
+
+#[inline]
+fn dispatch_parsed_hunks(before: &str, hunks: &[ParsedHunk]) -> Result<String, String> {
+    if hunks.len() < MIN_DENSE_HUNKS {
+        apply_parsed_hunks_to_text(before, hunks)
+    } else {
+        let normalized = normalize_lf(before);
+        if let Some(result) = try_indexed_parsed_hunks(&normalized, hunks) {
+            return result;
+        }
+        apply_parsed_hunks_to_text(&normalized, hunks)
+    }
+}
+
+fn apply_parsed_hunks_to_text(before: &str, hunks: &[ParsedHunk]) -> Result<String, String> {
+    let norm = normalize_lf(before);
+    let mut lines: Vec<String> = if norm.is_empty() {
+        Vec::new()
+    } else {
+        norm.split_terminator('\n').map(str::to_string).collect()
+    };
+    let mut has_trailing_nl = norm.ends_with('\n');
+    let mut line_delta: isize = 0;
+
+    for (hi, h) in hunks.iter().enumerate() {
+        if h.old_lines.is_empty() {
+            if h.new_lines.is_empty() {
+                continue;
+            }
+            let insert_at = if lines.is_empty() {
+                has_trailing_nl = !h.new_no_newline_at_eof;
+                0
+            } else if h.old_start == Some(0) {
+                0
+            } else if let Some(os) = h.old_start {
+                let adjusted = os as isize + line_delta;
+                if adjusted < 0 || (adjusted as usize) > lines.len() {
+                    return Err(format!(
+                        "[INVALID_INPUT; not_applied] Hunk #{hi} insertion line {os} is out of bounds."
+                    ));
+                }
+                adjusted as usize
+            } else {
+                return Err(format!(
+                    "[INVALID_INPUT; not_applied] Hunk #{hi} has no context lines and no valid insertion line."
+                ));
+            };
+            let at_eof = insert_at == lines.len();
+            if at_eof && h.new_no_newline_at_eof {
+                has_trailing_nl = false;
+            }
+            lines.splice(insert_at..insert_at, h.new_lines.iter().cloned());
+            line_delta += h.new_lines.len() as isize;
+            continue;
+        }
+
+        let at = if h.at_end_of_file {
+            let Some(pos) = lines.len().checked_sub(h.old_lines.len()) else {
+                return Err(format!(
+                    "[NO_MATCH; not_applied] Hunk #{hi} marked End of File did not match the end of the file."
+                ));
+            };
+            if !lines_match_at(&lines, pos, &h.old_lines) {
+                return Err(format!(
+                    "[NO_MATCH; not_applied] Hunk #{hi} marked End of File did not match the end of the file."
+                ));
+            }
+            pos
+        } else {
+            let anchored = h.old_start.filter(|&os| os >= 1).and_then(|os| {
+                let base = os - 1;
+                let adj = base as isize + line_delta;
+                if adj >= 0 && lines_match_at(&lines, adj as usize, &h.old_lines) {
+                    Some(adj as usize)
+                } else if lines_match_at(&lines, base, &h.old_lines) {
+                    Some(base)
+                } else {
+                    None
+                }
+            });
+
+            if let Some(pos) = anchored {
+                pos
+            } else {
+                let hits = find_whole_line_matches(&lines, &h.old_lines);
+                if hits.is_empty() {
+                    return Err(format!(
+                        "[NO_MATCH; not_applied] Hunk #{hi} context not found in target file."
+                    ));
+                }
+                if hits.len() == 1 {
+                    hits[0]
+                } else if let Some(ref hdr) = h.header {
+                    let header_line = find_unique_header_line(&lines, hdr);
+                    let narrowed = header_line.and_then(|hl| {
+                        if hits.contains(&(hl + 1)) {
+                            Some(hl + 1)
+                        } else {
+                            let after: Vec<usize> =
+                                hits.iter().copied().filter(|&p| p >= hl).collect();
+                            (after.len() == 1).then(|| after[0])
+                        }
+                    });
+                    narrowed.ok_or_else(|| {
+                        format!(
+                            "[AMBIGUOUS_MATCH; not_applied] Hunk #{hi} matched multiple locations."
+                        )
+                    })?
+                } else {
+                    return Err(format!(
+                        "[AMBIGUOUS_MATCH; not_applied] Hunk #{hi} matched multiple locations."
+                    ));
+                }
+            }
+        };
+
+        let old_len = h.old_lines.len();
+        let touches_eof = at + old_len == lines.len();
+        if h.new_lines.is_empty() {
+            lines.splice(at..at + old_len, std::iter::empty());
+        } else {
+            lines.splice(at..at + old_len, h.new_lines.iter().cloned());
+            if touches_eof {
+                if h.new_no_newline_at_eof {
+                    has_trailing_nl = false;
+                } else if h.old_no_newline_at_eof {
+                    has_trailing_nl = true;
+                }
+            }
+        }
+        line_delta += h.new_lines.len() as isize - old_len as isize;
+    }
+
+    if lines.is_empty() {
+        return Ok(String::new());
+    }
+    let mut out = lines.join("\n");
+    if has_trailing_nl {
+        out.push('\n');
+    }
+    Ok(out)
 }
 
 // Keep indexed dispatch out of the sequential planner. This preserves the
@@ -1545,49 +2027,13 @@ fn apply_dense_or_fallback(before: &str, hunks: &[Vec<String>]) -> Result<String
     apply_hunks_to_text(&normalized, hunks)
 }
 
-/// Apply parsed hunks to a single file's LF-normalized text.
+/// Apply parsed hunks to a single file's LF-normalized text using whole-line matching.
 pub fn apply_hunks_to_text(before: &str, hunks: &[Vec<String>]) -> Result<String, String> {
-    let mut cur = normalize_lf(before);
-    for (hi, hunk) in hunks.iter().enumerate() {
-        let mut old_block = Vec::new();
-        let mut new_block = Vec::new();
-        for l in hunk {
-            if l == "\\ No newline at end of file" {
-                continue;
-            }
-            if let Some(rest) = l.strip_prefix('-') {
-                old_block.push(rest);
-            } else if let Some(rest) = l.strip_prefix('+') {
-                new_block.push(rest);
-            } else if let Some(rest) = l.strip_prefix(' ') {
-                old_block.push(rest);
-                new_block.push(rest);
-            } else {
-                old_block.push(l.as_str());
-                new_block.push(l.as_str());
-            }
-        }
-        let needle = old_block.join("\n");
-        let repl = new_block.join("\n");
-        if needle.is_empty() {
-            let owned = cur.to_mut();
-            owned.push_str(&repl);
-            continue;
-        }
-        let pos = cur.find(&needle).ok_or_else(|| {
-            format!("[NO_MATCH; not_applied] Hunk #{hi} context not found in target file.")
-        })?;
-        let step = needle.chars().next().map(|c| c.len_utf8()).unwrap_or(1);
-        if cur[pos + step..].contains(&needle) {
-            return Err(format!("[AMBIGUOUS_MATCH; not_applied] Hunk #{hi} matched multiple locations."));
-        }
-        // Reuse one text buffer across sequential hunks. Even identical
-        // replacements must pass the missing/overlap checks above.
-        if needle != repl {
-            cur.to_mut().replace_range(pos..pos + needle.len(), &repl);
-        }
-    }
-    Ok(cur.into_owned())
+    let parsed: Vec<ParsedHunk> = hunks
+        .iter()
+        .map(|h| build_parsed_hunk(h, None, None, false))
+        .collect();
+    apply_parsed_hunks_to_text(before, &parsed)
 }
 
 
@@ -1768,9 +2214,15 @@ fn plan_single_patch(before: &str, patch: &str) -> Result<String, String> {
         return unified_eof::plan(before, patch);
     }
     require_existing_standard_patch(patch)?;
-    match parse_multi_file_patch(patch)?.as_slice() {
-        [PatchFileOp::Update { move_to: None, hunks, .. }] => dispatch_patch_hunks(before, hunks),
-        [PatchFileOp::Update { move_to: Some(_), .. }] => Err(
+    let (ops, meta) = parse_multi_file_patch_with_meta(patch)?;
+    match (ops.as_slice(), meta.as_slice()) {
+        ([PatchFileOp::Update { move_to: None, .. }], [Some(parsed)]) => {
+            dispatch_parsed_hunks(before, parsed)
+        }
+        ([PatchFileOp::Update { move_to: None, hunks, .. }], _) => {
+            dispatch_patch_hunks(before, hunks)
+        }
+        ([PatchFileOp::Update { move_to: Some(_), .. }], _) => Err(
             "[INVALID_INPUT; not_applied] Single-file edit does not support a Move; use patch.".into(),
         ),
         _ => Err(
@@ -1939,11 +2391,12 @@ fn execute_apply_patch_inner(
     receipt: &mut Option<PatchCommitReceipt>,
     #[cfg(test)] mut before_commit: impl FnMut(PatchTestPoint) -> Result<(), String>,
 ) -> Result<ApplyPatchResult, String> {
-    let (ops, standard_hunks) = if unified_batch_eof::matches(patch_text) {
+    let (ops, standard_hunks, parsed_hunks) = if unified_batch_eof::matches(patch_text) {
         let (ops, sections) = unified_batch_eof::parse(patch_text)?;
-        (ops, Some(sections))
+        (ops, Some(sections), None)
     } else {
-        (parse_legacy_multi_file_patch(patch_text)?, None)
+        let (ops, meta) = parse_legacy_multi_file_patch_meta(patch_text)?;
+        (ops, None, Some(meta))
     };
 
     struct ResolvedTarget {
@@ -2140,6 +2593,8 @@ fn execute_apply_patch_inner(
                     }
                     let next_text = if let Some(standard_patch) = standard_hunks.as_ref().and_then(|sections| sections.get(&idx)) {
                         unified_eof::plan_batch_section(&snap.text, standard_patch)?
+                    } else if let Some(parsed) = parsed_hunks.as_ref().and_then(|m| m.get(idx)).and_then(Option::as_deref) {
+                        dispatch_parsed_hunks(&snap.text, parsed)?
                     } else {
                         dispatch_patch_hunks(&snap.text, hunks)?
                     };
@@ -2462,49 +2917,60 @@ fn execute_apply_patch_inner(
 mod dense_hunk_tests {
     use super::*;
 
-    // Previous planner used as an exact behavior oracle, never in production.
+    // Whole-line reference oracle matching the line-aligned patch semantics.
     fn baseline_hunks(before: &str, hunks: &[Vec<String>]) -> Result<String, String> {
-        let mut cur = normalize_lf(before);
+        let norm = normalize_lf(before);
+        let mut lines: Vec<String> = if norm.is_empty() {
+            Vec::new()
+        } else {
+            norm.split_terminator('\n').map(str::to_string).collect()
+        };
+        let mut has_trailing_nl = norm.ends_with('\n');
         for (hi, hunk) in hunks.iter().enumerate() {
-            let mut old_block = Vec::new();
-            let mut new_block = Vec::new();
-            for l in hunk {
-                if l == "\\ No newline at end of file" {
+            let parsed = build_parsed_hunk(hunk, None, None, false);
+            if parsed.old_lines.is_empty() {
+                if parsed.new_lines.is_empty() {
                     continue;
                 }
-                if let Some(rest) = l.strip_prefix('-') {
-                    old_block.push(rest);
-                } else if let Some(rest) = l.strip_prefix('+') {
-                    new_block.push(rest);
-                } else if let Some(rest) = l.strip_prefix(' ') {
-                    old_block.push(rest);
-                    new_block.push(rest);
-                } else {
-                    old_block.push(l.as_str());
-                    new_block.push(l.as_str());
+                if lines.is_empty() {
+                    has_trailing_nl = !parsed.new_no_newline_at_eof;
+                    lines.extend(parsed.new_lines);
+                    continue;
                 }
+                return Err(format!(
+                    "[INVALID_INPUT; not_applied] Hunk #{hi} has no context lines and no valid insertion line."
+                ));
             }
-            let needle = old_block.join("\n");
-            let repl = new_block.join("\n");
-            if needle.is_empty() {
-                let owned = cur.to_mut();
-                owned.push_str(&repl);
-                continue;
-            }
-            let pos = cur.find(&needle).ok_or_else(|| {
-                format!("[NO_MATCH; not_applied] Hunk #{hi} context not found in target file.")
-            })?;
-            let step = needle.chars().next().map(|c| c.len_utf8()).unwrap_or(1);
-            if cur[pos + step..].contains(&needle) {
+            let hits = find_whole_line_matches(&lines, &parsed.old_lines);
+            let Some(&at) = hits.first() else {
+                return Err(format!("[NO_MATCH; not_applied] Hunk #{hi} context not found in target file."));
+            };
+            if hits.len() > 1 {
                 return Err(format!("[AMBIGUOUS_MATCH; not_applied] Hunk #{hi} matched multiple locations."));
             }
-            let mut next = String::with_capacity(cur.len() + repl.len());
-            next.push_str(&cur[..pos]);
-            next.push_str(&repl);
-            next.push_str(&cur[pos + needle.len()..]);
-            cur = Cow::Owned(next);
+            let old_len = parsed.old_lines.len();
+            let touches_eof = at + old_len == lines.len();
+            if parsed.new_lines.is_empty() {
+                lines.splice(at..at + old_len, std::iter::empty());
+            } else {
+                lines.splice(at..at + old_len, parsed.new_lines);
+                if touches_eof {
+                    if parsed.new_no_newline_at_eof {
+                        has_trailing_nl = false;
+                    } else if parsed.old_no_newline_at_eof {
+                        has_trailing_nl = true;
+                    }
+                }
+            }
         }
-        Ok(cur.into_owned())
+        if lines.is_empty() {
+            return Ok(String::new());
+        }
+        let mut out = lines.join("\n");
+        if has_trailing_nl {
+            out.push('\n');
+        }
+        Ok(out)
     }
 
     fn h(lines: &[&str]) -> Vec<String> {
@@ -2517,16 +2983,15 @@ mod dense_hunk_tests {
             h(&["-第一行", "+开始"]),
             h(&["-开始", "+起点"]),
             h(&["-", "-末尾", "+", "+结束", "\\ No newline at end of file"]),
-            h(&["+。"]),
         ];
         let before = "第一行\r\n\r\n末尾";
-        assert_eq!(dispatch_patch_hunks(before, &work).unwrap(), "起点\n\n结束。");
+        assert_eq!(dispatch_patch_hunks(before, &work).unwrap(), "起点\n\n结束");
         assert_eq!(dispatch_patch_hunks(before, &work), baseline_hunks(before, &work));
         let mixed_roles = [
             h(&[" ", " 保留", "-末尾", "+改", "\\ No newline at end of file"]),
             h(&[" 保留", "-改", "++plus", "+-minus"]),
         ];
-        assert_eq!(dispatch_patch_hunks("\n保留\n末尾\n", &mixed_roles).unwrap(), "\n保留\n+plus\n-minus\n");
+        assert_eq!(dispatch_patch_hunks("\n保留\n末尾\n", &mixed_roles).unwrap(), "\n保留\n+plus\n-minus");
     }
 
     #[test]
@@ -2534,26 +2999,26 @@ mod dense_hunk_tests {
         let before = "首行\r\n驱动=启动\r\n尾行";
         let hunks = [
             h(&["-驱动=启动", "+驱动=初始化完成"]),
-            h(&["-初始化完成", "+停"]),
+            h(&["-驱动=初始化完成", "+停"]),
             h(&["-尾行", "+尾行"]),
         ];
         let complete = dispatch_patch_hunks(before, &hunks);
         assert_eq!(complete, baseline_hunks(before, &hunks));
-        assert_eq!(complete.unwrap(), "首行\n驱动=停\n尾行");
-        for (input, code) in [("aaaa", "AMBIGUOUS_MATCH"), ("aa", "NO_MATCH")] {
-            let identical = [h(&["-aaa", "+aaa"])];
-            let got = dispatch_patch_hunks(input, &identical);
-            assert_eq!(got, baseline_hunks(input, &identical));
-            assert!(got.unwrap_err().starts_with(&format!("[{code}; not_applied]")));
-        }
+        assert_eq!(complete.unwrap(), "首行\n停\n尾行");
+        // Intra-line substrings must not match whole lines.
+        let sub_err = dispatch_patch_hunks("aaaa", &[h(&["-aaa", "+aaa"])]).unwrap_err();
+        assert!(sub_err.starts_with("[NO_MATCH; not_applied]"), "{sub_err}");
+        let dup_err = dispatch_patch_hunks("dup\ndup", &[h(&["-dup", "+dup"])]).unwrap_err();
+        assert!(dup_err.starts_with("[AMBIGUOUS_MATCH; not_applied]"), "{dup_err}");
     }
 
     #[test]
     fn overlapping_and_newly_introduced_matches_are_ambiguous() {
-        for (before, needle) in [("aaaa", "aaa"), ("中国中国中", "中国中")] {
-            let err = dispatch_patch_hunks(before, &[h(&[&format!("-{needle}"), "+改"])]).unwrap_err();
-            assert!(err.starts_with("[AMBIGUOUS_MATCH; not_applied] Hunk #0"), "{err}");
-        }
+        // Whole-line duplicates are ambiguous, while intra-line substrings do not match.
+        let err = dispatch_patch_hunks("中国中\n中国中", &[h(&["-中国中", "+改"])]).unwrap_err();
+        assert!(err.starts_with("[AMBIGUOUS_MATCH; not_applied] Hunk #0"), "{err}");
+        let err = dispatch_patch_hunks("中国中国中", &[h(&["-中国中", "+改"])]).unwrap_err();
+        assert!(err.starts_with("[NO_MATCH; not_applied] Hunk #0"), "{err}");
         let err = dispatch_patch_hunks("唯一\n另一个", &[h(&["-另一个", "+唯一"]), h(&["-唯一", "+改"])]).unwrap_err();
         assert!(err.starts_with("[AMBIGUOUS_MATCH; not_applied] Hunk #1"), "{err}");
         let err = dispatch_patch_hunks("唯一\n另一个", &[h(&["-唯一", "+非原文"]), h(&["-唯一", "+改"])]).unwrap_err();
@@ -2597,10 +3062,13 @@ mod dense_hunk_tests {
     }
 
     fn indexed_fixture() -> (String, Vec<Vec<String>>) {
-        let lines = (0..1400).map(|i| format!("channel-{i:04} 中国{}", " ".repeat(38)));
-        let before = lines.collect::<Vec<_>>().join("\n");
-        let hunks = (0..MIN_DENSE_HUNKS).map(|i| h(&[&format!("-channel-{i:04}"), &format!("+adjusted-{i:04}")])).collect();
-        (before, hunks)
+        let lines: Vec<String> = (0..1400)
+            .map(|i| format!("channel-{i:04} 中国{}", " ".repeat(38)))
+            .collect();
+        let hunks = (0..MIN_DENSE_HUNKS)
+            .map(|i| h(&[&format!("-{}", lines[i]), &format!("-adjusted-{i:04} 中国").replace("-adjusted-", "+adjusted-")]))
+            .collect();
+        (lines.join("\n"), hunks)
     }
 
     #[test]
@@ -2618,22 +3086,25 @@ mod dense_hunk_tests {
     }
 
     #[test]
-    fn indexed_planner_tracks_dynamic_substrings_and_overlaps() {
+    fn indexed_planner_tracks_dynamic_whole_lines_and_duplicates() {
         let (mut before, mut hunks) = indexed_fixture();
-        before.push_str("\n左右【随后】\n需要组合\n新行");
+        let target_line = format!("channel-0002 中国{}", " ".repeat(38));
+        before.push_str("\n需要组合\n新行");
         hunks[1] = h(&["-需要组合", "+已生成随后"]);
-        hunks[2] = h(&["-生成随后", "+替换注释"]);
+        hunks[2] = h(&["-已生成随后", "+替换注释"]);
         let result = try_indexed_line_hunks(&before, &hunks).expect("eligible");
-        assert!(result.as_ref().unwrap().ends_with("已替换注释\n新行"));
+        assert!(result.as_ref().unwrap().ends_with("替换注释\n新行"));
         assert_eq!(result, baseline_hunks(&before, &hunks));
-        hunks[1] = h(&["-需要组合", "+channel-0002"]);
-        hunks[2] = h(&["-channel-0002", "+新的注释"]);
+        hunks[1] = h(&["-需要组合", &format!("+{target_line}")]);
+        hunks[2] = h(&[&format!("-{target_line}"), "+新的注释"]);
         let result = try_indexed_line_hunks(&before, &hunks).expect("eligible");
         assert!(result.as_ref().unwrap_err().starts_with("[AMBIGUOUS_MATCH; not_applied] Hunk #2"));
         assert_eq!(result, baseline_hunks(&before, &hunks));
-        hunks[1] = h(&["-需要组合", "+中国中国中国中"]);
-        hunks[2] = h(&["-中国中国中", "+新的注释"]);
-        assert_eq!(try_indexed_line_hunks(&before, &hunks).unwrap(), baseline_hunks(&before, &hunks));
+        // Partial prefix of a line must not match.
+        hunks[1] = h(&["-需要组合", "+需要组合后"]);
+        hunks[2] = h(&["-需要", "+新的注释"]);
+        let result = try_indexed_line_hunks(&before, &hunks);
+        assert!(result.is_none() || result.unwrap() == baseline_hunks(&before, &hunks));
     }
 
     #[test]
@@ -2657,15 +3128,16 @@ mod dense_hunk_tests {
     }
 
     #[test]
-    fn indexed_planner_falls_back_for_multiline_duplicate_and_dense_hits() {
+    fn indexed_planner_falls_back_for_multiline_duplicate_and_eof_markers() {
         let (before, mut hunks) = indexed_fixture();
-        hunks[3] = h(&["-channel-0003", "+first line", "+second line"]);
+        let line3 = format!("channel-0003 中国{}", " ".repeat(38));
+        hunks[3] = h(&[&format!("-{line3}"), "+first line", "+second line"]);
         assert!(try_indexed_line_hunks(&before, &hunks).is_none());
         assert_eq!(dispatch_patch_hunks(&before, &hunks), baseline_hunks(&before, &hunks));
         hunks[3] = hunks[4].clone();
         assert!(try_indexed_line_hunks(&before, &hunks).is_none());
         assert_eq!(dispatch_patch_hunks(&before, &hunks), baseline_hunks(&before, &hunks));
-        hunks[3] = h(&["-        ", "+         "]);
+        hunks[3] = h(&[&format!("-{line3}"), "+replacement", "\\ No newline at end of file"]);
         assert!(try_indexed_line_hunks(&before, &hunks).is_none());
         assert_eq!(dispatch_patch_hunks(&before, &hunks), baseline_hunks(&before, &hunks));
     }
@@ -2677,18 +3149,20 @@ mod dense_hunk_tests {
         let b = dir.path().join("b.c");
         let before: String = (0..4_200).map(|i| format!("origin-{i:04} // padded input\r\n")).collect();
         fs::write(&a, &before).unwrap();
-        fs::write(&b, b"aaaa\r\n").unwrap();
+        fs::write(&b, b"dup-line\r\ndup-line\r\n").unwrap();
         let store = CharsetStore::new();
         let mut patch = String::from("*** Begin Patch\n*** Update File: a.c\n");
-        for i in 0..MIN_DENSE_HUNKS { patch += &format!("@@\n-origin-{i:04}\n+new-{i:04}\n"); }
-        patch += "*** Update File: b.c\n@@\n-aaa\n+bbb\n*** End Patch\n";
+        for i in 0..MIN_DENSE_HUNKS {
+            patch += &format!("@@\n-origin-{i:04} // padded input\n+new-{i:04} // padded input\n");
+        }
+        patch += "*** Update File: b.c\n@@\n-dup-line\n+changed\n*** End Patch\n";
         let error = execute_apply_patch(&store, dir.path(), &patch, None, None).unwrap_err();
         assert!(error.starts_with("[AMBIGUOUS_MATCH; not_applied]"), "{error:?}");
         let stale = HashMap::from([("a.c".into(), "f".repeat(40))]);
         let error = execute_apply_patch(&store, dir.path(), &patch, Some(&stale), None).unwrap_err();
         assert!(error.starts_with("[STALE_VERSION; not_applied]"), "{error:?}");
         assert_eq!(fs::read(a).unwrap(), before.as_bytes());
-        assert_eq!(fs::read(b).unwrap(), b"aaaa\r\n");
+        assert_eq!(fs::read(b).unwrap(), b"dup-line\r\ndup-line\r\n");
     }
 }
 
@@ -3109,5 +3583,119 @@ mod hashline_unified_regression_tests {
         assert!(matches!(&ops[0], PatchFileOp::Update { path, hunks, .. } if path == "f.c" && hunks == &[vec![" a".to_owned(), "-b".to_owned(), "+c".to_owned()]]));
         assert!(matches!(&ops[1], PatchFileOp::Update { path, hunks, .. } if path == "g.c" && hunks == &[vec!["-x".to_owned(), "+y".to_owned()]]));
         assert!(matches!(&ops[2], PatchFileOp::Add { path, content } if path == "n.c" && content == "new\n"));
+    }
+
+    #[test]
+    fn pure_insertion_hunks_respect_declared_line_position() {
+        // Insert at start of non-empty file (@@ -0,0 +1 @@).
+        let at_start = "--- a/f.txt\n+++ b/f.txt\n@@ -0,0 +1 @@\n+HEADER\n";
+        assert_eq!(super::plan_single_patch("a\nb\n", at_start).unwrap(), "HEADER\na\nb\n");
+        assert_eq!(super::plan_single_patch("a\nb", at_start).unwrap(), "HEADER\na\nb");
+
+        // Insert after line 1 (@@ -1,0 +2 @@).
+        let after_one = "--- a/f.txt\n+++ b/f.txt\n@@ -1,0 +2 @@\n+MID\n";
+        assert_eq!(super::plan_single_patch("a\nb\n", after_one).unwrap(), "a\nMID\nb\n");
+
+        // Insert after line 2 / at EOF (@@ -2,0 +3 @@).
+        let after_two = "--- a/f.txt\n+++ b/f.txt\n@@ -2,0 +3 @@\n+TAIL\n";
+        assert_eq!(super::plan_single_patch("a\nb\n", after_two).unwrap(), "a\nb\nTAIL\n");
+        assert_eq!(super::plan_single_patch("a\nb", after_two).unwrap(), "a\nb\nTAIL");
+
+        // Insert into empty file.
+        assert_eq!(super::plan_single_patch("", at_start).unwrap(), "HEADER\n");
+
+        // Out-of-bounds insertion line and unpositioned insertion on non-empty file fail.
+        let oob = "--- a/f.txt\n+++ b/f.txt\n@@ -5,0 +6 @@\n+OOB\n";
+        assert!(super::plan_single_patch("a\nb\n", oob).unwrap_err().starts_with("[INVALID_INPUT; not_applied]"));
+        let codex_unpos = "*** Begin Patch\n*** Update File: f.txt\n@@\n+NO_ANCHOR\n*** End Patch\n";
+        assert!(super::plan_single_patch("a\nb\n", codex_unpos).unwrap_err().starts_with("[INVALID_INPUT; not_applied]"));
+    }
+
+    #[test]
+    fn hunk_matching_is_strictly_whole_line_aligned() {
+        let indent_err = apply_hunks_to_text(
+            "    return -1;\n",
+            &[vec!["-return -1;".to_owned(), "+return 0;".to_owned()]],
+        )
+        .unwrap_err();
+        assert!(indent_err.starts_with("[NO_MATCH; not_applied]"), "{indent_err}");
+
+        let inline_brace_err = apply_hunks_to_text(
+            "int main() { return 0; }\n",
+            &[vec!["-}".to_owned(), "+};".to_owned()]],
+        )
+        .unwrap_err();
+        assert!(inline_brace_err.starts_with("[NO_MATCH; not_applied]"), "{inline_brace_err}");
+
+        let exact = apply_hunks_to_text(
+            "    return -1;\n",
+            &[vec!["-    return -1;".to_owned(), "+    return 0;".to_owned()]],
+        )
+        .unwrap();
+        assert_eq!(exact, "    return 0;\n");
+    }
+
+    #[test]
+    fn codex_end_of_file_anchors_and_header_disambiguates() {
+        let src = "line\nmiddle\nline\n";
+        let eof_patch = "*** Begin Patch\n*** Update File: f.txt\n@@\n-line\n+last\n*** End of File\n*** End Patch\n";
+        assert_eq!(super::plan_single_patch(src, eof_patch).unwrap(), "line\nmiddle\nlast\n");
+
+        // End of File mismatch fails instead of matching the earlier identical line.
+        let eof_miss = "*** Begin Patch\n*** Update File: f.txt\n@@\n-middle\n+x\n*** End of File\n*** End Patch\n";
+        assert!(super::plan_single_patch(src, eof_miss).unwrap_err().starts_with("[NO_MATCH; not_applied]"));
+
+        // Subsequent hunk after `*** End of File` in a multi-file patch is not dropped.
+        let two_files = concat!(
+            "*** Begin Patch\n",
+            "*** Update File: a.txt\n@@\n-line\n+last\n*** End of File\n",
+            "*** Update File: b.txt\n@@\n-old\n+new\n",
+            "*** End Patch\n",
+        );
+        let ops = parse_multi_file_patch(two_files).unwrap();
+        assert_eq!(ops.len(), 2);
+
+        // `@@ <header>` disambiguates identical hunk bodies across functions.
+        let funcs = "void a() {\n    return 1;\n}\nvoid b() {\n    return 1;\n}\n";
+        let patch_a = "*** Begin Patch\n*** Update File: f.c\n@@ void a() {\n-    return 1;\n+    return 2;\n*** End Patch\n";
+        assert_eq!(
+            super::plan_single_patch(funcs, patch_a).unwrap(),
+            "void a() {\n    return 2;\n}\nvoid b() {\n    return 1;\n}\n"
+        );
+        let patch_b = "*** Begin Patch\n*** Update File: f.c\n@@ void b() {\n-    return 1;\n+    return 3;\n*** End Patch\n";
+        assert_eq!(
+            super::plan_single_patch(funcs, patch_b).unwrap(),
+            "void a() {\n    return 1;\n}\nvoid b() {\n    return 3;\n}\n"
+        );
+        // Without a header, duplicate body lines remain ambiguous.
+        let patch_no_hdr = "*** Begin Patch\n*** Update File: f.c\n@@\n-    return 1;\n+    return 4;\n*** End Patch\n";
+        assert!(super::plan_single_patch(funcs, patch_no_hdr).unwrap_err().starts_with("[AMBIGUOUS_MATCH; not_applied]"));
+    }
+
+    #[test]
+    fn codex_add_file_and_envelope_strictness() {
+        // Missing `*** End Patch` terminator is rejected.
+        let truncated = "*** Begin Patch\n*** Add File: a.txt\n+hello\n";
+        assert!(parse_multi_file_patch(truncated).unwrap_err().starts_with("[INVALID_INPUT; not_applied]"));
+
+        // `\ No newline at end of file` inside Add File suppresses trailing newline instead of being literal text.
+        let no_nl = "*** Begin Patch\n*** Add File: a.txt\n+hello\n+world\n\\ No newline at end of file\n*** End Patch\n";
+        assert!(matches!(
+            parse_multi_file_patch(no_nl).unwrap().as_slice(),
+            [PatchFileOp::Add { path, content }] if path == "a.txt" && content == "hello\nworld"
+        ));
+
+        // `*** End of File` inside Add File suppresses trailing newline.
+        let eof_add = "*** Begin Patch\n*** Add File: a.txt\n+hello\n*** End of File\n*** End Patch\n";
+        assert!(matches!(
+            parse_multi_file_patch(eof_add).unwrap().as_slice(),
+            [PatchFileOp::Add { path, content }] if path == "a.txt" && content == "hello"
+        ));
+
+        // Unknown `*** ...` directive and non-`+` lines inside Add File are rejected.
+        let unknown_dir = "*** Begin Patch\n*** Add File: a.txt\n+hello\n*** Unknown Directive\n*** End Patch\n";
+        assert!(parse_multi_file_patch(unknown_dir).unwrap_err().starts_with("[INVALID_INPUT; not_applied]"));
+        let missing_plus = "*** Begin Patch\n*** Add File: a.txt\nhello\n*** End Patch\n";
+        assert!(parse_multi_file_patch(missing_plus).unwrap_err().starts_with("[INVALID_INPUT; not_applied]"));
     }
 }

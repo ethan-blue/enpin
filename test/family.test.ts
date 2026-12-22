@@ -30,6 +30,15 @@ const cases: [string, string, string][] = [
   ["short Cantonese in Big5", "Big5", "// 唔該幫我檢查一下呢個程式嘅編碼係唔係正確\r\nint a = 1;\r\n"],
   ["short Cantonese in GBK", "GBK", "// 唔该帮我检查一下呢个程序嘅编码系唔系正确\r\nint a = 1;\r\n"],
   ["GBK with Japanese kana", "GBK", "// 日本語のコメントを含む GBK 文件\r\nint main(void) { return 0; }\r\n"],
+  ["kana-only EUC-JP katakana", "EUC-JP", "// アイウエ\r\nint a = 1;\r\n"],
+  ["kana-only EUC-JP short", "EUC-JP", "// テスト\r\nint a = 1;\r\n"],
+  ["kana-only EUC-JP katakana 2", "EUC-JP", "// ナニヌネノ\r\nint a = 1;\r\n"],
+  ["kana-only EUC-JP hiragana", "EUC-JP", "// あいうえおかきくけこ\r\nint a = 1;\r\n"],
+  ["half-width katakana Shift_JIS", "Shift_JIS", "// ｱｲｳｴｵｶ\r\nint a = 1;\r\n"],
+  ["half-width katakana Shift_JIS word", "Shift_JIS", "// ﾃﾞｰﾀﾍﾞｰｽ\r\nint a = 1;\r\n"],
+  ["kana-only Shift_JIS katakana", "Shift_JIS", "// カタカナ\r\nint a = 1;\r\n"],
+  ["kana-only Shift_JIS short", "Shift_JIS", "// テストです\r\n"],
+  ["kana-only Shift_JIS hiragana", "Shift_JIS", "// ひらがなです\r\nint a = 1;\r\n"],
 ];
 
 describe("cross-family classification", () => {

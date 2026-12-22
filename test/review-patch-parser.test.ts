@@ -185,3 +185,81 @@ describe("Single-file patch admission", () => {
     expect(planPatchEdits("alpha\n", labels + hunk + "\\ No newline at end of file\n").after).toBe("first");
   });
 });
+
+describe("Git C-quoted non-ASCII diff paths", () => {
+  it("unquotes UTF-8 octal sequences and C escapes before stripping a/ and b/ prefixes", () => {
+    const patch = [
+      'diff --git "a/\\346\\272\\220.c" "b/\\346\\272\\220.c"',
+      '--- "a/\\346\\272\\220.c"',
+      '+++ "b/\\346\\272\\220.c"',
+      "@@ -1 +1 @@",
+      "-old",
+      "+new",
+      'diff --git "a/dir\\\\sub\\"q\\tfile\\n.txt" "b/dir\\\\sub\\"q\\tfile\\n.txt"',
+      '--- "a/dir\\\\sub\\"q\\tfile\\n.txt"\t2024-01-01 00:00:00 +0000',
+      '+++ "b/dir\\\\sub\\"q\\tfile\\n.txt"\t2024-01-02 00:00:00 +0000',
+      "@@ -1 +1 @@",
+      "-a",
+      "+b",
+      "diff --git a/dev/null \"b/\\346\\226\\260.txt\"",
+      "--- /dev/null",
+      '+++ "b/\\346\\226\\260.txt"',
+      "@@ -0,0 +1 @@",
+      "+created",
+      'diff --git "a/\\346\\227\\247.txt" /dev/null',
+      '--- "a/\\346\\227\\247.txt"',
+      "+++ /dev/null",
+      "@@ -1 +0,0 @@",
+      "-gone",
+      "",
+    ].join("\n");
+
+    const ops = parseMultiFilePatch(patch);
+    expect(ops).toMatchObject([
+      { type: "update", path: "源.c", moveTo: undefined },
+      { type: "update", path: 'dir\\sub"q\tfile\n.txt', moveTo: undefined },
+      { type: "add", path: "新.txt", content: "created\n" },
+      { type: "delete", path: "旧.txt" },
+    ]);
+  });
+
+  it("rejects invalid escapes, out-of-range octal bytes, and invalid UTF-8 in quoted Git paths", () => {
+    const bad = [
+      '--- "a/\\400.c"\n+++ "b/\\400.c"\n@@ -1 +1 @@\n-a\n+b\n',
+      '--- "a/\\x41.c"\n+++ "b/\\x41.c"\n@@ -1 +1 @@\n-a\n+b\n',
+      '--- "a/\\377.c"\n+++ "b/\\377.c"\n@@ -1 +1 @@\n-a\n+b\n',
+    ];
+    for (const p of bad) {
+      expect(() => parseMultiFilePatch(p)).toThrow(expect.objectContaining({ code: "INVALID_INPUT" }));
+    }
+  });
+
+  it("parses real `git diff` output with default core.quotePath=true on a non-ASCII filename", () => {
+    const repo = mkdtempSync(path.join(tmpdir(), "enpin-quote-path-"));
+    try {
+      spawnSync("git", ["init", "-q", repo], { windowsHide: true });
+      runGit(repo, ["config", "user.email", "test@example.com"]);
+      runGit(repo, ["config", "user.name", "Test"]);
+      runGit(repo, ["config", "core.autocrlf", "false"]);
+      runGit(repo, ["config", "core.quotePath", "true"]);
+
+      const filePath = path.join(repo, "源.c");
+      writeFileSync(filePath, "int a = 1;\n", "utf8");
+      runGit(repo, ["add", "--", "."]);
+      runGit(repo, ["commit", "-q", "-m", "init"]);
+
+      writeFileSync(filePath, "int a = 2;\n", "utf8");
+      const diffRes = runGit(repo, ["diff"]);
+      expect(diffRes.status).toBe(0);
+      expect(diffRes.stdout).toContain('--- "a/\\346\\272\\220.c"');
+      expect(diffRes.stdout).toContain('+++ "b/\\346\\272\\220.c"');
+
+      const ops = parseMultiFilePatch(diffRes.stdout);
+      expect(ops).toHaveLength(1);
+      expect(ops[0]).toMatchObject({ type: "update", path: "源.c", moveTo: undefined });
+      expect(planHunks("int a = 1;\n", (ops[0] as any).hunks).after).toBe("int a = 2;\n");
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+});

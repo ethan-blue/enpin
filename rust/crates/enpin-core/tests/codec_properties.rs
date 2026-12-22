@@ -669,10 +669,10 @@ fn binary_guard_nul_forces_binary_unless_utf16_bom() {
         assert_eq!(classify_bytes(&bytes, None, false).kind, FileKind::Binary, "{} NUL@{at}", c.enc);
         checked += 1;
     }
-    // The Rust guard has no 8192-byte probe limit: a NUL anywhere in the file is binary.
+    // The NUL probe window matches TS (NUL_PROBE_LIMIT = 8192): a NUL past byte 8192 does not mark text binary.
     let mut late = vec![b'A'; 9000];
     late[8500] = 0;
-    assert_eq!(classify_bytes(&late, None, false).kind, FileKind::Binary);
+    assert_eq!(classify_bytes(&late, None, false).kind, FileKind::Ascii);
     // UTF-32LE BOM (FF FE 00 00) is binary even though FF FE + U+0000 is also valid UTF-16LE.
     let u32bom = [0xFF, 0xFE, 0x00, 0x00, b'A', 0x00, b'B', 0x00];
     assert_eq!(classify_bytes(&u32bom, None, false).kind, FileKind::Binary);

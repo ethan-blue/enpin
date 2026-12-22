@@ -16,8 +16,10 @@ describe("EditError fault metadata", () => {
     });
     expect(new EditError("COMMIT_UNKNOWN", "x", "unknown").toFaultMetadata()).toMatchObject({ outcome: "uncertain", applied: true });
     expect(new EditError("STALE_PLAN", "x", "unknown").toFaultMetadata().applied).toBe(true);
-    // Pre-write validation failures stay not_applied.
-    for (const code of ["HASH_MISMATCH", "OVERLAPPING_EDITS", "NOT_FOUND", "STALE_READ", "INVALID_INPUT"] as const) {
+    // Pre-write validation failures stay not_applied and keep distinct STALE_READ vs STALE_VERSION codes.
+    expect(new EditError("STALE_READ", "x").toFaultMetadata()).toMatchObject({ code: "STALE_READ", outcome: "not_applied", applied: false, verified: false, committed: false });
+    expect(new EditError("STALE_VERSION", "x").toFaultMetadata()).toMatchObject({ code: "STALE_VERSION", outcome: "not_applied", applied: false, verified: false, committed: false });
+    for (const code of ["HASH_MISMATCH", "OVERLAPPING_EDITS", "NOT_FOUND", "STALE_READ", "STALE_VERSION", "INVALID_INPUT"] as const) {
       expect(new EditError(code, "x").toFaultMetadata()).toMatchObject({ outcome: "not_applied", applied: false, verified: false, committed: false });
     }
   });

@@ -452,19 +452,58 @@ export function planHashlineEdits(before: string, ops: readonly HashlineOp[]): P
   }
 
   if (mismatches.length > 0) {
-    let summary = "";
-    let shown = 0;
-    for (const m of mismatches) {
-      const sep = summary ? "\n" : "";
-      if (summary.length + sep.length + m.length > 3500 && shown > 0) break;
-      summary += sep + m;
-      shown++;
-    }
-    const more = mismatches.length > shown ? `\n... (${mismatches.length - shown} more)` : "";
-    throw new EditError(
-      "HASH_MISMATCH",
-      `Hashline anchor verification failed; no changes applied. Current lines:\n${summary}${more}`,
+    const MAX_ERROR_BYTES = 4096;
+    const prefixBytes = Buffer.byteLength("[HASH_MISMATCH; not_applied] ", "utf8");
+    const header = "Hashline anchor verification failed; no changes applied. Current lines:\n";
+    const maxBodyBytes = MAX_ERROR_BYTES - prefixBytes - Buffer.byteLength(header, "utf8");
+    const truncateUtf8 = (str: string, maxBytes: number): string => {
+      if (maxBytes <= 0) return "";
+      if (Buffer.byteLength(str, "utf8") <= maxBytes) return str;
+      let bytes = 0;
+      let end = 0;
+      for (const ch of str) {
+        const chBytes = Buffer.byteLength(ch, "utf8");
+        if (bytes + chBytes > maxBytes) break;
+        bytes += chBytes;
+        end += ch.length;
+      }
+      return str.slice(0, end);
+    };
+
+    const fullBytes = mismatches.reduce(
+      (sum, m, idx) => sum + (idx > 0 ? 1 : 0) + Buffer.byteLength(m, "utf8"),
+      0,
     );
+    let body: string;
+    if (fullBytes <= maxBodyBytes) {
+      body = mismatches.join("\n");
+    } else if (mismatches.length === 1) {
+      body = truncateUtf8(mismatches[0], maxBodyBytes - 4) + "\n...";
+    } else {
+      // Reserve worst-case suffix length so the final error message never exceeds 4 KiB UTF-8 bytes.
+      const reserveBytes = Buffer.byteLength(`\n... (+${mismatches.length} more stale anchors)`, "utf8");
+      const summaryBudget = Math.max(0, maxBodyBytes - reserveBytes);
+      let summary = "";
+      let summaryBytes = 0;
+      let shown = 0;
+      for (const m of mismatches) {
+        const sep = summary ? "\n" : "";
+        const sepBytes = sep.length;
+        const mBytes = Buffer.byteLength(m, "utf8");
+        if (summaryBytes + sepBytes + mBytes > summaryBudget) break;
+        summary += sep + m;
+        summaryBytes += sepBytes + mBytes;
+        shown++;
+      }
+      if (shown === 0) {
+        summary = truncateUtf8(mismatches[0], summaryBudget);
+        shown = 1;
+      }
+      const remaining = mismatches.length - shown;
+      const more = remaining > 0 ? `\n... (+${remaining} more stale anchors)` : "";
+      body = summary + more;
+    }
+    throw new EditError("HASH_MISMATCH", `${header}${body}`);
   }
 
   // A widened delete of the unterminated final line k swallows the EOL of line k-1, so a zero-width insert at

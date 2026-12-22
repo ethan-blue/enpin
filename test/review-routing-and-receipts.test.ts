@@ -226,7 +226,8 @@ describe("Shared-MCP per-caller read receipts & multi-file expectedVersions", ()
       5,
     );
     expect(editA.isError).toBe(true);
-    expect(["STALE_VERSION", "STALE_READ"]).toContain(errorCodeOf(editA));
+    expect(errorCodeOf(editA)).toBe("STALE_READ");
+    expect(editA.content?.[0]?.text).toContain("[STALE_READ; not_applied]");
 
     // Agent B's GBK content must be preserved intact on disk.
     expect(iconv.decode(readFileSync(file), "GBK")).toBe("// 代理B修改\r\nint x = 2;\r\n");
@@ -341,7 +342,7 @@ describe("Shared-MCP per-caller read receipts & multi-file expectedVersions", ()
       8,
     );
     expect(addExisting.isError).toBe(true);
-    expect(["STALE_VERSION", "STALE_READ"]).toContain(errorCodeOf(addExisting));
+    expect(errorCodeOf(addExisting)).toBe("STALE_VERSION");
   });
 
   it("keeps all 7 MCP tools discoverable, compacts upfront schema size, and keeps alwaysLoad on the 3 core tools", () => {

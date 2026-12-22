@@ -7,9 +7,11 @@
 //!   does not provide UTF-16 encoders).
 //! - Deterministic in-process byte classification across UTF-8, UTF-8-BOM, UTF-16LE/BE,
 //!   GBK, GB18030, Big5, Shift_JIS, EUC-KR, EUC-JP, ASCII, BINARY, and UNKNOWN.
+//! - Single-byte codecs (ISO-8859-1, windows-1252) round-trip any byte sequence, so they are never
+//!   auto-detected: only a declared or forced `sourceEncoding` applies them (like `classify.ts`).
 
 use encoding_rs::{
-    BIG5, DecoderResult, EUC_JP, EUC_KR, EncoderResult, Encoding, GB18030, GBK, SHIFT_JIS,
+    BIG5, DecoderResult, EUC_JP, EUC_KR, EncoderResult, Encoding, GB18030, GBK, SHIFT_JIS, WINDOWS_1252,
 };
 use serde::{Deserialize, Serialize};
 
@@ -22,6 +24,9 @@ pub enum FileKind {
     Utf16le,
     Utf16be,
     Cjk,
+    /// The declared or forced `sourceEncoding` decides the codec without byte evidence
+    /// (`kind: "config"` in `src/encoding/classify.ts`).
+    Config,
     Binary,
     Unknown,
 }
@@ -97,7 +102,8 @@ pub const NARROW_CJK_ORDER: &[&str] = &[
 ];
 
 pub fn normalize_encoding(raw: &str) -> Result<&'static str, EncodeError> {
-    let s = raw.trim().to_ascii_uppercase().replace('_', "-");
+    // Labels compare case-insensitively with `_` and inner whitespace removed, like `normalizeEncoding` in converter.ts.
+    let s = raw.trim().to_ascii_uppercase().replace('_', "-").replace(' ', "");
     match s.as_str() {
         "UTF-8" | "UTF8" | "UTF-8-BOM" => Ok("UTF-8"),
         "UTF-16LE" | "UTF16LE" | "UCS-2" | "UCS2" => Ok("UTF-16LE"),
@@ -109,8 +115,45 @@ pub fn normalize_encoding(raw: &str) -> Result<&'static str, EncodeError> {
         "EUC-KR" | "EUCKR" | "CP949" | "MS949" | "WINDOWS-949" | "KSC5601" => Ok("EUC-KR"),
         "EUC-JP" | "EUCJP" => Ok("EUC-JP"),
         "ASCII" | "US-ASCII" => Ok("UTF-8"),
+        "ISO-8859-1" | "ISO8859-1" | "ISO88591" | "LATIN1" | "LATIN-1" | "CP819" | "L1" => Ok("ISO-8859-1"),
+        "WINDOWS-1252" | "WINDOWS1252" | "WIN1252" | "CP1252" => Ok("windows-1252"),
         _ => Err(EncodeError::UnsupportedEncoding(raw.to_string())),
     }
+}
+
+/// Single-byte codecs are never auto-detected: every byte sequence round-trips, so they need a declared or
+/// forced `sourceEncoding` (mirrors `isSingleByteEncoding` in `src/encoding/converter.ts`).
+pub fn is_single_byte_encoding(norm: &str) -> bool {
+    matches!(norm, "ISO-8859-1" | "windows-1252")
+}
+
+/// The five windows-1252 bytes without a Unicode mapping; they decode to U+FFFD like iconv-lite and never round-trip.
+const WINDOWS_1252_UNDEFINED: [u8; 5] = [0x81, 0x8D, 0x8F, 0x90, 0x9D];
+
+/// Decode under a single-byte codec. ISO-8859-1 maps 0x00..=0xFF onto U+0000..=U+00FF exactly like iconv-lite's
+/// `iso88591` table. windows-1252 follows the WHATWG table and surfaces its undefined bytes as U+FFFD the way
+/// iconv-lite does, so reads show them instead of failing into a lossy UTF-8 fallback; `exact_round_trip`
+/// still rejects them.
+fn decode_single_byte(raw: &[u8], norm: &str) -> String {
+    if norm == "ISO-8859-1" {
+        return raw.iter().map(|&b| b as char).collect();
+    }
+    // Check undefined bytes first: WHATWG encoding_rs maps them to C1 controls rather than reporting malformed.
+    if !raw.iter().any(|&b| WINDOWS_1252_UNDEFINED.contains(&b)) {
+        if let Some(text) = WINDOWS_1252.decode_without_bom_handling_and_without_replacement(raw) {
+            return text.into_owned();
+        }
+    }
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw {
+        if WINDOWS_1252_UNDEFINED.contains(&b) {
+            out.push('\u{FFFD}');
+        } else {
+            // Every defined byte maps to exactly one scalar.
+            out.push_str(WINDOWS_1252.decode_without_bom_handling_and_without_replacement(&[b]).as_deref().unwrap_or("\u{FFFD}"));
+        }
+    }
+    out
 }
 
 pub fn encoding_rs_for(norm: &str) -> Option<&'static Encoding> {
@@ -179,6 +222,15 @@ pub fn contains_nul(raw: &[u8]) -> bool {
     memchr::memchr(0, raw).is_some()
 }
 
+/// NUL probe window for the binary guard (README: "any 0x00 within the first 8192 bytes"), matching
+/// `NUL_PROBE_LIMIT` in `src/encoding/classify.ts`.
+pub const NUL_PROBE_LIMIT: usize = 8192;
+
+/// Binary guard probe: NUL within the first `NUL_PROBE_LIMIT` bytes.
+pub fn contains_nul_in_probe(raw: &[u8]) -> bool {
+    contains_nul(&raw[..raw.len().min(NUL_PROBE_LIMIT)])
+}
+
 /// Strict UTF-16LE or UTF-16BE decode (rejects odd byte length and unpaired surrogates).
 pub fn decode_utf16_strict(raw: &[u8], little_endian: bool) -> Option<String> {
     let body = if little_endian && raw.starts_with(&[0xFF, 0xFE]) {
@@ -216,7 +268,8 @@ pub fn encode_utf16_strict(text: &str, little_endian: bool, add_bom: bool) -> Ve
     out
 }
 
-/// Strict decode without replacement characters (U+FFFD). Returns `None` if ANY malformed byte exists.
+/// Strict decode without replacement characters (U+FFFD). Returns `None` if ANY malformed byte exists;
+/// the only exception is a declared windows-1252 body, whose undefined bytes surface as U+FFFD like iconv-lite.
 pub fn decode_strict(raw: &[u8], norm: &str) -> Option<String> {
     match norm {
         "UTF-8" => {
@@ -225,6 +278,7 @@ pub fn decode_strict(raw: &[u8], norm: &str) -> Option<String> {
         }
         "UTF-16LE" => decode_utf16_strict(raw, true),
         "UTF-16BE" => decode_utf16_strict(raw, false),
+        "ISO-8859-1" | "windows-1252" => Some(decode_single_byte(raw, norm)),
         _ => {
             let enc = encoding_rs_for(norm)?;
             let mut decoder = enc.new_decoder_without_bom_handling();
@@ -257,6 +311,7 @@ pub fn encode_strict(text: &str, norm: &str, add_bom: bool) -> Result<Vec<u8>, E
         }
         "UTF-16LE" => Ok(encode_utf16_strict(text, true, add_bom)),
         "UTF-16BE" => Ok(encode_utf16_strict(text, false, add_bom)),
+        "ISO-8859-1" | "windows-1252" => encode_single_byte_strict(text, norm),
         _ => {
             if let Some(fast) = crate::fast_codec::fast_encode_strict(text, norm) {
                 return Ok(fast);
@@ -264,6 +319,48 @@ pub fn encode_strict(text: &str, norm: &str, add_bom: bool) -> Result<Vec<u8>, E
             encode_strict_slow(text, norm, add_bom)
         }
     }
+}
+
+/// Strict single-byte encode (Gate 1): every character must exist in the codec table, otherwise the offending
+/// positions are reported like `encode_strict_slow` does. Single-byte codecs carry no BOM.
+fn encode_single_byte_strict(text: &str, norm: &str) -> Result<Vec<u8>, EncodeError> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut unmappable: Vec<UnmappableChar> = Vec::new();
+    let mut encoder = WINDOWS_1252.new_encoder();
+    let mut buf = [0u8; 1];
+    let mut utf8_buf = [0u8; 4];
+    let mut line = 1usize;
+    let mut col = 1usize;
+    for ch in text.chars() {
+        let byte = if norm == "ISO-8859-1" {
+            u8::try_from(ch as u32).ok()
+        } else {
+            let (res, _, written) = encoder.encode_from_utf8_without_replacement(ch.encode_utf8(&mut utf8_buf), &mut buf, true);
+            match res {
+                EncoderResult::InputEmpty if written == 1 => Some(buf[0]),
+                _ => None,
+            }
+        };
+        match byte {
+            Some(b) => out.push(b),
+            None => {
+                unmappable.push(UnmappableChar { line, col, ch });
+                if unmappable.len() >= 12 {
+                    break;
+                }
+            }
+        }
+        if ch == '\n' {
+            line += 1;
+            col = 1;
+        } else if ch != '\r' {
+            col += 1;
+        }
+    }
+    if !unmappable.is_empty() {
+        return Err(EncodeError::Unmappable(unmappable));
+    }
+    Ok(out)
 }
 
 pub(crate) fn encode_strict_slow(text: &str, norm: &str, _add_bom: bool) -> Result<Vec<u8>, EncodeError> {
@@ -415,8 +512,19 @@ fn find_roundtrip_mismatches(text: &str, norm: &str, max_items: usize) -> Vec<Un
     out
 }
 
+/// Single-byte round-trip: ISO-8859-1 reproduces every byte; windows-1252 only its defined bytes.
+fn single_byte_round_trip(raw: &[u8], norm: &str) -> Option<bool> {
+    if !is_single_byte_encoding(norm) {
+        return None;
+    }
+    Some(norm == "ISO-8859-1" || !raw.iter().any(|&b| WINDOWS_1252_UNDEFINED.contains(&b)))
+}
+
 /// Fast strict round-trip check backed by verified O(1) LUTs with slow reference fallback.
 pub fn exact_round_trip(raw: &[u8], norm: &str) -> bool {
+    if let Some(ok) = single_byte_round_trip(raw, norm) {
+        return ok;
+    }
     if norm == "GBK" && contains_gb18030_four_byte(raw) {
         return false;
     }
@@ -427,6 +535,9 @@ pub fn exact_round_trip(raw: &[u8], norm: &str) -> bool {
 }
 
 pub(crate) fn exact_round_trip_slow(raw: &[u8], norm: &str) -> bool {
+    if let Some(ok) = single_byte_round_trip(raw, norm) {
+        return ok;
+    }
     if norm == "GBK" && contains_gb18030_four_byte(raw) {
         return false;
     }
@@ -458,6 +569,15 @@ pub(crate) fn exact_round_trip_slow(raw: &[u8], norm: &str) -> bool {
 const SCRIPT_SAMPLE_BYTES: usize = 8192;
 const CONFIDENT_SCORE: f64 = 0.25;
 const CONFIDENT_MARGIN: f64 = 0.15;
+/// Share of non-ASCII characters that must be kana before a Japanese decode counts as kana-dominant.
+const KANA_DOMINANCE: f64 = 0.8;
+/// Full-width kana exist only in Japanese codecs, so a kana-dominant decode outweighs any coincidental hanzi score
+/// (Big5 reads the JIS kana rows as its most common hanzi rows, up to 3.0).
+const FULL_KANA_DOMINANCE_BONUS: f64 = 3.0;
+/// Half-width katakana also appear when GBK/Big5 hanzi bytes (rows 0xA1-0xDF) are read as Shift_JIS, so they only
+/// tip the balance against top-free "common hanzi" readings (1.0) while staying below one top-frequency hanzi (1.5).
+const HALF_KANA_DOMINANCE_BONUS: f64 = 0.75;
+const HALF_KANA_MIN_EVIDENCE: usize = 6;
 
 fn family_representative(family: &str) -> Option<&'static encoding_rs::Encoding> {
     match family {
@@ -476,11 +596,28 @@ struct ScriptProfile {
     common: usize,
     top: usize,
     jp_kanji: usize,
+    /// Hiragana and full-width katakana (U+3040..=U+30FF).
     kana: usize,
+    /// Half-width katakana (U+FF66..=U+FF9F), excluding U+FF61..=U+FF65 half-width CJK punctuation.
+    half_kana: usize,
     hangul: usize,
     common_hangul: usize,
     fffd: usize,
     other: usize,
+}
+
+/// Decode the scoring sample under one codec. A sample cut at the byte budget may end inside a multi-byte
+/// character; the decoder is then told the chunk is not the last one, so a trailing partial sequence is held back
+/// instead of failing the decode and dropping the family. Invalid bytes in the interior still reject the codec.
+fn decode_sample(enc: &'static Encoding, slice: &[u8], truncated: bool) -> Option<String> {
+    let mut decoder = enc.new_decoder_without_bom_handling();
+    let cap = decoder.max_utf8_buffer_length_without_replacement(slice.len())?;
+    let mut out = String::with_capacity(cap);
+    let (res, _read) = decoder.decode_to_string_without_replacement(slice, &mut out, !truncated);
+    match res {
+        DecoderResult::InputEmpty => Some(out),
+        DecoderResult::Malformed(_, _) | DecoderResult::OutputFull => None,
+    }
 }
 
 /// Score every candidate family by decoding a sample of the first non-ASCII bytes under each, exactly as
@@ -492,12 +629,14 @@ pub fn decide_family(sample: &[u8], families: &[&'static str]) -> (Option<&'stat
     while start < sample.len() && sample[start] < 0x80 {
         start += 1;
     }
-    let slice = &sample[start..sample.len().min(start + SCRIPT_SAMPLE_BYTES)];
+    let end = sample.len().min(start + SCRIPT_SAMPLE_BYTES);
+    let slice = &sample[start..end];
+    let truncated = end < sample.len();
     let lut = common_scripts::bmp_flags();
     let mut scores: Vec<(&'static str, f64, bool)> = Vec::new();
     for &family in families {
         let Some(enc) = family_representative(family) else { continue };
-        let Some(text) = enc.decode_without_bom_handling_and_without_replacement(slice) else { continue };
+        let Some(text) = decode_sample(enc, slice, truncated) else { continue };
         let mut p = ScriptProfile::default();
         for ch in text.chars() {
             let c = ch as u32;
@@ -506,6 +645,8 @@ pub fn decide_family(sample: &[u8], families: &[&'static str]) -> (Option<&'stat
             }
             if (0x3040..=0x30FF).contains(&c) {
                 p.kana += 1;
+            } else if (0xFF66..=0xFF9F).contains(&c) {
+                p.half_kana += 1;
             } else if (0xAC00..=0xD7A3).contains(&c) {
                 p.hangul += 1;
                 if (lut[c as usize] & common_scripts::BIT_COMMON_HANGUL) != 0 {
@@ -531,23 +672,37 @@ pub fn decide_family(sample: &[u8], families: &[&'static str]) -> (Option<&'stat
                 p.other += 1;
             }
         }
-        let non_ascii = (p.han + p.kana + p.hangul + p.fffd + p.other) as f64;
+        let kana_total = p.kana + p.half_kana;
+        let non_ascii = (p.han + kana_total + p.hangul + p.fffd + p.other) as f64;
         if non_ascii == 0.0 {
             scores.push((family, 0.0, false));
             continue;
         }
         let han = p.han.max(1) as f64;
-        let kana = p.kana as f64 / non_ascii;
+        let kana = kana_total as f64 / non_ascii;
         let hangul = p.hangul as f64 / non_ascii;
         let han_weight = if p.hangul > 0 { 1.0 - hangul } else { 1.0 };
         // Frequency carries twice the weight of commonness: GBK text read as Big5 still looks "common".
         let mut score = han_weight * (p.common as f64 / han + 2.0 * p.top as f64 / han) - 2.0 * p.fffd as f64 / non_ascii;
         let mut has_script_evidence = false;
+        let japanese = family == "SJIS" || family == "EUCJP";
         // Script bonuses need enough evidence: a handful of noise syllables can hit the common set by chance.
-        if (family == "SJIS" || family == "EUCJP") && p.kana >= 4 {
+        if japanese && kana_total >= 4 {
             // Kana rows are shared with GB2312, so the kanji decide: real Japanese kanji are common words.
             score += kana.min(0.5) + p.jp_kanji as f64 / han;
             has_script_evidence = true;
+        }
+        // Kana-dominant decodes are unambiguous Japanese: Chinese and Korean text never reads as kana under its
+        // own codec, and a clean sample cannot be a misread (those always contain U+FFFD).
+        if japanese && p.fffd == 0 && kana >= KANA_DOMINANCE {
+            if p.kana >= 2 {
+                score += FULL_KANA_DOMINANCE_BONUS * p.kana as f64 / non_ascii;
+                has_script_evidence = true;
+            }
+            if p.half_kana >= HALF_KANA_MIN_EVIDENCE {
+                score += HALF_KANA_DOMINANCE_BONUS * p.half_kana as f64 / non_ascii;
+                has_script_evidence = true;
+            }
         }
         if family == "EUCKR" && p.hangul >= 3 {
             let pure = p.common_hangul as f64 / p.hangul as f64;
@@ -579,7 +734,44 @@ fn prefer_family(order: &mut Vec<&'static str>, family: &str) {
     *order = chosen.into_iter().chain(rest).collect();
 }
 
+/// Verdict for bytes whose declared or forced `sourceEncoding` decides the codec without byte evidence
+/// (`configVerdict` in `src/encoding/classify.ts`).
+fn config_verdict(norm: &str) -> Verdict {
+    Verdict {
+        kind: FileKind::Config,
+        encoding: norm.into(),
+        bom: false,
+        candidates: vec![norm.into()],
+        cross_family_ambiguous: false,
+    }
+}
+
+/// UTF-16 BOM present: strict body validation decides between the UTF-16 verdict and `Unknown` (odd length or
+/// unpaired surrogate), never `Binary` — matching `quickKind` in classify.ts.
+fn utf16_bom_verdict(raw: &[u8], little_endian: bool) -> Verdict {
+    let (kind, enc): (FileKind, &str) = if little_endian { (FileKind::Utf16le, "UTF-16LE") } else { (FileKind::Utf16be, "UTF-16BE") };
+    if decode_utf16_strict(raw, little_endian).is_some() {
+        return Verdict { kind, encoding: enc.into(), bom: true, candidates: vec![enc.into()], cross_family_ambiguous: false };
+    }
+    Verdict { kind: FileKind::Unknown, encoding: "UNKNOWN".into(), bom: true, candidates: vec![], cross_family_ambiguous: false }
+}
+
+/// Classify with a declared source encoding; `force` is off (the classifier alone decides).
 pub fn classify_bytes(raw: &[u8], preferred_legacy: Option<&str>, prefer_legacy_over_utf8: bool) -> Verdict {
+    classify_bytes_with_policy(raw, preferred_legacy, prefer_legacy_over_utf8, false)
+}
+
+/// Classify bytes under a declared `preferred_legacy` source encoding and the `force` flag of `.enpin.json`.
+/// Order mirrors `classifyUncached` in `src/encoding/classify.ts`: empty -> image -> BOM -> NUL probe -> force
+/// -> ASCII -> strict UTF-8 (optional legacy tie-break) -> declared single-byte codec -> CJK candidates.
+/// A forced encoding wins over everything except BOM, image and NUL verdicts; a declared single-byte codec
+/// (ISO-8859-1, windows-1252) is never auto-detected, so it only applies once the bytes are neither ASCII nor UTF-8.
+pub fn classify_bytes_with_policy(
+    raw: &[u8],
+    preferred_legacy: Option<&str>,
+    prefer_legacy_over_utf8: bool,
+    force: bool,
+) -> Verdict {
     if raw.is_empty() {
         return Verdict {
             kind: FileKind::Ascii,
@@ -600,7 +792,7 @@ pub fn classify_bytes(raw: &[u8], preferred_legacy: Option<&str>, prefer_legacy_
         };
     }
 
-    // 1. Explicit BOM checks
+    // 1. Explicit BOM checks (stand even under force)
     if raw.starts_with(&[0xEF, 0xBB, 0xBF]) {
         if std::str::from_utf8(&raw[3..]).is_ok() && !contains_nul(&raw[3..]) {
             return Verdict {
@@ -619,31 +811,16 @@ pub fn classify_bytes(raw: &[u8], preferred_legacy: Option<&str>, prefer_legacy_
             cross_family_ambiguous: false,
         };
     }
+    // A UTF-32LE signature (FF FE 00 00) is binary, not a UTF-16LE BOM.
     if raw.starts_with(&[0xFF, 0xFE]) && !(raw.len() >= 4 && raw[2] == 0x00 && raw[3] == 0x00) {
-        if decode_utf16_strict(raw, true).is_some() {
-            return Verdict {
-                kind: FileKind::Utf16le,
-                encoding: "UTF-16LE".into(),
-                bom: true,
-                candidates: vec!["UTF-16LE".into()],
-                cross_family_ambiguous: false,
-            };
-        }
+        return utf16_bom_verdict(raw, true);
     }
     if raw.starts_with(&[0xFE, 0xFF]) {
-        if decode_utf16_strict(raw, false).is_some() {
-            return Verdict {
-                kind: FileKind::Utf16be,
-                encoding: "UTF-16BE".into(),
-                bom: true,
-                candidates: vec!["UTF-16BE".into()],
-                cross_family_ambiguous: false,
-            };
-        }
+        return utf16_bom_verdict(raw, false);
     }
 
-    // 2. NUL byte => binary (BOM-less UTF-16 without BOM is not auto-guessed unless explicit)
-    if contains_nul(raw) {
+    // 2. NUL byte within the probe window => binary (BOM-less UTF-16 is not auto-guessed unless explicit)
+    if contains_nul_in_probe(raw) {
         return Verdict {
             kind: FileKind::Binary,
             encoding: "BINARY".into(),
@@ -653,7 +830,16 @@ pub fn classify_bytes(raw: &[u8], preferred_legacy: Option<&str>, prefer_legacy_
         };
     }
 
-    // 3. Pure ASCII fast path
+    let pref_norm = preferred_legacy.and_then(|p| normalize_encoding(p).ok());
+
+    // 3. A forced declared encoding decides outright, like `cfg.force` in classify.ts.
+    if force {
+        if let Some(pref) = pref_norm {
+            return config_verdict(pref);
+        }
+    }
+
+    // 4. Pure ASCII fast path
     if raw.is_ascii() {
         return Verdict {
             kind: FileKind::Ascii,
@@ -664,7 +850,7 @@ pub fn classify_bytes(raw: &[u8], preferred_legacy: Option<&str>, prefer_legacy_
         };
     }
 
-    // 4. Optional prefer_legacy_over_utf8 check (guards short GBK bytes that accidentally satisfy UTF-8)
+    // 5. Strict UTF-8; optional prefer_legacy_over_utf8 tie-break for multi-byte CJK declared encodings
     let valid_utf8 = std::str::from_utf8(raw).is_ok();
     if valid_utf8 && !prefer_legacy_over_utf8 {
         return Verdict {
@@ -676,8 +862,8 @@ pub fn classify_bytes(raw: &[u8], preferred_legacy: Option<&str>, prefer_legacy_
         };
     }
     if valid_utf8 && prefer_legacy_over_utf8 {
-        if let Some(pref) = preferred_legacy.and_then(|p| normalize_encoding(p).ok()) {
-            if pref != "UTF-8" && exact_round_trip(raw, pref) {
+        if let Some(pref) = pref_norm {
+            if pref != "UTF-8" && !is_single_byte_encoding(pref) && exact_round_trip(raw, pref) {
                 return Verdict {
                     kind: FileKind::Cjk,
                     encoding: pref.into(),
@@ -696,9 +882,16 @@ pub fn classify_bytes(raw: &[u8], preferred_legacy: Option<&str>, prefer_legacy_
         };
     }
 
-    // 5. Legacy CJK candidate testing (narrowest-first, preferring configured legacy encoding if provided)
+    // 6. A declared single-byte codec is never a candidate; the declaration decides (`configVerdict(..., "undecidable")`).
+    if let Some(pref) = pref_norm {
+        if is_single_byte_encoding(pref) {
+            return config_verdict(pref);
+        }
+    }
+
+    // 7. Legacy CJK candidate testing (narrowest-first, preferring configured legacy encoding if provided)
     let mut order: Vec<&'static str> = Vec::with_capacity(NARROW_CJK_ORDER.len() + 1);
-    if let Some(pref) = preferred_legacy.and_then(|p| normalize_encoding(p).ok()) {
+    if let Some(pref) = pref_norm {
         if encoding_rs_for(pref).is_some() {
             order.push(pref);
         }
@@ -713,7 +906,6 @@ pub fn classify_bytes(raw: &[u8], preferred_legacy: Option<&str>, prefer_legacy_
     // a thin margin marks the bytes ambiguous instead of guessing (the TS core does the same).
     let mut decided_family: Option<&'static str> = None;
     let mut thin_evidence = false;
-    let pref_norm = preferred_legacy.and_then(|p| normalize_encoding(p).ok());
     if pref_norm.is_none() {
         let mut families: Vec<&'static str> = Vec::new();
         for &c in &order {
@@ -886,37 +1078,35 @@ pub fn restore_line_endings_cow(text: &str, style: LineEndingKind) -> std::borro
         }
         LineEndingKind::LF => {
             let bytes = text.as_bytes();
+            let mut out: Option<String> = None;
+            // `last` is the start of the segment not yet copied.
+            let mut last = 0usize;
             let mut pos = 0usize;
-            let mut first_crlf = None;
             while let Some(rel) = memchr::memchr(b'\n', &bytes[pos..]) {
                 let idx = pos + rel;
-                if idx > 0 && bytes[idx - 1] == b'\r' {
-                    first_crlf = Some(idx);
-                    break;
-                }
                 pos = idx + 1;
+                if idx == 0 || bytes[idx - 1] != b'\r' {
+                    // Bare LF is kept verbatim; it is copied with the next segment.
+                    continue;
+                }
+                // Every "\r" run before this "\n" is one line break, like /\r+\n/ -> "\n" in line-endings.ts;
+                // stripping only the adjacent "\r" would leave "a\r\n" (MIXED) out of "a\r\r\n".
+                let out = out.get_or_insert_with(|| String::with_capacity(text.len()));
+                let mut run = idx;
+                while run > last && bytes[run - 1] == b'\r' {
+                    run -= 1;
+                }
+                out.push_str(&text[last..run]);
+                out.push('\n');
+                last = idx + 1;
             }
-            let Some(mut cur) = first_crlf else {
-                return Cow::Borrowed(text);
-            };
-            let mut out = String::with_capacity(text.len());
-            out.push_str(&text[..cur - 1]);
-            out.push('\n');
-            let mut last = cur + 1;
-            while let Some(rel) = memchr::memchr(b'\n', &bytes[last..]) {
-                cur = last + rel;
-                if cur > 0 && bytes[cur - 1] == b'\r' {
-                    out.push_str(&text[last..cur - 1]);
-                    out.push('\n');
-                    last = cur + 1;
-                } else {
-                    // Advance past bare LF while keeping slice contiguous
-                    out.push_str(&text[last..cur + 1]);
-                    last = cur + 1;
+            match out {
+                None => Cow::Borrowed(text),
+                Some(mut out) => {
+                    out.push_str(&text[last..]);
+                    Cow::Owned(out)
                 }
             }
-            out.push_str(&text[last..]);
-            Cow::Owned(out)
         }
         LineEndingKind::NONE | LineEndingKind::MIXED => Cow::Borrowed(text),
     }
@@ -983,5 +1173,227 @@ mod tests {
             assert_eq!(decode_strict(&bytes, enc).unwrap(), text);
             assert_eq!(detect_line_ending(&bytes, enc), LineEndingKind::CRLF);
         }
+    }
+
+    #[test]
+    fn family_scoring_survives_a_sample_cut_inside_a_multibyte_character() {
+        // Each line is 25 bytes: "/* " + nine 2-byte characters + " */\n". Scoring starts at the first non-ASCII byte
+        // (line 1 offset 3), so byte 8192 of the sample lands on the lead byte of the ninth character of a later
+        // line. Strict decoding of that cut used to fail for every 2-byte family, dropping them all and leaving
+        // "GBK + cross-family ambiguous" for files whose real codec round-trips losslessly.
+        let cases = [
+            ("Big5", "/* 這是一個測試程式， */\n"),
+            ("GBK", "/* 这是一个测试程序， */\n"),
+            ("Shift_JIS", "/* これはテストです。 */\n"),
+            ("EUC-JP", "/* これはテストです。 */\n"),
+            ("EUC-KR", "/* 이것은테스트입니다 */\n"),
+        ];
+        for (enc, line) in cases {
+            let line_bytes = encode_strict(line, enc, false).unwrap();
+            assert_eq!(line_bytes.len(), 25, "{enc}: line length is part of the reproduction");
+            let raw = line_bytes.repeat(400);
+            let start = raw.iter().position(|&b| b >= 0x80).unwrap();
+            let cut = start + SCRIPT_SAMPLE_BYTES;
+            // Precondition: the cut splits one character and one byte back is a clean boundary.
+            assert!(decode_strict(&raw[start..cut], enc).is_none(), "{enc}: the cut must split a character");
+            assert!(decode_strict(&raw[start..cut - 1], enc).is_some(), "{enc}: one byte back must decode");
+            assert!(decode_strict(&raw[start..cut - 2], enc).is_none(), "{enc}: two bytes back splits the previous character");
+            let v = classify_bytes(&raw, None, false);
+            assert_eq!(v.kind, FileKind::Cjk, "{enc}");
+            assert_eq!(v.encoding, enc, "{enc}");
+            assert!(!v.cross_family_ambiguous, "{enc}: a decodable family must not be dropped by the cut");
+            assert_eq!(v.candidates[0], enc, "{enc}");
+        }
+    }
+
+    #[test]
+    fn single_byte_codecs_follow_the_declared_or_forced_source_encoding() {
+        // "Größe café\r\n" in ISO-8859-1: ö = 0xF6, ß = 0xDF, é = 0xE9.
+        let latin1: Vec<u8> = vec![0x47, 0x72, 0xF6, 0xDF, 0x65, 0x20, 0x63, 0x61, 0x66, 0xE9, 0x0D, 0x0A];
+        let text = "Größe café\r\n";
+        // Without a declaration the bytes are neither UTF-8 nor any CJK codec.
+        assert_eq!(classify_bytes(&latin1, None, false).kind, FileKind::Unknown);
+        for label in ["ISO-8859-1", "iso_8859_1", "Latin1", "latin-1", "cp819"] {
+            assert_eq!(normalize_encoding(label).unwrap(), "ISO-8859-1", "{label}");
+            let v = classify_bytes(&latin1, Some(label), false);
+            assert_eq!(v.kind, FileKind::Config, "{label}");
+            assert_eq!(v.encoding, "ISO-8859-1", "{label}");
+            assert_eq!(v.candidates, vec!["ISO-8859".to_string() + "-1"], "{label}");
+            assert!(!v.bom && !v.cross_family_ambiguous, "{label}");
+        }
+        for label in ["windows-1252", "CP1252", "Windows1252"] {
+            assert_eq!(normalize_encoding(label).unwrap(), "windows-1252", "{label}");
+        }
+        assert!(normalize_encoding("ISO-8859-2").is_err());
+
+        // Decoding and encoding are exact; characters outside the codec are Gate 1 failures.
+        assert_eq!(decode_strict(&latin1, "ISO-8859-1").as_deref(), Some(text));
+        assert_eq!(encode_strict(text, "ISO-8859-1", false).unwrap(), latin1);
+        assert_eq!(encode_strict(text, "latin1", true).unwrap(), latin1, "single-byte codecs carry no BOM");
+        let err = encode_strict("Größe €\r\n", "ISO-8859-1", false).unwrap_err();
+        assert!(matches!(&err, EncodeError::Unmappable(items) if items[0].ch == '€' && items[0].line == 1 && items[0].col == 7), "{err}");
+        assert!(matches!(encode_strict("a\0b", "ISO-8859-1", false), Err(EncodeError::ContainsNul)));
+        assert!(exact_round_trip(&latin1, "ISO-8859-1"));
+        assert!(exact_round_trip(&[0x00, 0x80, 0xFF], "ISO-8859-1"));
+        assert_eq!(decode_strict(&[0x80, 0x81, 0x9D, 0xFE], "ISO-8859-1").as_deref(), Some("\u{80}\u{81}\u{9D}\u{FE}"));
+
+        // windows-1252 follows the WHATWG table; its five undefined bytes surface as U+FFFD and never round-trip.
+        let cp1252: Vec<u8> = vec![0x80, 0x93, 0x94, 0x93, 0xE9];
+        assert_eq!(decode_strict(&cp1252, "windows-1252").as_deref(), Some("€“”“é"));
+        assert_eq!(encode_strict("€“”“é", "windows-1252", false).unwrap(), cp1252);
+        assert!(exact_round_trip(&cp1252, "windows-1252"));
+        assert!(exact_round_trip_slow(&cp1252, "windows-1252"));
+        assert_eq!(decode_strict(&[0x93, 0x81], "windows-1252").as_deref(), Some("\u{201C}\u{FFFD}"));
+        assert!(!exact_round_trip(&[0x93, 0x81], "windows-1252"));
+        assert!(!exact_round_trip_slow(&[0x93, 0x81], "windows-1252"));
+        // Latin-1 bytes in 0x80..=0x9F are C1 controls in ISO-8859-1 but punctuation in windows-1252.
+        assert_eq!(decode_strict(&[0x93], "ISO-8859-1").as_deref(), Some("\u{93}"));
+        assert!(matches!(encode_strict("\u{93}", "windows-1252", false), Err(EncodeError::Unmappable(_))));
+        let v = classify_bytes(&cp1252, Some("cp1252"), false);
+        assert_eq!((v.kind, v.encoding.as_str()), (FileKind::Config, "windows-1252"));
+
+        // force: true wins over ASCII and UTF-8 verdicts, exactly like classify.ts, but never over BOM or NUL.
+        let forced = classify_bytes_with_policy(&latin1, Some("latin1"), false, true);
+        assert_eq!((forced.kind, forced.encoding.as_str()), (FileKind::Config, "ISO-8859-1"));
+        let ascii = b"plain ascii\r\n";
+        assert_eq!(classify_bytes(ascii, Some("ISO-8859-1"), false).kind, FileKind::Ascii);
+        let v = classify_bytes_with_policy(ascii, Some("ISO-8859-1"), false, true);
+        assert_eq!((v.kind, v.encoding.as_str()), (FileKind::Config, "ISO-8859-1"));
+        let utf8 = "Größe café\r\n".as_bytes();
+        assert_eq!(classify_bytes(utf8, Some("ISO-8859-1"), false).kind, FileKind::Utf8);
+        let v = classify_bytes_with_policy(utf8, Some("ISO-8859-1"), true, true);
+        assert_eq!((v.kind, v.encoding.as_str()), (FileKind::Config, "ISO-8859-1"));
+        // A declared single-byte codec never enters the prefer-legacy tie-break either.
+        assert_eq!(classify_bytes(utf8, Some("ISO-8859-1"), true).kind, FileKind::Utf8);
+        assert_eq!(classify_bytes_with_policy(&[0xEF, 0xBB, 0xBF, 0x61], Some("ISO-8859-1"), false, true).kind, FileKind::Utf8Bom);
+        assert_eq!(classify_bytes_with_policy(&[0x00, 0x41], Some("ISO-8859-1"), false, true).kind, FileKind::Binary);
+        // An unsupported forced label leaves classification untouched.
+        assert_eq!(classify_bytes_with_policy(&latin1, Some("ISO-8859-2"), false, true).kind, FileKind::Unknown);
+        assert_eq!(classify_bytes_with_policy(&latin1, None, false, true).kind, FileKind::Unknown);
+
+        // `.enpin.json` policy wiring: the resolved rule carries the normalized label and the force flag.
+        let cfg = crate::config::CharsetConfig {
+            source_encoding: Some("ISO-8859-1".into()),
+            force: Some(true),
+            ..Default::default()
+        };
+        let rule = crate::config::resolve_file_rule(std::path::Path::new("/w/readme.txt"), std::path::Path::new("/w"), &cfg);
+        assert_eq!(rule.source_encoding.as_deref(), Some("ISO-8859-1"));
+        assert_eq!(rule.write_encoding.as_deref(), Some("ISO-8859-1"));
+        assert!(rule.force);
+        let v = classify_bytes_with_policy(&latin1, rule.source_encoding.as_deref(), false, rule.force);
+        assert_eq!(decode_strict(&latin1, &v.encoding).as_deref(), Some(text));
+    }
+
+    #[test]
+    fn nul_probe_covers_the_first_8192_bytes_and_bad_utf16_bom_bodies_are_unknown() {
+        // NUL inside the window => binary, at the window edge included; one byte past it => text.
+        assert_eq!(classify_bytes(b"a\0b", None, false).kind, FileKind::Binary);
+        let mut window: Vec<u8> = vec![b'x'; NUL_PROBE_LIMIT - 1];
+        window.push(0);
+        assert_eq!(classify_bytes(&window, None, false).kind, FileKind::Binary);
+        window[NUL_PROBE_LIMIT - 1] = b'x';
+        window.push(0);
+        assert_eq!(classify_bytes(&window, None, false).kind, FileKind::Ascii);
+        assert!(contains_nul(&window) && !contains_nul_in_probe(&window));
+        let mut padded = vec![b'/'; NUL_PROBE_LIMIT];
+        padded.extend_from_slice(&encode_strict("// 电机\r\n", "GBK", false).unwrap());
+        padded.push(0);
+        let v = classify_bytes(&padded, None, false);
+        assert_eq!((v.kind, v.encoding.as_str()), (FileKind::Cjk, "GBK"), "a NUL past the window must not flip a text verdict");
+
+        // UTF-16 BOM with an odd body or an unpaired surrogate is Unknown (BOM kept), never Binary.
+        for raw in [
+            vec![0xFF, 0xFE, 0x61, 0x00, 0x00],
+            vec![0xFF, 0xFE, 0x00, 0xD8],
+            vec![0xFF, 0xFE, 0x00, 0xDC],
+            vec![0xFF, 0xFE, 0x3D, 0xD8, 0x00],
+            vec![0xFE, 0xFF, 0xD8, 0x00],
+            vec![0xFE, 0xFF, 0xDC, 0x00],
+        ] {
+            let v = classify_bytes(&raw, None, false);
+            assert_eq!(v.kind, FileKind::Unknown, "{raw:02X?}");
+            assert_eq!(v.encoding, "UNKNOWN");
+            assert!(v.bom, "{raw:02X?}");
+            assert!(v.candidates.is_empty());
+        }
+        assert_eq!(classify_bytes(&[0xFF, 0xFE, 0x3D, 0xD8, 0x00, 0xDE], None, false).kind, FileKind::Utf16le);
+        assert_eq!(classify_bytes(&[0xFF, 0xFE], None, false).kind, FileKind::Utf16le);
+        assert_eq!(classify_bytes(&[0xFE, 0xFF, 0x00, 0x61], None, false).kind, FileKind::Utf16be);
+        // UTF-32 signatures and force do not bypass the guard.
+        assert_eq!(classify_bytes(&[0xFF, 0xFE, 0x00, 0x00, 0x07, 0x68, 0x00, 0x00], None, false).kind, FileKind::Binary);
+        assert_eq!(classify_bytes(&[0x00, 0x00, 0xFE, 0xFF], None, false).kind, FileKind::Binary);
+        assert_eq!(classify_bytes_with_policy(&[0xFF, 0xFE, 0x00, 0xD8], Some("UTF-16LE"), false, true).kind, FileKind::Unknown);
+    }
+
+    #[test]
+    fn kana_only_japanese_samples_are_not_read_as_chinese() {
+        // Big5 reads the JIS katakana rows (0xA5) as its most common hanzi row and GBK/Big5/EUC-JP read
+        // half-width katakana bytes as common hanzi, so short kana comments used to lose or end up ambiguous.
+        let japanese = [
+            ("EUC-JP", "// アイウエ\r\nint a = 1;\r\n"),
+            ("EUC-JP", "// テスト\r\nint a = 1;\r\n"),
+            ("EUC-JP", "// ナニヌネノ\r\nint a = 1;\r\n"),
+            ("EUC-JP", "// あいうえおかきくけこ\r\nint a = 1;\r\n"),
+            ("Shift_JIS", "// ｱｲｳｴｵｶ\r\nint a = 1;\r\n"),
+            ("Shift_JIS", "// ﾃﾞｰﾀﾍﾞｰｽ\r\nint a = 1;\r\n"),
+            ("Shift_JIS", "// カタカナ\r\nint a = 1;\r\n"),
+            ("Shift_JIS", "// テストです\r\n"),
+            ("Shift_JIS", "// ひらがなです\r\nint a = 1;\r\n"),
+        ];
+        for (enc, text) in japanese {
+            let raw = encode_strict(text, enc, false).unwrap();
+            let v = classify_bytes(&raw, None, false);
+            assert_eq!(v.kind, FileKind::Cjk, "{enc} {text}");
+            assert_eq!(v.encoding, enc, "{enc} {text}");
+            assert_eq!(v.candidates[0], enc, "{enc} {text}");
+            assert!(!v.cross_family_ambiguous, "{enc} {text}");
+            assert_eq!(decode_strict(&raw, &v.encoding).as_deref(), Some(text));
+            let (family, confident) = decide_family(&raw, &["GB", "BIG5", "SJIS", "EUCKR", "EUCJP"]);
+            assert_eq!(family, Some(family_of(enc)), "{enc} {text}");
+            assert!(confident, "{enc} {text}");
+        }
+        // Chinese and Korean text keeps its family, including GBK that itself carries Japanese kana.
+        let controls = [
+            ("GBK", "// 这是一个测试程序，用来验证编码判定是否正确\r\nint main(void) { return 0; }\r\n"),
+            ("GBK", "// 电机位置环参数\r\nint Motor_PosLoop(void) { return 0; }\r\n"),
+            ("GBK", "// 告警阈值=85.5，超过即触发短信\r\n"),
+            ("GBK", "// 日本語のコメントを含む GBK 文件\r\nint main(void) { return 0; }\r\n"),
+            ("Big5", "// 這是一個測試程式，用來驗證編碼判定是否正確\r\nint main(void) { return 0; }\r\n"),
+            ("Big5", "// 唔該幫我檢查一下呢個程式嘅編碼係唔係正確\r\nint a = 1;\r\n"),
+            ("Big5", "// 設備名稱=溫控器A\r\n"),
+            ("EUC-KR", "// 이것은 테스트 프로그램입니다. 인코딩 판정을 확인합니다\r\nint main(void) { return 0; }\r\n"),
+            ("EUC-KR", "// 한국어 텍스트 파일입니다\r\nint a = 1;\r\n"),
+        ];
+        for (enc, text) in controls {
+            let raw = encode_strict(text, enc, false).unwrap();
+            let v = classify_bytes(&raw, None, false);
+            assert_eq!(family_of(&v.encoding), family_of(enc), "{enc} {text}: chose {}", v.encoding);
+            assert!(!v.cross_family_ambiguous, "{enc} {text}");
+            assert_eq!(decode_strict(&raw, &v.encoding).as_deref(), Some(text), "{enc} {text}");
+        }
+        // Full-width punctuation in Big5 (0xA1xx) decodes as half-width `｡` (U+FF61) in Shift_JIS; it must stay ambiguous.
+        let punct = encode_strict("！？「」（），。：； token\r\n", "Big5", false).unwrap();
+        assert!(classify_bytes(&punct, None, false).cross_family_ambiguous);
+    }
+
+    #[test]
+    fn lf_restore_strips_every_cr_of_a_crlf_run() {
+        use std::borrow::Cow;
+        assert_eq!(restore_line_endings("a\r\r\nb\r\n", LineEndingKind::LF), "a\nb\n");
+        assert_eq!(restore_line_endings("a\r\r\nb\n", LineEndingKind::LF), "a\nb\n");
+        assert_eq!(restore_line_endings("\r\r\n", LineEndingKind::LF), "\n");
+        assert_eq!(restore_line_endings("a\n\r\r\nb\r\n\n", LineEndingKind::LF), "a\n\nb\n\n");
+        assert_eq!(restore_line_endings("x\ry\r\n", LineEndingKind::LF), "x\ry\n");
+        assert_eq!(restore_line_endings("plain\r\ntext", LineEndingKind::LF), "plain\ntext");
+        assert_eq!(restore_line_endings_cow("plain\n", LineEndingKind::LF), Cow::Borrowed("plain\n"));
+        assert_eq!(restore_line_endings_cow("lone\r", LineEndingKind::LF), Cow::Borrowed("lone\r"));
+        let restored = restore_line_endings("a\r\r\nb\r\n", LineEndingKind::LF);
+        assert_eq!(detect_line_ending(restored.as_bytes(), "UTF-8"), LineEndingKind::LF, "restored LF text must not detect as MIXED");
+        // CRLF restoration mirrors /\r\n/ -> \n/ -> \r\n/: lone CR runs are kept, bare LFs become CRLF.
+        assert_eq!(restore_line_endings("a\r\r\nb\n", LineEndingKind::CRLF), "a\r\r\nb\r\n");
+        assert_eq!(restore_line_endings("a\n", LineEndingKind::CRLF), "a\r\n");
+        assert_eq!(restore_line_endings_cow("a\r\n", LineEndingKind::CRLF), Cow::Borrowed("a\r\n"));
+        assert_eq!(restore_line_endings("a\r\r\nb\r\n", LineEndingKind::MIXED), "a\r\r\nb\r\n");
     }
 }

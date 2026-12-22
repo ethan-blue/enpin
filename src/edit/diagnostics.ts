@@ -2,7 +2,7 @@ import type { FaultMetadata } from "../faults";
 
 export type EditErrorCode =
   | "INVALID_INPUT" | "NOT_FOUND" | "AMBIGUOUS_MATCH" | "OVERLAPPING_EDITS" | "HASH_MISMATCH"
-  | "UNSUPPORTED_FILE" | "UNENCODABLE" | "AMBIGUOUS_ENCODING" | "STALE_READ" | "STALE_PLAN"
+  | "UNSUPPORTED_FILE" | "UNENCODABLE" | "AMBIGUOUS_ENCODING" | "STALE_READ" | "STALE_VERSION" | "STALE_PLAN"
   | "CANCELLED" | "TEMP_WRITE_FAILED" | "VERIFY_FAILED" | "COMMIT_UNKNOWN";
 
 const EDIT_ERROR_MAP: Readonly<Record<EditErrorCode, Omit<FaultMetadata, "outcome" | "applied" | "verified" | "committed">>> = {
@@ -14,7 +14,8 @@ const EDIT_ERROR_MAP: Readonly<Record<EditErrorCode, Omit<FaultMetadata, "outcom
   UNSUPPORTED_FILE: { code: "UNSUPPORTED_FILE", category: "policy", phase: "detect", retryable: false, actionHint: "Inspect the file with Enpin MCP check; symlinks, hardlinks, read-only, and binary files are refused." },
   UNENCODABLE: { code: "UNMAPPABLE", category: "policy", phase: "encode", retryable: false, actionHint: "Replace unmappable characters or convert the file encoding explicitly via Enpin MCP fix." },
   AMBIGUOUS_ENCODING: { code: "AMBIGUOUS_ENCODING", category: "policy", phase: "detect", retryable: false, actionHint: "Inspect with Enpin MCP check and declare the intended encoding before non-ASCII writes." },
-  STALE_READ: { code: "STALE_VERSION", category: "conflict", phase: "validate", retryable: true, actionHint: "Re-read using Enpin MCP read, then rebuild the edit with the latest version." },
+  STALE_READ: { code: "STALE_READ", category: "conflict", phase: "validate", retryable: true, actionHint: "Re-read using Enpin MCP read, then rebuild the edit with the latest version." },
+  STALE_VERSION: { code: "STALE_VERSION", category: "conflict", phase: "validate", retryable: true, actionHint: "Re-read using Enpin MCP read, then retry with the latest version." },
   STALE_PLAN: { code: "CONFLICT", category: "conflict", phase: "commit", retryable: true, actionHint: "Re-read using Enpin MCP read and retry the edit against the current file state." },
   CANCELLED: { code: "CANCELLED", category: "io", phase: "commit", retryable: true, actionHint: "Retry if the cancellation was unintentional." },
   TEMP_WRITE_FAILED: { code: "WRITE_FAILED", category: "io", phase: "commit", retryable: true, actionHint: "Check directory permissions and free disk space, then retry." },

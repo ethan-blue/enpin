@@ -1567,7 +1567,7 @@ async function loadEditSnapshot(
   if (expectedVersion !== undefined) {
     if (version !== expectedVersion) {
       throw new EditError(
-        "STALE_READ",
+        "STALE_VERSION",
         `Expected version ${expectedVersion} does not match on-disk version ${version} for ${absPath}. Re-read before editing.`,
       );
     }
