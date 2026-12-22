@@ -191,5 +191,5 @@ enpin-mcp --daemon-status
 enpin-mcp --daemon-stop
 ```
 
-- **Transport & security**: Uses full-duplex `FILE_FLAG_OVERLAPPED` Windows Named Pipes (`\\.\pipe\enpin-daemon-v1-<user>-<ver>`, `PIPE_REJECT_REMOTE_CLIENTS`, `CreateProcessW` with `bInheritHandles = FALSE` so client stdio pipes never hang on exit) and `0o600` per-user Unix Domain Sockets on Linux/macOS. Auto-exits after `ENPIN_DAEMON_IDLE_SECS` (default `600` seconds) with zero active clients.
+- **Transport & security**: Uses full-duplex `FILE_FLAG_OVERLAPPED` Windows Named Pipes (`\\.\pipe\enpin-daemon-v1-<user>-<ver>`, `PIPE_REJECT_REMOTE_CLIENTS`, `CreateProcessW` with `bInheritHandles = FALSE` so client stdio pipes never hang on exit) and `0o600` per-user Unix Domain Sockets on Linux/macOS. Concurrent daemon starters serialise stale-socket probing and rebinding through a sibling `<socket>.lock` file, and the spawned daemon runs in its own session (`setsid`). Auto-exits after `ENPIN_DAEMON_IDLE_SECS` (default `600` seconds) with zero active clients.
 - **Measured 32-process scaling (400-file mixed GBK+UTF-8 workspace)**: Cuts P95 latency `5.69×` (`641.78 ms → 112.83 ms`), raises aggregate throughput `+56.3%` (`231.6 → 362.0 ops/s`), and reduces aggregate RSS memory by `56.8%` (`421.0 MiB → 182.0 MiB`).

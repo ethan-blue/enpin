@@ -382,6 +382,14 @@ fn sha256_hex(input: &str) -> String {
     s
 }
 
+/// Pure user tag shared with Node `lockUserTag()`: `<name>:<uid>` with a passwd entry, `uid:<uid>` without.
+fn user_tag_for(uid: i64, name: Option<&str>) -> String {
+    match name {
+        Some(name) => format!("{name}:{uid}"),
+        None => format!("uid:{uid}"),
+    }
+}
+
 /// Query OS-authoritative `username:uid` tag matching Node's `os.userInfo()` (`uid=-1` on Windows).
 fn os_user_tag() -> String {
     #[cfg(unix)]
@@ -398,13 +406,12 @@ fn os_user_tag() -> String {
                 buf.len(),
                 &mut result,
             );
-            if rc == 0 && !result.is_null() && !pwd.pw_name.is_null() {
-                let name = std::ffi::CStr::from_ptr(pwd.pw_name)
+            let name = (rc == 0 && !result.is_null() && !pwd.pw_name.is_null()).then(|| {
+                std::ffi::CStr::from_ptr(pwd.pw_name)
                     .to_string_lossy()
-                    .into_owned();
-                return format!("{name}:{uid}");
-            }
-            return format!("uid:{uid}");
+                    .into_owned()
+            });
+            return user_tag_for(uid as i64, name.as_deref());
         }
     }
     #[cfg(windows)]
@@ -413,17 +420,18 @@ fn os_user_tag() -> String {
         let mut buf = vec![0u16; 256];
         let mut len: u32 = buf.len() as u32;
         let ok = unsafe { GetUserNameW(buf.as_mut_ptr(), &mut len) };
-        if ok != 0 && len > 1 {
-            let name = String::from_utf16_lossy(&buf[..(len as usize - 1)]);
-            return format!("{name}:-1");
-        }
-        let user = std::env::var("USERNAME").unwrap_or_else(|_| "user".into());
-        format!("{user}:-1")
+        let name = if ok != 0 && len > 1 {
+            String::from_utf16_lossy(&buf[..(len as usize - 1)])
+        } else {
+            std::env::var("USERNAME").unwrap_or_else(|_| "user".into())
+        };
+        // Node reports uid -1 on Windows; the env fallback never invents a uid.
+        return user_tag_for(-1, Some(&name));
     }
     #[cfg(not(any(unix, windows)))]
     {
         let user = std::env::var("USER").unwrap_or_else(|_| "user".into());
-        format!("{user}:-1")
+        user_tag_for(-1, Some(&user))
     }
 }
 
@@ -527,6 +535,8 @@ struct HeldOsLock {
 struct HeldKernelMutex {
     handle: *mut std::ffi::c_void,
     cached: bool,
+    /// `WAIT_ABANDONED`: the previous owning thread terminated without releasing the mutex.
+    abandoned: bool,
 }
 
 #[cfg(windows)]
@@ -571,7 +581,7 @@ fn acquire_windows_kernel_mutex_with_hashes(
     };
     let wait = unsafe { WaitForSingleObject(h, timeout_ms.min(u32::MAX as u64) as u32) };
     if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
-        return Ok(HeldKernelMutex { handle: h, cached });
+        return Ok(HeldKernelMutex { handle: h, cached, abandoned: wait == WAIT_ABANDONED });
     }
     if !cached {
         unsafe { CloseHandle(h); }
@@ -932,6 +942,94 @@ fn ensure_lock_root_cached(root: &Path) -> Result<Option<String>, String> {
     Ok(vol_rel)
 }
 
+/// True when `bytes` is a claim record written under the Windows kernel mutex (`"mutex": true`) by another pid.
+/// Only such a record is removable after WAIT_ABANDONED; legacy records and our own pid never qualify.
+#[cfg(any(windows, test))]
+fn is_abandoned_mutex_claim(bytes: &[u8], self_pid: u32) -> bool {
+    match serde_json::from_slice::<serde_json::Value>(bytes) {
+        Ok(serde_json::Value::Object(map)) => {
+            map.get("mutex") == Some(&serde_json::Value::Bool(true))
+                && matches!(map.get("pid"), Some(serde_json::Value::Number(n))
+                    if n.as_u64().is_some_and(|pid| pid > 0 && pid != self_pid as u64))
+        }
+        _ => false,
+    }
+}
+
+/// Remove one stale claim left by a writer that terminated while owning the Windows kernel mutex.
+/// Inspection and deletion use the same handle: a symlink, directory, hard link, or concurrently replaced
+/// claim at the same name is never deleted. Returns whether an abandoned claim was removed.
+#[cfg(windows)]
+fn remove_abandoned_mutex_claim(claim_path: &Path, self_pid: u32) -> bool {
+    use std::io::Read;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, GetFileInformationByHandle, SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_FLAG_DELETE,
+        FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FileDispositionInfo, FileDispositionInfoEx, OPEN_EXISTING,
+    };
+
+    let wide: Vec<u16> = claim_path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_DATA | FILE_READ_ATTRIBUTES | DELETE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        return false;
+    }
+    let mut file = unsafe { fs::File::from_raw_handle(handle as _) };
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) } == 0
+        || (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0
+        || info.nNumberOfLinks != 1
+    {
+        return false;
+    }
+    // One extra byte detects an oversized record without trusting an untrusted size.
+    let mut bytes = Vec::new();
+    if (&mut file).take(4097).read_to_end(&mut bytes).is_err()
+        || bytes.is_empty()
+        || bytes.len() > 4096
+        || !is_abandoned_mutex_claim(&bytes, self_pid)
+    {
+        return false;
+    }
+    let disp_ex = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+    };
+    let mut marked = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle() as _,
+            FileDispositionInfoEx,
+            &disp_ex as *const _ as *const _,
+            std::mem::size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+        )
+    };
+    if marked == 0 {
+        let disp = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+        marked = unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle() as _,
+                FileDispositionInfo,
+                &disp as *const _ as *const _,
+                std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )
+        };
+    }
+    marked != 0
+}
+
 fn acquire_os_lock(
     root: &Path,
     canonical_key: &str,
@@ -961,8 +1059,11 @@ fn acquire_os_lock(
         // file-claim loop below never restarts the clock with a second full timeout.
         let mutex_timeout_ms = deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
         let m = acquire_windows_kernel_mutex_with_hashes(root_hash16, &hash[..32], mutex_timeout_ms)?;
-        Some(m)
+        let abandoned = m.abandoned;
+        (Some(m), abandoned)
     };
+    #[cfg(windows)]
+    let (kernel_mutex, abandoned) = kernel_mutex;
 
     // Guard so if file-claim acquisition fails we always release the kernel mutex cleanly.
     #[cfg(windows)]
@@ -993,7 +1094,18 @@ fn acquire_os_lock(
     let pid = std::process::id();
     let token_full = sha256_hex(&format!("{pid}:{nonce}:{sequence}:{canonical_key}"));
     let token = &token_full[..24];
+    #[cfg(windows)]
+    let owner_bytes = format!(r#"{{"pid":{pid},"token":"{token}","createdAt":{epoch_ms},"mutex":true}}"#).into_bytes();
+    #[cfg(not(windows))]
     let owner_bytes = format!(r#"{{"pid":{pid},"token":"{token}","createdAt":{epoch_ms}}}"#).into_bytes();
+
+    // WAIT_ABANDONED is kernel proof that the previous mutex owner terminated abnormally. A claim tagged
+    // "mutex":true is written under that mutex and unlinked before it is released, so it is stale once the
+    // owner is gone. Recover it exactly once; legacy claims and normal acquisitions never trigger removal.
+    #[cfg(windows)]
+    if abandoned {
+        crate::phase::scope("lock:recover_abandoned_claim", || remove_abandoned_mutex_claim(&claim_path, pid));
+    }
 
     let mut backoff_ms: u64 = 2;
     #[cfg(windows)]
@@ -1342,5 +1454,168 @@ mod tests {
         let _ = fs::remove_file(&claim);
         assert!(!uncontended);
         assert!(is_lock_likely_uncontended(&key));
+    }
+
+    fn claim_path_for(root: &Path, key: &str) -> PathBuf {
+        root.join(format!("{}.lock", &sha256_hex(key)[..32]))
+    }
+
+    /// Named mutex derived exactly as `acquire_os_lock` does for a non-default lock root.
+    fn mutex_name_for(root: &Path, key: &str) -> Vec<u16> {
+        let root_hash16 = sha256_hex(&normalize_path_key(root))[..16].to_string();
+        format!("Local\\pi-charset-lock-v2-{root_hash16}-{}", &sha256_hex(key)[..32])
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    struct PinnedMutex(*mut std::ffi::c_void);
+    impl Drop for PinnedMutex {
+        fn drop(&mut self) {
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0); }
+        }
+    }
+
+    /// Keep the named mutex object alive while a doomed thread acquires it and exits without ReleaseMutex,
+    /// so the kernel reports WAIT_ABANDONED to the next waiter exactly as after a crashed writer.
+    fn abandon_kernel_mutex(mutex_name: &[u16]) -> PinnedMutex {
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::Threading::{CreateMutexW, WaitForSingleObject, INFINITE};
+        let keeper = unsafe { CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr()) };
+        assert!(!keeper.is_null());
+        let name: Vec<u16> = mutex_name.to_vec();
+        let owner = std::thread::spawn(move || unsafe {
+            let h = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+            assert!(!h.is_null());
+            assert_eq!(WaitForSingleObject(h, INFINITE), WAIT_OBJECT_0);
+            // Exiting the owning thread without ReleaseMutex abandons the mutex.
+        });
+        owner.join().unwrap();
+        PinnedMutex(keeper)
+    }
+
+    #[test]
+    fn abandoned_mutex_recovers_stale_mutex_claim_from_crashed_writer() {
+        let root = tempfile::tempdir().unwrap();
+        let key = "abandoned-recovery";
+        let claim_path = claim_path_for(root.path(), key);
+        let _keeper = abandon_kernel_mutex(&mutex_name_for(root.path(), key));
+        fs::write(&claim_path, br#"{"pid":999999,"token":"crashed","createdAt":1,"mutex":true}"#).unwrap();
+
+        let started = Instant::now();
+        let held = acquire_os_lock(root.path(), key, 10_000, true).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5), "stale claim was not recovered promptly");
+        let fc = held.file_claim.as_ref().unwrap();
+        let owner = String::from_utf8_lossy(&fc.owner_bytes).into_owned();
+        assert!(owner.contains(&format!(r#""pid":{},"#, std::process::id())), "{owner}");
+        assert!(owner.contains(r#""mutex":true"#), "{owner}");
+        assert_eq!(fs::read(&claim_path).unwrap(), fc.owner_bytes);
+        drop(held);
+        assert!(!claim_path.exists());
+    }
+
+    #[test]
+    fn abandoned_mutex_never_removes_legacy_own_pid_or_linked_claims() {
+        let root = tempfile::tempdir().unwrap();
+        let own_pid = std::process::id();
+        let cases: Vec<(&str, Vec<u8>, bool)> = vec![
+            ("legacy", br#"{"pid":999999,"token":"legacy","createdAt":1}"#.to_vec(), false),
+            ("own-pid", format!(r#"{{"pid":{own_pid},"token":"own","createdAt":1,"mutex":true}}"#).into_bytes(), false),
+            ("malformed", b"{not json".to_vec(), false),
+            ("string-pid", br#"{"pid":"999999","token":"str","createdAt":1,"mutex":true}"#.to_vec(), false),
+            ("hardlinked", br#"{"pid":999999,"token":"hard","createdAt":1,"mutex":true}"#.to_vec(), true),
+        ];
+        for (name, bytes, hardlink) in cases {
+            let claim_path = claim_path_for(root.path(), name);
+            fs::write(&claim_path, &bytes).unwrap();
+            let twin = root.path().join(format!("{name}.twin"));
+            if hardlink {
+                fs::hard_link(&claim_path, &twin).unwrap();
+            }
+            let _keeper = abandon_kernel_mutex(&mutex_name_for(root.path(), name));
+            let err = acquire_os_lock(root.path(), name, 150, true).err().unwrap();
+            assert!(err.starts_with("[LOCK_BUSY;"), "{name}: {err}");
+            assert_eq!(fs::read(&claim_path).unwrap(), bytes, "{name}");
+            if hardlink {
+                fs::remove_file(&twin).unwrap();
+            }
+            fs::remove_file(&claim_path).unwrap();
+        }
+    }
+
+    #[test]
+    fn normal_acquisition_never_steals_live_mutex_claim() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject, INFINITE};
+
+        let root = tempfile::tempdir().unwrap();
+        let key = "live-mutex-writer";
+        let claim_path = claim_path_for(root.path(), key);
+        let ready = Arc::new(AtomicBool::new(false));
+        let holder = {
+            let ready = Arc::clone(&ready);
+            let mutex_name = mutex_name_for(root.path(), key);
+            let claim_path = claim_path.clone();
+            std::thread::spawn(move || unsafe {
+                let h = CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr());
+                assert!(!h.is_null());
+                assert_eq!(WaitForSingleObject(h, INFINITE), WAIT_OBJECT_0);
+                fs::write(&claim_path, br#"{"pid":999999,"token":"live","createdAt":1,"mutex":true}"#).unwrap();
+                ready.store(true, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(400));
+                fs::remove_file(&claim_path).unwrap();
+                assert_ne!(ReleaseMutex(h), 0);
+                CloseHandle(h);
+            })
+        };
+        while !ready.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        // Short timeout: the live claim tagged "mutex":true must survive untouched (LOCK_BUSY).
+        let err = acquire_os_lock(root.path(), key, 150, true).err().unwrap();
+        assert!(err.starts_with("[LOCK_BUSY;"), "{err}");
+        assert!(claim_path.exists());
+
+        // Long timeout: acquisition proceeds only after the live writer releases the mutex and its claim.
+        let started = Instant::now();
+        let held = acquire_os_lock(root.path(), key, 10_000, true).unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        drop(held);
+        holder.join().unwrap();
+        assert!(!claim_path.exists());
+    }
+}
+
+#[cfg(test)]
+mod user_tag_tests {
+    use super::*;
+
+    // test/review-safety-locks.test.ts asserts these identical tags and digests from Node `lockUserTag()`.
+    #[test]
+    fn user_tag_and_root_digest_match_node_lock_user_tag() {
+        assert_eq!(user_tag_for(1000, Some("alice")), "alice:1000");
+        // No passwd entry (Docker `--user 1000:1000` without /etc/passwd) must yield `uid:<uid>` on POSIX.
+        assert_eq!(user_tag_for(1000, None), "uid:1000");
+        // Windows reports uid -1 and never invents a uid in the env fallback.
+        assert_eq!(user_tag_for(-1, Some("runner")), "runner:-1");
+        assert_eq!(&sha256_hex("alice:1000")[..16], "d0439b5e0bc6fa70");
+        assert_eq!(&sha256_hex("uid:1000")[..16], "abeaaca75e2bf8bc");
+        assert_eq!(&sha256_hex("runner:-1")[..16], "f63184f45cba5fc8");
+        // The live OS tag always drives the default root suffix.
+        assert_eq!(&sha256_hex(&os_user_tag())[..16], os_user_digest16());
+    }
+
+    #[test]
+    fn abandoned_claim_predicate_requires_mutex_flag_and_foreign_integer_pid() {
+        assert!(is_abandoned_mutex_claim(br#"{"pid":999999,"token":"x","createdAt":1,"mutex":true}"#, 1));
+        assert!(!is_abandoned_mutex_claim(br#"{"pid":999999,"token":"x","createdAt":1}"#, 1), "legacy");
+        assert!(!is_abandoned_mutex_claim(br#"{"pid":1,"token":"x","createdAt":1,"mutex":true}"#, 1), "own pid");
+        assert!(!is_abandoned_mutex_claim(br#"{"pid":0,"token":"x","createdAt":1,"mutex":true}"#, 1), "pid 0");
+        assert!(!is_abandoned_mutex_claim(br#"{"pid":"999999","token":"x","createdAt":1,"mutex":true}"#, 1), "string pid");
+        assert!(!is_abandoned_mutex_claim(br#"{"pid":999999,"token":"x","createdAt":1,"mutex":"true"}"#, 1), "string flag");
+        assert!(!is_abandoned_mutex_claim(b"{not json", 1));
+        assert!(!is_abandoned_mutex_claim(b"[]", 1));
     }
 }

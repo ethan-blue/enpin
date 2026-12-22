@@ -208,23 +208,38 @@ export interface HashlineAnchor {
 }
 
 const ANCHOR_RE = /^L?(\d+)[:#]([0-9a-fA-F]{2})\|?$/;
-const ECHOED_PREFIX_RE = /^L?\d+[:#][0-9a-fA-F]{2}\|/;
+const ECHOED_PREFIX_RE = /^(?:L?(\d+))[:#]([0-9a-fA-F]{2})\|/;
+const ANY_ECHOED_PREFIX_RE = /(?:^|\n)L?\d+[:#][0-9a-fA-F]{2}\|/;
 
 /**
- * Absorb accidentally echoed `<line>:<2-hex>|` read prefixes (OMP Context Echo Absorption),
- * ONLY when every non-empty line of `content` carries the prefix and none of the replaced source lines did.
+ * Absorb accidentally echoed `<line>:<2-hex>|` read prefixes (OMP Context Echo Absorption) only when the
+ * content is provably an echo: every non-empty line carries a prefix whose tag equals `lineHash` of the text
+ * after it, or the real read-view tag of that source line inside the operation's line window, and the source
+ * lines concerned do not already store read-view output. Timestamp-like data such as `12:30|lunch` fails both
+ * tag checks and is kept verbatim.
  */
-function stripEchoedHashPrefixes(content: string, replacedText = ""): string {
+function stripEchoedHashPrefixes(
+  content: string,
+  window: (count: number) => readonly [number, number],
+  guardedText: string,
+  sourceHashAt: (line: number) => string | null,
+): string {
   if (!content) return content;
   const parts = content.split("\n");
-  let sawNonEmpty = false;
+  const echoed: { line: number; hash: string; rest: string; matchesSource: boolean }[] = [];
   for (const line of parts) {
     if (line === "" || line === "\r") continue;
-    sawNonEmpty = true;
-    if (!ECHOED_PREFIX_RE.test(line)) return content;
+    const m = ECHOED_PREFIX_RE.exec(line);
+    if (!m) return content;
+    const lineNo = Number(m[1]);
+    const hash = m[2].toLowerCase();
+    echoed.push({ line: lineNo, hash, rest: line.slice(m[0].length), matchesSource: sourceHashAt(lineNo) === hash });
   }
-  if (!sawNonEmpty) return content;
-  if (/(?:^|\n)L?\d+[:#][0-9a-fA-F]{2}\|/.test(replacedText)) return content;
+  if (echoed.length === 0) return content;
+  if (ANY_ECHOED_PREFIX_RE.test(guardedText)) return content;
+  const [lo, hi] = window(echoed.length);
+  const verified = echoed.every((e) => lineHash(e.rest) === e.hash || (e.matchesSource && e.line >= lo && e.line <= hi));
+  if (!verified) return content;
   return parts.map((line) => (line === "" || line === "\r" ? line : line.replace(ECHOED_PREFIX_RE, ""))).join("\n");
 }
 
@@ -256,6 +271,8 @@ interface ResolvedHashOp {
   readonly start: number;
   readonly end: number;
   readonly text: string;
+  /** Delete of an unterminated final line whose range was widened back over the preceding EOL. */
+  readonly widened?: true;
 }
 
 /**
@@ -273,6 +290,11 @@ export function planHashlineEdits(before: string, ops: readonly HashlineOp[]): P
   const eol = kind === "CRLF" ? "\r\n" : "\n";
   const mismatches: string[] = [];
   const shownContextLines = new Set<number>();
+  const sourceHashAt = (line: number): string | null => {
+    if (line < 1 || line > lines.length) return null;
+    const sp = lines.at(line - 1);
+    return lineHashRange(before, sp.start, sp.bodyEnd);
+  };
 
   const verifyAnchor = (anchor: HashlineAnchor, label: string): LineSpan | null => {
     if (anchor.line < 1 || anchor.line > lines.length) {
@@ -360,7 +382,12 @@ export function planHashlineEdits(before: string, ops: readonly HashlineOp[]): P
     if (!startSpan || !endSpan) continue;
 
     if (item.op === "replace") {
-      const cleanContent = stripEchoedHashPrefixes(item.content!, before.slice(startSpan.start, endSpan.bodyEnd));
+      const cleanContent = stripEchoedHashPrefixes(
+        item.content!,
+        () => [startSpan.line, endSpan.line],
+        before.slice(startSpan.start, endSpan.bodyEnd),
+        sourceHashAt,
+      );
       const text = normalizeReplacementEol(cleanContent, kind);
       resolved.push({
         index: item.index,
@@ -373,7 +400,8 @@ export function planHashlineEdits(before: string, ops: readonly HashlineOp[]): P
     } else if (item.op === "delete") {
       // Deleting the final line of a file without trailing EOL also removes the preceding line's EOL so no
       // stray trailing newline is synthesized.
-      const deleteFrom = !endSpan.hasEol && startSpan.line > 1 ? lines.at(startSpan.line - 2).bodyEnd : startSpan.start;
+      const widened = !endSpan.hasEol && startSpan.line > 1;
+      const deleteFrom = widened ? lines.at(startSpan.line - 2).bodyEnd : startSpan.start;
       const deleteTo = endSpan.fullEnd;
       resolved.push({
         index: item.index,
@@ -382,9 +410,15 @@ export function planHashlineEdits(before: string, ops: readonly HashlineOp[]): P
         start: deleteFrom,
         end: deleteTo,
         text: "",
+        ...(widened ? { widened: true as const } : {}),
       });
     } else if (item.op === "insert_after") {
-      const cleanContent = stripEchoedHashPrefixes(item.content!);
+      const cleanContent = stripEchoedHashPrefixes(
+        item.content!,
+        (count) => [startSpan.line - count, startSpan.line + count],
+        before.slice(startSpan.start, startSpan.bodyEnd),
+        sourceHashAt,
+      );
       const body = normalizeReplacementEol(cleanContent, kind);
       const opEol = kind === "NONE" && detectLineEndingKindFromText(body) === "CRLF" ? "\r\n" : eol;
       const pos = startSpan.hasEol ? startSpan.fullEnd : startSpan.bodyEnd;
@@ -398,7 +432,12 @@ export function planHashlineEdits(before: string, ops: readonly HashlineOp[]): P
         text,
       });
     } else {
-      const cleanContent = stripEchoedHashPrefixes(item.content!);
+      const cleanContent = stripEchoedHashPrefixes(
+        item.content!,
+        (count) => [startSpan.line - count, startSpan.line + count],
+        before.slice(startSpan.start, startSpan.bodyEnd),
+        sourceHashAt,
+      );
       const body = normalizeReplacementEol(cleanContent, kind);
       const opEol = kind === "NONE" && detectLineEndingKindFromText(body) === "CRLF" ? "\r\n" : eol;
       resolved.push({
@@ -426,6 +465,20 @@ export function planHashlineEdits(before: string, ops: readonly HashlineOp[]): P
       "HASH_MISMATCH",
       `Hashline anchor verification failed; no changes applied. Current lines:\n${summary}${more}`,
     );
+  }
+
+  // A widened delete of the unterminated final line k swallows the EOL of line k-1, so a zero-width insert at
+  // that boundary (insert_after(k-1) or insert_before(k)) lands inside the widened range. Re-anchor it to the
+  // widened start and swap `body + eol` for `eol + body`: it becomes the new unterminated final line instead of
+  // falsely overlapping the delete.
+  for (let i = 0; i < resolved.length; i++) {
+    const del = resolved[i];
+    if (!del.widened) continue;
+    for (let j = 0; j < resolved.length; j++) {
+      const ins = resolved[j];
+      if (ins === del || ins.slotStart !== del.slotStart - 1 || ins.start <= del.start || ins.start > del.end) continue;
+      resolved[j] = { ...ins, start: del.start, end: del.start, text: eol + ins.text.slice(0, -eol.length) };
+    }
   }
 
   // Sort by slot position so overlap detection and assembly are completely order-independent.

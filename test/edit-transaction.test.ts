@@ -1,10 +1,11 @@
 import { beforeEach, afterEach, describe, expect, it } from "vitest";
-import { mkdtempSync, writeFileSync, readFileSync, rmSync, statSync, utimesSync, chmodSync, linkSync, symlinkSync, renameSync, readdirSync } from "node:fs";
+import { mkdtempSync, writeFileSync, readFileSync, rmSync, statSync, utimesSync, chmodSync, linkSync, symlinkSync, renameSync, readdirSync, lstatSync, mkdirSync, existsSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import iconv from "iconv-lite";
 import { createCharsetEditDefinition } from "../src/edit/tool";
+import { executeApplyPatch } from "../src/edit/apply-patch-core";
 import { atomicReplace, createReadScope, commitPlanLocked, makeReadOperations, makeWriteOperations, prepareEdit, withPathLock } from "../src/operations";
 import { clearConfigCache } from "../src/config";
 
@@ -22,6 +23,15 @@ const fixture = (text = "/* 中文 */\r\nvalue=1", name = "file.c") => {
 };
 const execute = (file: string, edits = replace, scope = createReadScope(), signal?: AbortSignal) =>
   createCharsetEditDefinition(dir, scope).execute("call", { path: file, edits }, signal, undefined, undefined as never);
+// Symlink creation needs a privilege on some Windows hosts; tests skip instead of failing there.
+const trySymlink = (target: string, link: string, type: "file" | "dir" | "junction"): boolean => {
+  try {
+    symlinkSync(target, link, type);
+    return true;
+  } catch {
+    return false;
+  }
+};
 
 describe("byte-level edit safety", () => {
   it.each([["UTF-8", ""], ["UTF-8", "efbbbf"], ["GBK", ""], ["GB18030", ""], ["UTF-16LE", "fffe"], ["UTF-16BE", "feff"]])(
@@ -118,6 +128,51 @@ describe("byte-level edit safety", () => {
     await expect(execute(join(dir, "missing.c"))).rejects.toThrow("NOT_FOUND");
   });
 
+describe("leaf symlink refusal", () => {
+  it("refuses to edit through a live or dangling leaf symlink without touching the target", async () => {
+    const file = fixture();
+    const sym = join(dir, "sym.c");
+    const dangling = join(dir, "dangling.c");
+    if (!trySymlink(file, sym, "file") || !trySymlink(join(dir, "missing.c"), dangling, "file")) return;
+    await expect(execute(sym)).rejects.toThrow(/UNSUPPORTED_FILE.*symbolic link/);
+    await expect(execute(dangling)).rejects.toThrow(/UNSUPPORTED_FILE.*symbolic link/);
+    expect(readFileSync(file, "utf8")).toBe("/* 中文 */\r\nvalue=1");
+    expect(lstatSync(sym).isSymbolicLink()).toBe(true);
+    expect(lstatSync(dangling).isSymbolicLink()).toBe(true);
+    expect(existsSync(join(dir, "missing.c"))).toBe(false);
+    expect(readdirSync(dir).filter((name) => name.includes(".tmp"))).toEqual([]);
+  });
+
+  it("refuses apply_patch update, delete, and move sources that are leaf symlinks with zero disk mutations", async () => {
+    const file = fixture();
+    const sym = join(dir, "sym.c");
+    if (!trySymlink(file, sym, "file")) return;
+    const scope = createReadScope();
+    const update = ["*** Begin Patch", "*** Update File: sym.c", "@@", "-value=1", "+value=2", "*** End Patch"].join("\n");
+    await expect(executeApplyPatch(dir, update, scope)).rejects.toThrow(/UNSUPPORTED_FILE.*symbolic link/);
+    const del = ["*** Begin Patch", "*** Delete File: sym.c", "*** End Patch"].join("\n");
+    await expect(executeApplyPatch(dir, del, scope)).rejects.toThrow(/UNSUPPORTED_FILE.*symbolic link/);
+    const move = ["*** Begin Patch", "*** Update File: sym.c", "*** Move to: moved.c", "@@", "-value=1", "+value=2", "*** End Patch"].join("\n");
+    await expect(executeApplyPatch(dir, move, scope)).rejects.toThrow(/UNSUPPORTED_FILE.*symbolic link/);
+    expect(readFileSync(file, "utf8")).toBe("/* 中文 */\r\nvalue=1");
+    expect(lstatSync(sym).isSymbolicLink()).toBe(true);
+    expect(existsSync(join(dir, "moved.c"))).toBe(false);
+    expect(readdirSync(dir).filter((name) => name.includes(".tmp"))).toEqual([]);
+  });
+
+  it("still edits the real file reached through a symlinked parent directory", async () => {
+    const real = join(dir, "real");
+    mkdirSync(real);
+    const file = join(real, "file.c");
+    writeFileSync(file, "value=1\n");
+    const link = join(dir, "link");
+    if (!trySymlink(real, link, process.platform === "win32" ? "junction" : "dir")) return;
+    await execute(join(link, "file.c"), [{ oldText: "value=1", newText: "value=2" }]);
+    expect(readFileSync(file, "utf8")).toBe("value=2\n");
+    expect(lstatSync(link).isSymbolicLink()).toBe(true);
+  });
+});
+
   it("rejects read-only targets and linked files without touching their original bytes", async () => {
     const file = fixture();
     chmodSync(file, 0o444);
@@ -126,10 +181,8 @@ describe("byte-level edit safety", () => {
     const hard = join(dir, "hard.c");
     linkSync(file, hard);
     await expect(execute(hard)).rejects.toThrow("UNSUPPORTED_FILE");
-    if (process.platform !== "win32") {
-      const sym = join(dir, "sym.c");
-      symlinkSync(file, sym);
-      await expect(execute(sym)).rejects.toThrow("UNSUPPORTED_FILE");
+    if (trySymlink(file, join(dir, "sym.c"), "file")) {
+      await expect(execute(join(dir, "sym.c"))).rejects.toThrow("UNSUPPORTED_FILE");
     }
     expect(readFileSync(file, "utf8")).toContain("value=1");
   });

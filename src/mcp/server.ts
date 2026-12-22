@@ -261,6 +261,13 @@ function faultFromCaught(err: unknown): FaultMetadata {
   };
 }
 
+// Every error text opens with a machine-readable `[CODE; outcome]` tag (matching Rust `tool_err`) so hosts that
+// surface only text blocks still see the code. Text that already carries a tag is returned untouched.
+const TAGGED_ERROR_TEXT = /^\[[A-Z][A-Z0-9_]*; [a-z_]+\] /;
+function tagErrorText(text: string, fault: Pick<FaultMetadata, "code" | "outcome">): string {
+  return TAGGED_ERROR_TEXT.test(text) ? text : `[${fault.code}; ${fault.outcome}] ${text}`;
+}
+
 function coercePathArg(args: Record<string, unknown>): string | undefined {
   const raw = typeof args.path === "string" ? args.path : typeof args.file_path === "string" ? args.file_path : undefined;
   return raw && raw.trim() ? raw : undefined;
@@ -630,7 +637,7 @@ export function createMcpDispatcher(
   const failTool = (message: string, fault: FaultMetadata, operation: string): ToolCallOutcome => {
     recordFault(fault, operation);
     return {
-      text: message,
+      text: tagErrorText(message, fault),
       isError: true,
       structuredContent: toMcpErrorEnvelope(normalizeFaultForMcp(fault)) as unknown as Record<string, unknown>,
     };
@@ -698,7 +705,7 @@ export function createMcpDispatcher(
             ok: false,
             outcome: {
               ...failTool(
-                `[BINARY_IMAGE] ${absPath} (${buf.length}B) is an image file; use a binary/image reader.`,
+                `[BINARY_FILE; not_applied] ${absPath} (${buf.length}B) is an image file; use a binary/image reader.`,
                 { code: "BINARY_FILE", category: "policy", phase: "detect", outcome: "not_applied", retryable: false, actionHint: "Use an image/binary reader for image files.", fileBytes: buf.length },
                 "read",
               ),
@@ -711,7 +718,7 @@ export function createMcpDispatcher(
             ok: false,
             outcome: {
               ...failTool(
-                `[BINARY_FILE] ${absPath} (${buf.length}B) contains NUL bytes and cannot be displayed as text.`,
+                `[BINARY_FILE; not_applied] ${absPath} (${buf.length}B) contains NUL bytes and cannot be displayed as text.`,
                 { code: "BINARY_FILE", category: "policy", phase: "detect", outcome: "not_applied", retryable: false, actionHint: "Binary files are refused by text tools.", fileBytes: buf.length },
                 "read",
               ),
@@ -905,7 +912,7 @@ export function createMcpDispatcher(
                   requested: p,
                   ok: false as const,
                   outcome: {
-                    text: msg,
+                    text: tagErrorText(msg, fault),
                     isError: true,
                     structuredContent: { path: p, error: toMcpErrorEnvelope(fault) },
                   },
@@ -990,7 +997,7 @@ export function createMcpDispatcher(
               return {
                 requested: p,
                 outcome: {
-                  text: msg,
+                  text: tagErrorText(msg, fault),
                   isError: true,
                   structuredContent: { path: p, error: toMcpErrorEnvelope(fault) },
                 },
@@ -1290,7 +1297,7 @@ export function createMcpDispatcher(
       );
       if (!res) {
         return failTool(
-          "[GREP_UNAVAILABLE] ripgrep (rg) was not found or search path is invalid.",
+          "[SEARCH_ENGINE_FAILED; not_applied] ripgrep (rg) was not found or search path is invalid.",
           { code: "SEARCH_ENGINE_FAILED", category: "compatibility", phase: "search", outcome: "not_applied", retryable: false, actionHint: "Run `enpin doctor` to verify ripgrep availability and search path." },
           "grep",
         );
@@ -1429,7 +1436,7 @@ export function createMcpDispatcher(
           };
           recordFault(fault, "fix");
           return {
-            text: res.reason,
+            text: tagErrorText(res.reason, fault),
             isError: true,
             structuredContent: {
               ...toMcpErrorEnvelope(fault),
@@ -1495,6 +1502,8 @@ export function createMcpDispatcher(
       if (!explicitClient) {
         activeClient = mapClientName(rawClientName);
       }
+      // A notification still selects the client profile but must never be answered.
+      if (isNotification) return null;
       const requested = typeof req.params?.protocolVersion === "string" ? req.params.protocolVersion : "2024-11-05";
       const protocolVersion = SUPPORTED_PROTOCOLS.has(requested) ? requested : "2024-11-05";
       return {
@@ -1528,13 +1537,15 @@ export function createMcpDispatcher(
       return isNotification ? null : { jsonrpc: "2.0", id: id ?? null, result: { tools: MCP_TOOLS } };
     }
     if (req.method === "tools/call") {
+      // JSON-RPC notifications never execute tools: a side effect without a reply is unrecoverable for the caller.
+      if (isNotification) return null;
       const toolName = normalizeMcpToolName(req.params?.name);
       if (!toolName) {
-        return isNotification ? null : { jsonrpc: "2.0", id: id ?? null, error: { code: -32602, message: "Invalid params: tool name is required." } };
+        return { jsonrpc: "2.0", id: id ?? null, error: { code: -32602, message: "Invalid params: tool name is required." } };
       }
       const rawArgs = req.params?.arguments;
       if (rawArgs !== undefined && (typeof rawArgs !== "object" || rawArgs === null || Array.isArray(rawArgs))) {
-        return isNotification ? null : { jsonrpc: "2.0", id: id ?? null, error: { code: -32602, message: "Invalid params: arguments must be an object." } };
+        return { jsonrpc: "2.0", id: id ?? null, error: { code: -32602, message: "Invalid params: arguments must be an object." } };
       }
       let toolArgs = (rawArgs ?? {}) as Record<string, unknown>;
       try {
@@ -1545,21 +1556,19 @@ export function createMcpDispatcher(
           throw new InputValidationError((err as Error).message.replace(/^\[INVALID_INPUT; not_applied\] /, ""));
         }
         const res = await callTool(toolName, toolArgs, signal);
-        return isNotification
-          ? null
-          : {
-              jsonrpc: "2.0",
-              id: id ?? null,
-              result: {
-                content: [{ type: "text", text: res.text }],
-                ...(res.structuredContent ? {
-                  structuredContent: !res.isError && (toolName === "read" || toolName === "grep")
-                    ? { ...res.structuredContent, text: res.text }
-                    : res.structuredContent,
-                } : {}),
-                ...(res.isError ? { isError: true } : {}),
-              },
-            };
+        return {
+          jsonrpc: "2.0",
+          id: id ?? null,
+          result: {
+            content: [{ type: "text", text: res.text }],
+            ...(res.structuredContent ? {
+              structuredContent: !res.isError && (toolName === "read" || toolName === "grep")
+                ? { ...res.structuredContent, text: res.text }
+                : res.structuredContent,
+            } : {}),
+            ...(res.isError ? { isError: true } : {}),
+          },
+        };
       } catch (err) {
         const fault = faultFromCaught(err);
         const editPreview = toolName === "edit" &&
@@ -1574,17 +1583,15 @@ export function createMcpDispatcher(
         const msg = previewInspectionFailed
           ? "[PREVIEW_FAILED; not_applied] Could not inspect the target for preview. No edit was attempted."
           : err instanceof EditError || err instanceof CharsetFault || err instanceof Error ? err.message : String(err);
-        return isNotification
-          ? null
-          : {
-              jsonrpc: "2.0",
-              id: id ?? null,
-              result: {
-                content: [{ type: "text", text: msg }],
-                structuredContent: toMcpErrorEnvelope(normalizeFaultForMcp(reportedFault)),
-                isError: true,
-              },
-            };
+        return {
+          jsonrpc: "2.0",
+          id: id ?? null,
+          result: {
+            content: [{ type: "text", text: tagErrorText(msg, reportedFault) }],
+            structuredContent: toMcpErrorEnvelope(normalizeFaultForMcp(reportedFault)),
+            isError: true,
+          },
+        };
       }
     }
     if (isNotification) return null;

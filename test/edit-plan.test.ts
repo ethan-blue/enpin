@@ -1,7 +1,27 @@
 import { describe, it, expect } from "vitest";
 import { planEdits } from "../src/edit/plan";
+import { EditError } from "../src/edit/diagnostics";
 
 const change = (oldText: string, newText: string) => ({ oldText, newText });
+
+describe("EditError fault metadata", () => {
+  it("reports applied=true only for unknown post-write commit states, matching Gate 2 reporting", () => {
+    // VERIFY_FAILED / COMMIT_UNKNOWN are raised after bytes may have reached disk; they must not claim "nothing applied".
+    expect(new EditError("VERIFY_FAILED", "x", "unknown").toFaultMetadata()).toMatchObject({
+      code: "WRITE_VERIFY_FAILED",
+      outcome: "uncertain",
+      applied: true,
+      verified: false,
+      committed: false,
+    });
+    expect(new EditError("COMMIT_UNKNOWN", "x", "unknown").toFaultMetadata()).toMatchObject({ outcome: "uncertain", applied: true });
+    expect(new EditError("STALE_PLAN", "x", "unknown").toFaultMetadata().applied).toBe(true);
+    // Pre-write validation failures stay not_applied.
+    for (const code of ["HASH_MISMATCH", "OVERLAPPING_EDITS", "NOT_FOUND", "STALE_READ", "INVALID_INPUT"] as const) {
+      expect(new EditError(code, "x").toFaultMetadata()).toMatchObject({ outcome: "not_applied", applied: false, verified: false, committed: false });
+    }
+  });
+});
 
 describe("exact edits against one original snapshot", () => {
   it.each([

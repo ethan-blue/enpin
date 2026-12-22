@@ -145,7 +145,31 @@ impl StagedFile {
                 return Err(io::Error::last_os_error());
             }
         }
-        #[cfg(not(any(windows, target_os = "linux")))]
+        #[cfg(target_os = "macos")]
+        if replace {
+            std::fs::rename(&self.path, dest)?;
+        } else {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            let from = CString::new(self.path.as_os_str().as_bytes())?;
+            let to = CString::new(dest.as_os_str().as_bytes())?;
+            // RENAME_EXCL fails with EEXIST instead of clobbering a destination created after pre-flight.
+            let rc = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+        if replace {
+            std::fs::rename(&self.path, dest)?;
+        } else {
+            // No atomic no-replace rename syscall: hard_link fails with EEXIST when `dest` exists.
+            // Once the link exists the commit is durable, so a failed stage-name cleanup must not
+            // report the write as failed; `Drop` skips the name because the inode then has two links.
+            std::fs::hard_link(&self.path, dest)?;
+            let _ = std::fs::remove_file(&self.path);
+        }
+        #[cfg(not(any(windows, unix)))]
         {
             let _ = replace;
             std::fs::rename(&self.path, dest)?;
@@ -256,7 +280,8 @@ impl StagedFile {
     }
 }
 
-#[cfg(all(test, any(windows, target_os = "linux")))]
+// The no-replace contract is exercised on every Unix target that has a distinct commit path.
+#[cfg(all(test, any(windows, unix)))]
 mod tests {
     use super::*;
     use std::fs;

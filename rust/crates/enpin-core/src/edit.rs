@@ -1051,6 +1051,14 @@ pub fn plan_exact_edits(before: &str, edits: &[ExactEdit]) -> Result<String, Str
     Ok(out)
 }
 
+/// Bound a source line quoted in a diagnostic to `max` characters so minified inputs cannot inflate error strings.
+fn line_excerpt(line: &str, max: usize) -> String {
+    match line.char_indices().nth(max) {
+        Some((idx, _)) => format!("{}...", &line[..idx]),
+        None => line.to_owned(),
+    }
+}
+
 /// Apply content-addressed Hashline edits (`replace`, `delete`, `insert_after`, `insert_before`).
 pub fn plan_hashline_edits(before: &str, ops: &[HashlineEditOp]) -> Result<String, String> {
     if ops.is_empty() {
@@ -1080,21 +1088,27 @@ pub fn plan_hashline_edits(before: &str, ops: &[HashlineEditOp]) -> Result<Strin
         if actual != expected_hex {
             return Err(format!(
                 "[HASH_MISMATCH; not_applied] Line {ln} changed: expected {ln}:{expected_hex}, actual {ln}:{actual}|{}",
-                lines[ln - 1]
+                line_excerpt(&lines[ln - 1], 120)
             ));
         }
         Ok(ln)
     };
 
-    // Collect validated line-index operations, then apply from bottom to top so line numbers don't shift.
-    #[derive(Clone)]
+    // Validated line-index operations. Slot keys match TS hashline.ts exactly: replace/delete of lines s..e
+    // occupy [2s, 2e], insert_after(k) is 2k+1 and insert_before(k) is 2k-1, so the same line replaced twice,
+    // nested ranges, or two inserts at one boundary share a slot and are rejected before anything is mutated.
     enum LinePatch {
         Replace(usize, usize, Vec<String>), // 0-based inclusive..exclusive
         InsertAt(usize, Vec<String>),
     }
+    struct Planned {
+        slot: (usize, usize),
+        index: usize,
+        patch: LinePatch,
+    }
 
-    let mut patches: Vec<(usize, LinePatch)> = Vec::with_capacity(ops.len());
-    for op in ops {
+    let mut patches: Vec<Planned> = Vec::with_capacity(ops.len());
+    for (index, op) in ops.iter().enumerate() {
         let new_lines: Vec<String> = op
             .content
             .as_deref()
@@ -1105,56 +1119,49 @@ pub fn plan_hashline_edits(before: &str, ops: &[HashlineEditOp]) -> Result<Strin
             })
             .unwrap_or_default();
 
-        match op.op.as_str() {
-            "replace" => {
-                let s_str = op.start.as_deref().or(op.anchor.as_deref())
-                    .ok_or_else(|| "[INVALID_INPUT; not_applied] replace requires start anchor.".to_string())?;
-                let s_ln = verify_anchor(s_str)?;
-                let e_ln = if let Some(e_str) = op.end.as_deref() {
-                    verify_anchor(e_str)?
-                } else {
-                    s_ln
-                };
-                if e_ln < s_ln {
-                    return Err("[INVALID_INPUT; not_applied] end anchor must be >= start anchor.".into());
-                }
-                patches.push((s_ln - 1, LinePatch::Replace(s_ln - 1, e_ln, new_lines)));
+        let (slot, patch) = if op.op == "replace" || op.op == "delete" {
+            let s_str = op.start.as_deref().or(op.anchor.as_deref())
+                .ok_or_else(|| format!("[INVALID_INPUT; not_applied] {} requires start anchor.", op.op))?;
+            let s_ln = verify_anchor(s_str)?;
+            let e_ln = if let Some(e_str) = op.end.as_deref() {
+                verify_anchor(e_str)?
+            } else {
+                s_ln
+            };
+            if e_ln < s_ln {
+                return Err("[INVALID_INPUT; not_applied] end anchor must be >= start anchor.".into());
             }
-            "delete" => {
-                let s_str = op.start.as_deref().or(op.anchor.as_deref())
-                    .ok_or_else(|| "[INVALID_INPUT; not_applied] delete requires start anchor.".to_string())?;
-                let s_ln = verify_anchor(s_str)?;
-                let e_ln = if let Some(e_str) = op.end.as_deref() {
-                    verify_anchor(e_str)?
-                } else {
-                    s_ln
-                };
-                if e_ln < s_ln {
-                    return Err("[INVALID_INPUT; not_applied] end anchor must be >= start anchor.".into());
-                }
-                patches.push((s_ln - 1, LinePatch::Replace(s_ln - 1, e_ln, Vec::new())));
-            }
-            "insert_after" => {
-                let a_str = op.anchor.as_deref().or(op.start.as_deref())
-                    .ok_or_else(|| "[INVALID_INPUT; not_applied] insert_after requires anchor.".to_string())?;
-                let ln = verify_anchor(a_str)?;
-                patches.push((ln, LinePatch::InsertAt(ln, new_lines)));
-            }
-            "insert_before" => {
-                let a_str = op.anchor.as_deref().or(op.start.as_deref())
-                    .ok_or_else(|| "[INVALID_INPUT; not_applied] insert_before requires anchor.".to_string())?;
-                let ln = verify_anchor(a_str)?;
-                patches.push((ln - 1, LinePatch::InsertAt(ln - 1, new_lines)));
-            }
-            other => {
-                return Err(format!("[INVALID_INPUT; not_applied] Unknown hashline op \"{other}\"."));
-            }
+            let repl = if op.op == "replace" { new_lines } else { Vec::new() };
+            ((s_ln * 2, e_ln * 2), LinePatch::Replace(s_ln - 1, e_ln, repl))
+        } else if op.op == "insert_after" {
+            let a_str = op.anchor.as_deref().or(op.start.as_deref())
+                .ok_or_else(|| "[INVALID_INPUT; not_applied] insert_after requires anchor.".to_string())?;
+            let ln = verify_anchor(a_str)?;
+            ((ln * 2 + 1, ln * 2 + 1), LinePatch::InsertAt(ln, new_lines))
+        } else if op.op == "insert_before" {
+            let a_str = op.anchor.as_deref().or(op.start.as_deref())
+                .ok_or_else(|| "[INVALID_INPUT; not_applied] insert_before requires anchor.".to_string())?;
+            let ln = verify_anchor(a_str)?;
+            ((ln * 2 - 1, ln * 2 - 1), LinePatch::InsertAt(ln - 1, new_lines))
+        } else {
+            return Err(format!("[INVALID_INPUT; not_applied] Unknown hashline op \"{}\".", op.op));
+        };
+        patches.push(Planned { slot, index, patch });
+    }
+
+    patches.sort_by(|a, b| a.slot.cmp(&b.slot).then(a.index.cmp(&b.index)));
+    for pair in patches.windows(2) {
+        if pair[0].slot.1 >= pair[1].slot.0 {
+            return Err(format!(
+                "[OVERLAPPING_EDITS; not_applied] hashlines[{}] and hashlines[{}] overlap or target the same anchor point.",
+                pair[0].index, pair[1].index
+            ));
         }
     }
 
-    patches.sort_by(|a, b| b.0.cmp(&a.0));
-    for (_, p) in patches {
-        match p {
+    // Apply bottom-up so earlier line indices stay valid.
+    for Planned { patch, .. } in patches.into_iter().rev() {
+        match patch {
             LinePatch::Replace(s, e, repl) => {
                 lines.splice(s..e, repl);
             }
@@ -1184,6 +1191,71 @@ pub fn parse_multi_file_patch(patch_text: &str) -> Result<Vec<PatchFileOp>, Stri
         return unified_batch_eof::parse(patch_text).map(|(ops, _)| ops);
     }
     parse_legacy_multi_file_patch(patch_text)
+}
+
+/// Resolve a `--- `/`+++ ` header field: drop an optional GNU `\t<timestamp>` suffix and strip `a/` or `b/`
+/// at most once so nested prefixes such as `a/a/x` survive (mirrors TS `stripGitPrefix`).
+fn diff_header_path<'a>(field: &'a str, side: &str) -> &'a str {
+    let path = field.split('\t').next().unwrap_or(field).trim();
+    path.strip_prefix(side).unwrap_or(path)
+}
+
+/**
+ * A row that can only be hunk body: ` context`, `-removed` (but not a `--- ` file header), `+added`, or the
+ * bare `\ No newline at end of file` marker.
+ */
+fn is_unified_body_row(line: &str) -> bool {
+    line.starts_with(' ')
+        || line.starts_with('+')
+        || (line.starts_with('-') && !line.starts_with("--- "))
+        || line == unified_eof::NO_NEWLINE
+}
+
+/// Consume one hunk body starting at `i`. Positioned hunks stop once the counts declared by their
+/// `@@ -oldStart[,oldCount] +newStart[,newCount] @@` header are satisfied, so a removed line such as
+/// `--- header comment` stays inside the hunk instead of ending it as a false file header (matches TS
+/// `parseHunkLines`). A `@@` line is never a body row, and a positioned body that disagrees with its
+/// declared counts (rows missing, or body rows left over after the counts are met) is rejected instead
+/// of swallowing the next hunk/file header or silently applying a partial edit. Unpositioned hunks keep
+/// the legacy lenient stop at the next structural line.
+fn consume_hunk_body(raw_lines: &[&str], mut i: usize, counts: Option<(usize, usize)>) -> Result<(Vec<String>, usize), String> {
+    let (mut old_left, mut new_left) = counts.unwrap_or((usize::MAX, usize::MAX));
+    let mut hunk = Vec::new();
+    while i < raw_lines.len() {
+        if old_left == 0 && new_left == 0 {
+            break;
+        }
+        let line = raw_lines[i];
+        if line == unified_eof::NO_NEWLINE {
+            i += 1;
+            continue;
+        }
+        // `@@` and `diff --git` are structural for every hunk; only unpositioned hunks also stop at `--- `.
+        if line.starts_with("@@") || line.starts_with("diff --git ") || (counts.is_none() && line.starts_with("--- ")) {
+            break;
+        }
+        // Unprefixed rows (for example an empty context line) count as context, like apply_hunks_to_text.
+        let (old_rows, new_rows) = match line.as_bytes().first() {
+            Some(b'-') => (1, 0),
+            Some(b'+') => (0, 1),
+            _ => (1, 1),
+        };
+        if old_rows > old_left || new_rows > new_left {
+            break;
+        }
+        old_left -= old_rows;
+        new_left -= new_rows;
+        hunk.push(line.to_string());
+        i += 1;
+    }
+    if counts.is_some() {
+        let missing = old_left != 0 || new_left != 0;
+        let overflow = !missing && i < raw_lines.len() && is_unified_body_row(raw_lines[i]);
+        if missing || overflow {
+            return Err("[INVALID_INPUT; not_applied] Unified hunk body does not match declared counts.".into());
+        }
+    }
+    Ok((hunk, i))
 }
 
 fn parse_legacy_multi_file_patch(patch_text: &str) -> Result<Vec<PatchFileOp>, String> {
@@ -1261,28 +1333,33 @@ fn parse_legacy_multi_file_patch(patch_text: &str) -> Result<Vec<PatchFileOp>, S
         };
     }
 
-    // Standard unified diff (`--- a/...` / `+++ b/...`)
+    // Standard unified diff (`--- a/...` / `+++ b/...`).
     while i < raw_lines.len() {
         if raw_lines[i].starts_with("--- ") && i + 1 < raw_lines.len() && raw_lines[i + 1].starts_with("+++ ") {
-            let old_p = raw_lines[i][4..].trim().trim_start_matches("a/");
-            let new_p = raw_lines[i + 1][4..].trim().trim_start_matches("b/");
+            let old_p = diff_header_path(&raw_lines[i][4..], "a/");
+            let new_p = diff_header_path(&raw_lines[i + 1][4..], "b/");
             i += 2;
             let mut hunks: Vec<Vec<String>> = Vec::new();
-            while i < raw_lines.len() && !raw_lines[i].starts_with("--- ") && !raw_lines[i].starts_with("diff --git ") {
-                if raw_lines[i].starts_with("@@") {
-                    i += 1;
-                    let mut hunk = Vec::new();
-                    while i < raw_lines.len()
-                        && !raw_lines[i].starts_with("@@")
-                        && !raw_lines[i].starts_with("--- ")
-                        && !raw_lines[i].starts_with("diff --git ")
-                    {
-                        hunk.push(raw_lines[i].to_string());
-                        i += 1;
-                    }
+            while i < raw_lines.len() {
+                if let Some(h) = unified_eof::HEADER.captures(raw_lines[i]) {
+                    let count = |idx: usize| h.get(idx).and_then(|m| m.as_str().parse::<usize>().ok()).unwrap_or(1);
+                    let (hunk, next) = consume_hunk_body(&raw_lines, i + 1, Some((count(2), count(4))))?;
+                    i = next;
                     if !hunk.is_empty() {
                         hunks.push(hunk);
                     }
+                } else if raw_lines[i].starts_with("@@") {
+                    let (hunk, next) = consume_hunk_body(&raw_lines, i + 1, None)?;
+                    i = next;
+                    if !hunk.is_empty() {
+                        hunks.push(hunk);
+                    }
+                } else if raw_lines[i].starts_with("diff --git ")
+                    || (raw_lines[i].starts_with("--- ")
+                        && i + 1 < raw_lines.len()
+                        && raw_lines[i + 1].starts_with("+++ "))
+                {
+                    break;
                 } else {
                     i += 1;
                 }
@@ -2897,5 +2974,140 @@ mod patch_receipt_tests {
         assert_eq!(fs::read(&file).unwrap(), b"int speed = 17;\n");
         assert_eq!(fs::read(&stream).unwrap(), b"ZoneId=3");
         assert_eq!(list_dir_names(dir.path()), vec!["ads_spec.c"]);
+    }
+}
+
+#[cfg(test)]
+mod hashline_unified_regression_tests {
+    use super::{apply_hunks_to_text, line_excerpt, parse_multi_file_patch, plan_hashline_edits, HashlineEditOp, PatchFileOp};
+    use crate::hashline::line_hash;
+
+    fn op(kind: &str, anchor: &str, content: Option<&str>) -> HashlineEditOp {
+        HashlineEditOp { op: kind.into(), start: Some(anchor.into()), end: None, anchor: None, content: content.map(str::to_owned) }
+    }
+
+    fn tag(line: usize, text: &str) -> String {
+        format!("{line}:{}", line_hash(text))
+    }
+
+    #[test]
+    fn hashline_rejects_overlapping_targets_before_mutating_any_line() {
+        let src = "a\nb\nc\n";
+        let (t2, t3) = (tag(2, "b"), tag(3, "c"));
+        let mut nested_delete = op("delete", &t2, None);
+        nested_delete.end = Some(t3.clone());
+        let overlapping = [
+            vec![op("replace", &t2, Some("x")), op("replace", &t2, Some("y"))],
+            vec![op("replace", &t2, Some("x")), nested_delete],
+            vec![op("insert_after", &t2, Some("x")), op("insert_after", &t2, Some("y"))],
+            vec![op("insert_after", &t2, Some("x")), op("insert_before", &t3, Some("y"))],
+        ];
+        for ops in overlapping {
+            let err = plan_hashline_edits(src, &ops).unwrap_err();
+            assert!(err.starts_with("[OVERLAPPING_EDITS; not_applied] hashlines[0] and hashlines[1]"), "{err}");
+        }
+        // Adjacent but disjoint targets stay valid and order-independent in both insertion directions.
+        let forward = [
+            op("insert_after", &t2, Some("x")),
+            op("replace", &t3, Some("z")),
+            op("insert_before", &tag(1, "a"), Some("h")),
+        ];
+        let expected = "h\na\nb\nx\nz\n";
+        assert_eq!(plan_hashline_edits(src, &forward).unwrap(), expected);
+        let mut reversed = forward.clone();
+        reversed.reverse();
+        assert_eq!(plan_hashline_edits(src, &reversed).unwrap(), expected);
+        // Deleting an unterminated final line next to a boundary insert stays clean, matching TS parity.
+        let no_trail = [
+            op("insert_after", &tag(2, "b"), Some("x")),
+            op("delete", &tag(3, "c"), None),
+        ];
+        assert_eq!(plan_hashline_edits("a\nb\nc", &no_trail).unwrap(), "a\nb\nx");
+        assert_eq!(plan_hashline_edits("a\nb\nc\n", &no_trail).unwrap(), "a\nb\nx\n");
+    }
+
+    #[test]
+    fn hashline_mismatch_excerpt_is_bounded() {
+        let long = format!("{}tail", "x".repeat(200_000));
+        let err = plan_hashline_edits(&format!("{long}\n"), &[op("replace", "1:00", Some("y"))]).unwrap_err();
+        assert!(err.starts_with("[HASH_MISMATCH; not_applied] Line 1 changed: expected 1:00, actual 1:"), "{err}");
+        assert!(err.ends_with("..."), "{err}");
+        assert!(err.len() < 300, "{}", err.len());
+        assert_eq!(line_excerpt("short", 120), "short");
+        assert_eq!(line_excerpt("12345", 5), "12345");
+        assert_eq!(line_excerpt("123456", 5), "12345...");
+        // Truncation never splits a multi-byte character.
+        assert_eq!(line_excerpt(&"汉".repeat(130), 120), format!("{}...", "汉".repeat(120)));
+    }
+
+    #[test]
+    fn unified_hunk_counts_keep_removed_dash_dash_lines_inside_the_hunk() {
+        let patch = "--- a/schema.sql\n+++ b/schema.sql\n@@ -1,3 +1,3 @@\n CREATE TABLE t;\n--- header comment\n+-- new header\n SELECT 1;\n";
+        let PatchFileOp::Update { path, hunks, .. } = &parse_multi_file_patch(patch).unwrap()[0] else {
+            panic!("expected update")
+        };
+        assert_eq!(path, "schema.sql");
+        assert_eq!(
+            hunks,
+            &[
+                vec![" CREATE TABLE t;".to_owned(), "--- header comment".to_owned(), "+-- new header".to_owned(), " SELECT 1;".to_owned()],
+            ]
+        );
+        assert_eq!(
+            apply_hunks_to_text("CREATE TABLE t;\n-- header comment\nSELECT 1;\n", hunks).unwrap(),
+            "CREATE TABLE t;\n-- new header\nSELECT 1;\n"
+        );
+        // A removed `-- ` line as the very first body row used to collapse the hunk into an empty no-op.
+        let first = "--- a/x.c\n+++ b/x.c\n@@ -1,1 +1,0 @@\n--- header comment\n";
+        let PatchFileOp::Update { hunks, .. } = &parse_multi_file_patch(first).unwrap()[0] else {
+            panic!("expected update")
+        };
+        assert_eq!(hunks, &[vec!["--- header comment".to_owned()]]);
+        // The following file section still starts at its real header.
+        let two = format!(
+            "{patch}--- a/next.c\n+++ b/next.c\n@@ -1 +1 @@\n-old\n+new\n"
+        );
+        let ops = parse_multi_file_patch(&two).unwrap();
+        assert!(matches!(&ops[1], PatchFileOp::Update { path, hunks, .. } if path == "next.c" && hunks == &[vec!["-old".to_owned(), "+new".to_owned()]]));
+    }
+
+    #[test]
+    fn unified_header_paths_strip_timestamps_and_only_one_git_prefix() {
+        let patch = "--- a/a/file.c\t2024-01-01 00:00:00.000000000 +0000\n+++ b/a/file.c\t2024-01-02 00:00:00.000000000 +0000\n@@ -1 +1 @@\n-old\n+new\n";
+        let ops = parse_multi_file_patch(patch).unwrap();
+        assert!(matches!(&ops[0], PatchFileOp::Update { path, move_to: None, .. } if path == "a/file.c"));
+        let add = "--- /dev/null\t1970-01-01 00:00:00 +0000\n+++ b/added.c\t1970-01-01 00:00:00 +0000\n@@ -0,0 +1 @@\n+hello\n";
+        assert!(matches!(&parse_multi_file_patch(add).unwrap()[0], PatchFileOp::Add { path, content } if path == "added.c" && content == "hello\n"));
+        let delete = "--- a/gone.c\t1970-01-01 00:00:00 +0000\n+++ /dev/null\t1970-01-01 00:00:00 +0000\n@@ -1 +0,0 @@\n-bye\n";
+        assert!(matches!(&parse_multi_file_patch(delete).unwrap()[0], PatchFileOp::Delete { path } if path == "gone.c"));
+    }
+
+    #[test]
+    fn unified_hunks_reject_bodies_that_disagree_with_declared_counts() {
+        let mismatch = "[INVALID_INPUT; not_applied] Unified hunk body does not match declared counts.";
+        // Over-declared counts: the next `@@` hunk header is never swallowed as a body row.
+        let over_next_hunk = "--- a/f.c\n+++ b/f.c\n@@ -1,5 +1,5 @@\n a\n b\n@@ -10 +10 @@\n-x\n+y\n";
+        // Over-declared counts: the next `--- `/`+++ ` file header only fits as removal/addition rows, so the
+        // declared counts still cannot be met before the following `@@` and the patch is refused whole.
+        let over_next_file = "--- a/f.c\n+++ b/f.c\n@@ -1,5 +1,5 @@\n a\n b\n--- a/g.c\n+++ b/g.c\n@@ -1 +1 @@\n-x\n+y\n";
+        // Over-declared counts: `diff --git` ends the hunk and the unmet remainder is reported.
+        let over_git = "--- a/f.c\n+++ b/f.c\n@@ -1,5 +1,5 @@\n a\n b\ndiff --git a/g.c b/g.c\n--- a/g.c\n+++ b/g.c\n@@ -1 +1 @@\n-x\n+y\n";
+        // Under-declared counts: the surplus `+d` row is refused instead of being dropped by the caller's skip.
+        let under = "--- a/f.c\n+++ b/f.c\n@@ -1,2 +1,2 @@\n a\n-b\n+c\n+d\n";
+        for patch in [over_next_hunk, over_next_file, over_git, under] {
+            assert_eq!(parse_multi_file_patch(patch).unwrap_err(), mismatch, "{patch}");
+            // The single-file admission path propagates the same typed rejection.
+            assert_eq!(super::plan_single_patch("a\nb\n", patch).unwrap_err(), mismatch, "{patch}");
+        }
+        // Positive control: exactly satisfied hunks followed by real structure still parse every section.
+        let ok = concat!(
+            "--- a/f.c\n+++ b/f.c\n@@ -1,2 +1,2 @@\n a\n-b\n+c\n",
+            "--- a/g.c\n+++ b/g.c\n@@ -1 +1 @@\n-x\n+y\n",
+            "diff --git a/n.c b/n.c\n--- /dev/null\n+++ b/n.c\n@@ -0,0 +1 @@\n+new\n",
+        );
+        let ops = parse_multi_file_patch(ok).unwrap();
+        assert!(matches!(&ops[0], PatchFileOp::Update { path, hunks, .. } if path == "f.c" && hunks == &[vec![" a".to_owned(), "-b".to_owned(), "+c".to_owned()]]));
+        assert!(matches!(&ops[1], PatchFileOp::Update { path, hunks, .. } if path == "g.c" && hunks == &[vec!["-x".to_owned(), "+y".to_owned()]]));
+        assert!(matches!(&ops[2], PatchFileOp::Add { path, content } if path == "n.c" && content == "new\n"));
     }
 }

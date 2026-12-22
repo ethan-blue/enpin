@@ -40,8 +40,8 @@ Rust 核心支持两种显式持久性策略，可在 `.enpin.json` 中按根配
 - **规范化锁键**：通过 `realpath` 解析最深已存在祖先目录并拼接剩余路径段，在 Windows 上统一大小写与路径分隔符，确保相对别名、大小写差异与目录符号链接映射到同一把锁。
 - Windows 写入期间持续持有磁盘锁，复用缓存前核对实际字节。Rust 默认使用 `strict`，可显式选择 `write-through`。
 - `ENPIN_LOCK_DIR` 可覆盖按用户划分的默认锁目录。
-- 新旧版本通过同一个 `<lockRoot>/<hash>.lock` 路径互斥。单文件锁持有原始文件句柄直至释放，避免旧文件的身份编号被复用。批量锁使用每次获取独有的令牌，并在进入业务回调前关闭锁描述符。`createdAt` 使用本进程首次初始化锁记录时的 Unix 毫秒时间。参与方须保留活动声明，只有确认持有者退出后才能人工清理。
-- **绝不按时间盲目抢锁**：等待方在超时（默认 10 秒，可通过 `ENPIN_LOCK_TIMEOUT_MS` 调整）后返回 `LOCK_BUSY`（`outcome: "not_applied"`），绝不因存在时间较长而强行删除。
+- 新旧版本通过同一个 `<lockRoot>/<hash>.lock` 路径互斥。单文件锁持有原始文件句柄直至释放，避免旧文件的身份编号被复用。批量锁使用每次获取独有的令牌，并在进入业务回调前关闭锁描述符。`createdAt` 使用本进程首次初始化锁记录时的 Unix 毫秒时间。持有命名内核互斥量的 Windows 写入者会额外记录 `"mutex": true`。参与方须保留活动声明，只有确认持有者退出后才能人工清理。
+- **绝不按时间盲目抢锁**：等待方在超时（默认 10 秒，可通过 `ENPIN_LOCK_TIMEOUT_MS` 调整）后返回 `LOCK_BUSY`（`outcome: "not_applied"`），绝不因存在时间较长而强行删除。唯一的例外是内核证明：当 Windows 报告互斥量 `WAIT_ABANDONED`（上一个持有线程在持锁期间终止），竞争者仅移除一个带有 `"mutex": true` 且属于其他 pid 的常规单链接声明后继续。旧版声明、自身 pid 的声明以及正常获取的互斥量永不触发移除。
 - **完整字节 + 64 位身份校验释放**：释放前同时校验完整 `ownerBytes` 与精确 64 位 `BigInt` `(dev, ino)`，被替换的同内容 inode 绝不误删；意外清理失败保留现场并报告 `LOCK_INVARIANT_FAILED`（`outcome: "uncertain"`）。
 - **无死锁有序加锁**：多文件操作（`apply_patch`、`undoBatch`）按严格字典序一次性加锁；通过 `AsyncLocalStorage` 维护持锁栈，禁止递归重入或逆序嵌套加锁（触发 `LOCK_INVARIANT_FAILED`）。
 

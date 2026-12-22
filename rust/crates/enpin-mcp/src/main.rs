@@ -242,8 +242,62 @@ fn arg_bool(args: &Value, key: &str) -> Option<bool> {
     args.get(key).and_then(|v| v.as_bool())
 }
 
-fn arg_usize(args: &Value, key: &str) -> Option<usize> {
-    args.get(key).and_then(|v| v.as_u64()).map(|n| n as usize)
+/// Largest integer JSON number that round-trips losslessly through every MCP client (JavaScript
+/// `Number.MAX_SAFE_INTEGER`); anything larger is refused instead of silently rounding.
+const MAX_SAFE_INTEGER_U64: u64 = 9_007_199_254_740_991;
+
+/// Interpret a JSON number as a non-negative integer: integers and integral floats such as `2.0` are
+/// accepted; negative, fractional, non-finite and unsafe-integer values yield `None`.
+fn value_as_usize(v: &Value) -> Option<usize> {
+    let n = v.as_number()?;
+    if let Some(u) = n.as_u64() {
+        return if u > MAX_SAFE_INTEGER_U64 { None } else { usize::try_from(u).ok() };
+    }
+    let f = n.as_f64()?;
+    if !f.is_finite() || f < 0.0 || f.fract() != 0.0 || f > MAX_SAFE_INTEGER_U64 as f64 {
+        return None;
+    }
+    Some(f as usize)
+}
+
+/// Validate an optional non-negative integer argument: `Ok(None)` when absent, an error naming the key
+/// when present but negative, fractional or not a number, so a bad value is reported instead of dropped.
+fn require_arg_usize(args: &Value, key: &str) -> Result<Option<usize>, String> {
+    match args.get(key) {
+        None => Ok(None),
+        Some(v) => value_as_usize(v).map(Some).ok_or_else(|| {
+            format!("[INVALID_INPUT; not_applied] \"{key}\" must be a non-negative integer (received {v}).")
+        }),
+    }
+}
+
+/// Validate the optional `ranges` argument: absent yields `Ok(None)`; otherwise it must be an array (or a
+/// JSON-array string) of two-item arrays of non-negative integers. `1 <= start <= end` is enforced by the
+/// range slicer afterwards.
+fn require_arg_ranges(args: &Value) -> Result<Option<Vec<(usize, usize)>>, String> {
+    let Some(v) = args.get("ranges") else {
+        return Ok(None);
+    };
+    let invalid = || "[INVALID_INPUT; not_applied] \"ranges\" must be an array of [startLine, endLine] pairs.".to_string();
+    let parsed_val = match v.as_str() {
+        Some(s) => serde_json::from_str::<Value>(s).map_err(|_| invalid())?,
+        None => v.clone(),
+    };
+    let arr = parsed_val.as_array().ok_or_else(invalid)?;
+    let mut out = Vec::with_capacity(arr.len());
+    for (i, item) in arr.iter().enumerate() {
+        let pair = item.as_array().filter(|p| p.len() == 2).ok_or_else(|| {
+            format!("[INVALID_INPUT; not_applied] ranges[{i}] must be a [startLine, endLine] pair.")
+        })?;
+        let mut bounds = [0usize; 2];
+        for (j, raw) in pair.iter().enumerate() {
+            bounds[j] = value_as_usize(raw).ok_or_else(|| {
+                format!("[INVALID_INPUT; not_applied] ranges[{i}][{j}] must be a non-negative integer (received {raw}).")
+            })?;
+        }
+        out.push((bounds[0], bounds[1]));
+    }
+    Ok(Some(out))
 }
 
 fn empty_json_object() -> &'static Value {
@@ -476,6 +530,9 @@ fn tool_text(text: String, mut structured: Value) -> Value {
     tool_ok(text, structured)
 }
 
+/// Build an `isError` tool result from a message that normally carries a `[CODE; outcome]` tag.
+/// `applied` is true only for post-write uncertainty (`uncertain` / `unknown` outcomes, where bytes may
+/// already be on disk) and mirrors the Node Gate 2 envelope; `not_applied` keeps `applied: false`.
 fn tool_err(message: String, fallback_code: &str) -> Value {
     let message = prefer_short_tool_names(message);
     let mut code = fallback_code;
@@ -495,11 +552,12 @@ fn tool_err(message: String, fallback_code: &str) -> Value {
             }
         }
     }
+    let applied = matches!(outcome, "uncertain" | "unknown");
     json!({
         "content": [{ "type": "text", "text": message }],
         "structuredContent": {
             "ok": false,
-            "applied": false,
+            "applied": applied,
             "verified": false,
             "committed": false,
             "code": code,
@@ -620,11 +678,43 @@ fn pi_batch_display_label(req: &str, idx: usize, pi_direct: bool) -> std::borrow
     }
 }
 
+/// Antigravity hosts show only text blocks to the model, so reads carry the version header in text.
+/// Accepts both mapped names (`agy`, `antigravity-ide`, `antigravity-app`) and raw `--client` spellings.
 fn is_agy_client(client: &str) -> bool {
-    matches!(
-        client.trim().to_ascii_lowercase().as_str(),
-        "agy" | "antigravity" | "antigravity-ide" | "antigravity-app"
-    )
+    let s = client.trim().to_ascii_lowercase();
+    s == "agy" || s.starts_with("antigravity")
+}
+
+/// Normalize a client name exactly like Node `mapClientName` (ordered case-insensitive substring matches), so
+/// `clientInfo.name` values such as `"Antigravity IDE"` select the same per-client read header and incident
+/// attribution on both backends.
+fn map_client_name(raw: &str) -> &'static str {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.contains("codex") {
+        return "codex";
+    }
+    if s.contains("antigravity-ide") {
+        return "antigravity-ide";
+    }
+    if s.contains("antigravity-app") {
+        return "antigravity-app";
+    }
+    if s.contains("antigravity") || s == "agy" {
+        return "agy";
+    }
+    if s.contains("claude") {
+        return "claude";
+    }
+    if s.contains("cursor") {
+        return "cursor";
+    }
+    if s.contains("windsurf") {
+        return "windsurf";
+    }
+    if s == "pi" {
+        return "pi";
+    }
+    "generic"
 }
 
 fn resolve_session_client(cli_client: &str, client_info_name: Option<&str>) -> String {
@@ -637,13 +727,11 @@ fn resolve_session_client(cli_client: &str, client_info_name: Option<&str>) -> S
     {
         return "enpin-extension".to_string();
     }
+    // An explicit `--client` wins over `clientInfo.name`, exactly like Node's `opts.client`.
     if !trimmed_cli.is_empty() {
-        return trimmed_cli.to_string();
+        return map_client_name(trimmed_cli).to_string();
     }
-    if info.is_some_and(|n| n.eq_ignore_ascii_case("pi")) {
-        return "pi".to_string();
-    }
-    "generic".to_string()
+    map_client_name(info.unwrap_or("")).to_string()
 }
 
 fn effective_incident_client(client: &str) -> &str {
@@ -1065,24 +1153,13 @@ fn handle_tool_call_for_client(
             let outline = arg_bool(args, "outline").unwrap_or(false);
             let symbol = arg_str(args, "symbol");
             let hashlines = arg_bool(args, "hashlines").unwrap_or(state.default_hashlines);
-            let offset = arg_usize(args, "offset");
-            let limit = arg_usize(args, "limit");
+            // Integral floats such as `2.0` are accepted; negative or fractional values are rejected here
+            // instead of being silently dropped (which would read the whole file).
+            let (offset, limit, ranges) = match (require_arg_usize(args, "offset"), require_arg_usize(args, "limit"), require_arg_ranges(args)) {
+                (Ok(o), Ok(l), Ok(r)) => (o, l, r),
+                (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return tool_err(e, "INVALID_INPUT"),
+            };
             let caller_id = arg_str(args, "callerId");
-            let ranges: Option<Vec<(usize, usize)>> = args.get("ranges").and_then(|v| {
-                let parsed_val = if let Some(s) = v.as_str() {
-                    serde_json::from_str::<Value>(s).ok()?
-                } else {
-                    v.clone()
-                };
-                let arr = parsed_val.as_array()?;
-                let mut out = Vec::with_capacity(arr.len());
-                for item in arr {
-                    let pair = item.as_array()?;
-                    if pair.len() != 2 { return None; }
-                    out.push((pair[0].as_u64()? as usize, pair[1].as_u64()? as usize));
-                }
-                Some(out)
-            });
 
             let pi_direct = is_pi_direct_client(client);
             if let Some(paths) = paths_opt {
@@ -1427,15 +1504,18 @@ fn handle_tool_call_for_client(
                 _ => return tool_err("[INVALID_INPUT; not_applied] Pass exactly one of pattern or patterns (non-empty literals).".into(), "INVALID_INPUT"),
             };
             let files_only = arg_bool(args, "filesOnly").unwrap_or(false);
+            let (context, limit) = match (require_arg_usize(args, "context"), require_arg_usize(args, "limit")) {
+                (Ok(c), Ok(l)) => (c, l),
+                (Err(e), _) | (_, Err(e)) => return tool_err(e, "INVALID_INPUT"),
+            };
             let page = if let Some(obj) = args["page"].as_object() {
                 let p = obj.get("afterPath").and_then(Value::as_str);
-                let line = obj.get("afterLine").and_then(Value::as_f64);
-                let valid_pair = p.is_some_and(|s| !s.is_empty())
-                    && line.is_some_and(|n| n.fract() == 0.0 && (1.0..=9_007_199_254_740_991.0).contains(&n));
-                if files_only || args["context"].as_f64().unwrap_or(0.0) != 0.0 || (!obj.is_empty() && !valid_pair) {
+                let line = obj.get("afterLine").and_then(value_as_usize);
+                let valid_pair = p.is_some_and(|s| !s.is_empty()) && line.is_some_and(|n| n >= 1);
+                if files_only || context.unwrap_or(0) != 0 || (!obj.is_empty() && !valid_pair) {
                     return tool_err("[INVALID_INPUT; not_applied] page requires zero context, line results, and either {} or a valid nextCursor.".into(), "INVALID_INPUT");
                 }
-                Some(SearchCursor { after_path: p.map(str::to_string), after_line: line.unwrap_or(0.0) as usize })
+                Some(SearchCursor { after_path: p.map(str::to_string), after_line: line.unwrap_or(0) })
             } else {
                 None
             };
@@ -1445,8 +1525,8 @@ fn handle_tool_call_for_client(
                 glob: arg_str(args, "glob").map(|s| s.to_string()),
                 ignore_case: arg_bool(args, "ignoreCase").unwrap_or(false),
                 literal,
-                context: arg_usize(args, "context").unwrap_or(0),
-                limit: arg_usize(args, "limit"),
+                context: context.unwrap_or(0),
+                limit,
                 files_only,
                 page,
                 hashlines: arg_bool(args, "hashlines").unwrap_or(state.default_hashlines),
@@ -1812,63 +1892,115 @@ fn write_frame(out: &Mutex<BufWriter<Box<dyn Write + Send>>>, use_content_length
     }
 }
 
-/// Read next JSON-RPC frame from stdin, transparently supporting both NDJSON and `Content-Length` headers,
-/// with strict header (8 KiB) and body (32 MiB) bounds.
-fn read_next_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<(String, bool)>> {
-    let mut line = String::new();
+fn framing_error(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
+/// Read one line of at most `limit` bytes including its `\n`. Returns `Ok(None)` at clean EOF before any byte,
+/// `Ok(Some(bytes))` for a newline-terminated or EOF-truncated line, and `InvalidData` once the line exceeds
+/// `limit`, so a newline-less stream fails at the bound instead of allocating without limit.
+fn read_bounded_line<R: BufRead>(reader: &mut R, limit: usize) -> io::Result<Option<Vec<u8>>> {
+    let mut buf = Vec::new();
+    let n = io::Read::take(&mut *reader, limit as u64 + 1).read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if n > limit {
+        return Err(framing_error(format!("Line exceeds the {limit} byte limit.")));
+    }
+    Ok(Some(buf))
+}
+
+/// Decode raw line bytes strictly: replacement characters must never reach tool arguments.
+fn utf8_str(line: &[u8]) -> io::Result<&str> {
+    std::str::from_utf8(line).map_err(|e| framing_error(format!("Invalid UTF-8 line: {e}")))
+}
+
+/// `true` only for the two header prefixes that switch the stream into `Content-Length` framing mode;
+/// any other line stays NDJSON so a stray line yields a parse error instead of swallowing later requests.
+fn is_header_line(trimmed: &str) -> bool {
+    ["content-length:", "content-type:"]
+        .iter()
+        .any(|prefix| trimmed.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix)))
+}
+
+/// `Ok(Some(len))` for a `Content-Length` header whose value is non-empty ASCII digits, `Ok(None)` for any
+/// other header, and an error for signed, blank or non-numeric lengths (which `usize::parse` would otherwise
+/// accept or ignore).
+fn parse_content_length_header(header: &str) -> io::Result<Option<usize>> {
+    let Some((name, value)) = header.split_once(':') else {
+        return Ok(None);
+    };
+    if !name.trim().eq_ignore_ascii_case("content-length") {
+        return Ok(None);
+    }
+    let value = value.trim();
+    if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(len) = value.parse::<usize>() {
+            return Ok(Some(len));
+        }
+    }
+    Err(framing_error(format!("Invalid Content-Length header: {value:?}.")))
+}
+
+/// Parse the remaining header lines after `first` up to the blank terminator, then read exactly
+/// `Content-Length` body bytes. EOF before the terminator or before the last body byte is a framing error.
+fn read_header_framed_body<R: BufRead>(reader: &mut R, first_bytes: usize, first: &str) -> io::Result<String> {
+    if first_bytes > MAX_HEADER_BYTES {
+        return Err(framing_error("Headers exceed 8 KiB limit."));
+    }
+    let mut content_len = parse_content_length_header(first)?;
+    let mut header_bytes = first_bytes;
     loop {
-        line.clear();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 {
+        let Some(line) = read_bounded_line(reader, MAX_HEADER_BYTES)? else {
+            return Err(framing_error("Incomplete framed MCP message: EOF inside headers."));
+        };
+        header_bytes += line.len();
+        if header_bytes > MAX_HEADER_BYTES {
+            return Err(framing_error("Headers exceed 8 KiB limit."));
+        }
+        let trimmed = utf8_str(&line)?.trim().to_string();
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some(len) = parse_content_length_header(&trimmed)? {
+            if content_len.is_some() {
+                return Err(framing_error("Duplicate Content-Length header."));
+            }
+            content_len = Some(len);
+        }
+    }
+    let len = content_len.ok_or_else(|| framing_error("Missing Content-Length header."))?;
+    if len > MAX_FRAME_BODY_BYTES {
+        return Err(framing_error("Content-Length exceeds 32 MiB limit."));
+    }
+    let mut body = vec![0u8; len];
+    reader.read_exact(&mut body).map_err(|e| {
+        if e.kind() == io::ErrorKind::UnexpectedEof {
+            framing_error("Incomplete framed MCP message: EOF inside body.")
+        } else {
+            e
+        }
+    })?;
+    String::from_utf8(body).map_err(|e| framing_error(format!("Invalid UTF-8 frame: {e}")))
+}
+
+/// Read next JSON-RPC frame, transparently supporting both NDJSON and `Content-Length` headers with strict
+/// header (8 KiB) and body (32 MiB) bounds. Blank lines are skipped; any other non-header line is returned
+/// unframed so the caller reports a parse error and keeps reading. Malformed framing is an `Err`.
+fn read_next_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<(String, bool)>> {
+    loop {
+        let Some(line) = read_bounded_line(reader, MAX_FRAME_BODY_BYTES)? else {
             return Ok(None);
-        }
-        if line.len() > MAX_FRAME_BODY_BYTES {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "Frame exceeds 32 MiB limit"));
-        }
-        let trimmed = line.trim();
+        };
+        let trimmed = utf8_str(&line)?.trim().to_string();
         if trimmed.is_empty() {
             continue;
         }
-        if trimmed.starts_with('{') || trimmed.starts_with('[') {
-            return Ok(Some((trimmed.to_string(), false)));
+        if !is_header_line(&trimmed) {
+            return Ok(Some((trimmed, false)));
         }
-        // Header-framed mode (Content-Length / Content-Type)
-        let mut header_bytes = line.len();
-        let mut content_len: Option<usize> = None;
-        let parse_hdr = |l: &str, cl: &mut Option<usize>| {
-            if let Some((k, v)) = l.split_once(':') {
-                if k.trim().eq_ignore_ascii_case("content-length") {
-                    if let Ok(parsed) = v.trim().parse::<usize>() {
-                        *cl = Some(parsed);
-                    }
-                }
-            }
-        };
-        parse_hdr(trimmed, &mut content_len);
-        loop {
-            line.clear();
-            let hn = reader.read_line(&mut line)?;
-            if hn == 0 {
-                return Ok(None);
-            }
-            header_bytes += hn;
-            if header_bytes > MAX_HEADER_BYTES {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "Headers exceed 8 KiB limit"));
-            }
-            if line.trim().is_empty() {
-                break;
-            }
-            parse_hdr(&line, &mut content_len);
-        }
-        let len = content_len.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Missing Content-Length header"))?;
-        if len > MAX_FRAME_BODY_BYTES {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "Content-Length exceeds 32 MiB limit"));
-        }
-        let mut body = vec![0u8; len];
-        reader.read_exact(&mut body)?;
-        let raw = String::from_utf8(body)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("Invalid UTF-8 frame: {e}")))?;
-        return Ok(Some((raw, true)));
+        return read_header_framed_body(reader, line.len(), &trimmed).map(|raw| Some((raw, true)));
     }
 }
 
@@ -2283,7 +2415,22 @@ pub(crate) fn serve_session<R: BufRead>(
     let mut all_active_reads: Vec<Arc<DagNode>> = Vec::new();
     let mut all_active_writes: Vec<Arc<DagNode>> = Vec::new();
 
-    while let Ok(Some((raw, framed))) = read_next_frame(&mut reader) {
+    loop {
+        let (raw, framed) = match read_next_frame(&mut reader) {
+            Ok(Some(frame)) => frame,
+            Ok(None) => break,
+            Err(e) => {
+                // Malformed framing is unrecoverable for the rest of the stream: report it instead of
+                // silently dropping every later request, then close the session.
+                incidents::record(effective_incident_client(&session_client), "MCP_PROTOCOL_ERROR", "unknown", "not_applied");
+                write_frame(
+                    &stdout,
+                    use_cl.load(Ordering::Relaxed),
+                    &json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32600, "message": e.to_string() } }),
+                );
+                break;
+            }
+        };
         if framed {
             use_cl.store(true, Ordering::Relaxed);
         }
@@ -2317,6 +2464,24 @@ pub(crate) fn serve_session<R: BufRead>(
                 }
             }
             continue;
+        }
+
+        // Reject duplicate active request IDs before any lane, including the inline fast-metadata path,
+        // without breaking the original owner's cancellation key.
+        let cancel_key = parsed.get("id").and_then(id_to_cancel_key);
+        if let Some(ref ckey) = cancel_key {
+            if cancel_map.lock().contains_key(ckey) {
+                write_frame(
+                    &stdout,
+                    use_cl.load(Ordering::Relaxed),
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": parsed.get("id").cloned().unwrap_or(Value::Null),
+                        "error": { "code": -32600, "message": "Duplicate active request id." }
+                    }),
+                );
+                continue;
+            }
         }
 
         // Fast metadata methods run inline on the reader thread (never cancelled, zero pool handoff latency).
@@ -2383,24 +2548,6 @@ pub(crate) fn serve_session<R: BufRead>(
                 );
             }
             continue;
-        }
-
-        // Reject duplicate active request IDs without breaking original cancellation ownership.
-        let cancel_key = parsed.get("id").and_then(id_to_cancel_key);
-        if let Some(ref ckey) = cancel_key {
-            if cancel_map.lock().contains_key(ckey) {
-                counter.release(req_count, raw_len);
-                write_frame(
-                    &stdout,
-                    use_cl.load(Ordering::Relaxed),
-                    &json!({
-                        "jsonrpc": "2.0",
-                        "id": parsed.get("id").cloned().unwrap_or(Value::Null),
-                        "error": { "code": -32600, "message": "Duplicate active request id." }
-                    }),
-                );
-                continue;
-            }
         }
 
         // Periodically prune completed DAG nodes so long-running servers stay strictly O(active) memory.
@@ -3371,7 +3518,7 @@ mod pi_direct_tests {
         assert_eq!(resolve_session_client("", Some("pi")), "pi");
         assert_eq!(resolve_session_client("", Some("  Pi  ")), "pi");
         assert_eq!(resolve_session_client("", Some("PI")), "pi");
-        assert_eq!(resolve_session_client("", Some("codex")), "generic");
+        assert_eq!(resolve_session_client("", Some("codex")), "codex");
         assert_eq!(resolve_session_client("", None), "generic");
         assert_eq!(resolve_session_client("codex", Some("pi")), "codex");
         assert_eq!(resolve_session_client("generic", Some("Pi")), "generic");
@@ -3431,6 +3578,68 @@ mod pi_direct_tests {
         let bridge_ranges = bridge[&3]["result"]["content"][0]["text"].as_str().unwrap();
         assert!(!bridge_ranges.contains("[expectedVersion="));
         assert!(bridge_ranges.len() <= MAX_READ_BYTES);
+    }
+
+    #[test]
+    fn antigravity_client_names_keep_the_expected_version_header_like_node() {
+        // Same mapping table as Node `mapClientName`.
+        for (raw, mapped) in [
+            ("Antigravity IDE", "agy"),
+            ("antigravity", "agy"),
+            ("AGY", "agy"),
+            ("Antigravity-IDE", "antigravity-ide"),
+            ("Antigravity-App", "antigravity-app"),
+            // Only the hyphenated product spellings map to their own names; a space falls through to `agy` like Node.
+            ("Antigravity App", "agy"),
+            ("codex-test", "codex"),
+            ("Claude Code", "claude"),
+            ("cursor", "cursor"),
+            ("Windsurf", "windsurf"),
+            ("pi", "pi"),
+            ("pi-bridge", "generic"),
+            ("", "generic"),
+        ] {
+            assert_eq!(map_client_name(raw), mapped, "{raw}");
+            assert_eq!(resolve_session_client("", Some(raw)), mapped, "{raw}");
+            if !raw.is_empty() {
+                assert_eq!(resolve_session_client(raw, Some("pi")), mapped, "--client {raw}");
+            }
+        }
+        assert!(is_agy_client("agy") && is_agy_client("antigravity-ide") && is_agy_client(" Antigravity IDE "));
+        assert!(!is_agy_client("codex") && !is_agy_client("generic") && !is_agy_client(""));
+
+        let ws = TempDirGuard::new("agy_header");
+        let file = ws.root.join("note.txt");
+        let body = "第一行\r\nline two\r\n";
+        fs::write(&file, body.as_bytes()).unwrap();
+        let sha = enpin_core::store::sha1_hex(body.as_bytes());
+        for client_info in ["Antigravity IDE", "antigravity", "AGY", "Antigravity-IDE", "Antigravity App"] {
+            let replies = run_session(
+                make_client_state(&ws.root, ""),
+                &[
+                    json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":client_info}}}),
+                    json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read","arguments":{"path":"note.txt"}}}),
+                ],
+            );
+            let text = replies[&2]["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains(&format!("[expectedVersion={sha}]")), "{client_info}: {text}");
+            // Antigravity keeps the non-Pi 50 KiB budget, unlike Pi direct.
+            assert!(text.len() <= MAX_READ_BYTES);
+        }
+        // A raw `--client "Antigravity IDE"` spelling is recognized too, while Codex stays header-free.
+        let raw_cli = run_session(
+            make_client_state(&ws.root, "Antigravity IDE"),
+            &[json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read","arguments":{"path":"note.txt"}}})],
+        );
+        assert!(raw_cli[&2]["result"]["content"][0]["text"].as_str().unwrap().contains(&format!("[expectedVersion={sha}]")));
+        let codex = run_session(
+            make_client_state(&ws.root, ""),
+            &[
+                json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"codex"}}}),
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read","arguments":{"path":"note.txt"}}}),
+            ],
+        );
+        assert!(!codex[&2]["result"]["content"][0]["text"].as_str().unwrap().contains("[expectedVersion="));
     }
 
     #[test]
@@ -3689,5 +3898,461 @@ mod pi_direct_tests {
         let codex_text = codex_res["content"][0]["text"].as_str().unwrap();
         assert!(codex_text.contains(&format!("=== {} ===\n", paths[0])));
         assert!(!codex_text.contains("=== paths[0] ==="));
+    }
+}
+
+#[cfg(test)]
+mod framing_and_numeric_argument_tests {
+    use super::*;
+    use enpin_core::lock::with_path_locks;
+    use std::io::{Cursor, Read};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    struct SharedVecWriter(Arc<Mutex<Vec<u8>>>);
+    impl Write for SharedVecWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().write(buf)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.0.lock().flush()
+        }
+    }
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let uniq = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let root = std::env::temp_dir().join(format!("enpin-mcp-framing-{tag}-{}-{uniq}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(&root).expect("create temp dir");
+            Self(root)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn make_state(root: &Path) -> Arc<ServerState> {
+        Arc::new(ServerState {
+            default_cwd: root.to_path_buf(),
+            store: CharsetStore::new(),
+            search: Arc::new(SearchEngine::new(8 * 1024 * 1024, 1)),
+            default_hashlines: false,
+            client: "generic".to_string(),
+        })
+    }
+
+    fn read_all_frames(input: &[u8]) -> Result<Vec<(String, bool)>, String> {
+        let mut reader = Cursor::new(input.to_vec());
+        let mut out = Vec::new();
+        loop {
+            match read_next_frame(&mut reader) {
+                Ok(Some(frame)) => out.push(frame),
+                Ok(None) => return Ok(out),
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+    }
+
+    fn run_session(state: Arc<ServerState>, input: impl Into<Vec<u8>>) -> String {
+        let out_buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let pools = Arc::new(Pools::new(2));
+        serve_session(
+            Cursor::new(input.into()),
+            Box::new(SharedVecWriter(Arc::clone(&out_buf))),
+            state,
+            pools,
+        );
+        let bytes = out_buf.lock().clone();
+        String::from_utf8(bytes).expect("utf8 output")
+    }
+
+    /// Split session output into JSON values whether replies are NDJSON or `Content-Length` framed.
+    fn parse_replies(raw: &str) -> Vec<Value> {
+        let mut rest = raw;
+        let mut values = Vec::new();
+        while !rest.trim().is_empty() {
+            if rest.get(..15).is_some_and(|head| head.eq_ignore_ascii_case("content-length:")) {
+                let (head, body) = rest.split_once("\r\n\r\n").expect("framed header terminator");
+                let len: usize = head.split(':').nth(1).expect("content-length").trim().parse().expect("numeric length");
+                assert!(body.len() >= len, "framed body shorter than declared {len}");
+                values.push(serde_json::from_str(&body[..len]).expect("framed JSON value"));
+                rest = &body[len..];
+            } else {
+                let end = rest.find('\n').unwrap_or(rest.len());
+                let line = rest[..end].trim();
+                if !line.is_empty() {
+                    values.push(serde_json::from_str(line).expect("NDJSON JSON value"));
+                }
+                rest = rest[end..].strip_prefix('\n').unwrap_or(&rest[end..]);
+            }
+        }
+        values
+    }
+
+    fn responses_by_id<'a>(replies: &'a [Value], id: u64) -> Vec<&'a Value> {
+        replies.iter().filter(|v| v["id"].as_u64() == Some(id)).collect()
+    }
+
+    #[test]
+    fn stray_non_json_lines_are_returned_unframed_and_reading_continues() {
+        let ping = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}";
+        let input = format!("garbage\r\n\n   \n{ping}\n[1,2]\n");
+        assert_eq!(
+            read_all_frames(input.as_bytes()).unwrap(),
+            vec![
+                ("garbage".to_string(), false),
+                (ping.to_string(), false),
+                ("[1,2]".to_string(), false),
+            ]
+        );
+    }
+
+    #[test]
+    fn header_framing_is_case_insensitive_and_content_type_may_precede_content_length() {
+        let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}";
+        for template in ["CONTENT-LENGTH: {}\r\n\r\n", "Content-Length:{}\n\n", "content-length:   {}  \r\n\r\n"] {
+            let input = template.replace("{}", &body.len().to_string()) + body;
+            assert_eq!(read_all_frames(input.as_bytes()).unwrap(), vec![(body.to_string(), true)], "{template:?}");
+        }
+        let input = format!("Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        assert_eq!(read_all_frames(input.as_bytes()).unwrap(), vec![(body.to_string(), true)]);
+    }
+
+    #[test]
+    fn duplicate_content_length_is_a_framing_error() {
+        for sep in ["\r\n", "\n"] {
+            let input = format!("Content-Length: 2{sep}Content-Type: application/json{sep}content-length: 3{sep}{sep}{{}}");
+            let err = read_all_frames(input.as_bytes()).unwrap_err();
+            assert!(err.contains("Duplicate Content-Length"), "{sep:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn signed_or_non_numeric_content_length_is_rejected() {
+        for bad in ["+2", "-1", "3x", "", " 2 3", "0x10", "\u{662}"] {
+            let input = format!("Content-Length: {bad}\r\n\r\n{{}}");
+            let err = read_all_frames(input.as_bytes()).unwrap_err();
+            assert!(err.contains("Invalid Content-Length"), "{bad:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn missing_content_length_is_a_framing_error() {
+        for input in ["Content-Type: application/json\r\n\r\n{}", "Content-Type: application/json\r\nX-Other: 1\r\n\r\n{}"] {
+            let err = read_all_frames(input.as_bytes()).unwrap_err();
+            assert!(err.contains("Missing Content-Length"), "{input:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn oversized_headers_fail_fast_at_the_8_kib_bound() {
+        // One newline-less header line past 8 KiB followed by more bytes: rejected without touching the body.
+        let mut input = format!("Content-Type: {}", "x".repeat(MAX_HEADER_BYTES)).into_bytes();
+        input.extend(std::iter::repeat(b'y').take(64 * 1024));
+        input.extend_from_slice(b"\r\n\r\n{}");
+        let err = read_all_frames(&input).unwrap_err();
+        assert!(err.contains("8 KiB"), "{err}");
+
+        // Many well-formed lines whose total exceeds 8 KiB.
+        let mut input = String::from("Content-Length: 2\r\n");
+        while input.len() <= MAX_HEADER_BYTES {
+            input.push_str("X-Pad: 0123456789abcdef0123\r\n");
+        }
+        input.push_str("\r\n{}");
+        let err = read_all_frames(input.as_bytes()).unwrap_err();
+        assert!(err.contains("8 KiB"), "{err}");
+    }
+
+    #[test]
+    fn truncated_headers_or_body_at_eof_is_a_framing_error() {
+        for input in ["Content-Length: 21", "Content-Type: json\n", "Content-Length: 5\nContent-Type: json\n"] {
+            let err = read_all_frames(input.as_bytes()).unwrap_err();
+            assert!(err.contains("EOF inside headers"), "{input:?}: {err}");
+        }
+        for input in ["Content-Length: 21\r\n\r\n{}", "Content-Length: 5\r\n\r\n{}", "Content-Length: 3\n\n{}"] {
+            let err = read_all_frames(input.as_bytes()).unwrap_err();
+            assert!(err.contains("EOF inside body"), "{input:?}: {err}");
+        }
+        // EOF before any header line is a clean end of stream; a complete body is delivered.
+        assert_eq!(read_all_frames(b"").unwrap(), vec![]);
+        assert_eq!(read_all_frames(b"\n\n").unwrap(), vec![]);
+        assert_eq!(
+            read_all_frames(b"Content-Length: 2\r\n\r\n{}").unwrap(),
+            vec![("{}".to_string(), true)]
+        );
+    }
+
+    #[test]
+    fn content_length_counts_bytes_and_multibyte_payloads_round_trip() {
+        let body = "{\"text\":\"\u{20BB7}\u{4E2D}\u{6587} caf\u{E9}\"}";
+        let ndjson = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}";
+        let mut input = format!(
+            "Content-Length: {}\r\nContent-Type: application/json; charset=utf-8\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes();
+        input.extend_from_slice(ndjson.as_bytes());
+        input.push(b'\n');
+        assert_eq!(
+            read_all_frames(&input).unwrap(),
+            vec![(body.to_string(), true), (ndjson.to_string(), false)]
+        );
+
+        let overlong = format!("Content-Length: {}\r\n\r\n{body}", body.len() + 1);
+        let err = read_all_frames(overlong.as_bytes()).unwrap_err();
+        assert!(err.contains("EOF inside body"), "{err}");
+    }
+
+    /// Reader that yields `x` bytes forever without a newline or EOF.
+    struct EndlessX;
+    static CHUNK: [u8; 8192] = [b'x'; 8192];
+    impl Read for EndlessX {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            buf.fill(b'x');
+            Ok(buf.len())
+        }
+    }
+    impl BufRead for EndlessX {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            Ok(&CHUNK)
+        }
+        fn consume(&mut self, _n: usize) {}
+    }
+
+    #[test]
+    fn newline_less_streams_fail_at_the_byte_bound_instead_of_allocating_forever() {
+        let err = read_bounded_line(&mut EndlessX, 64).unwrap_err();
+        assert!(err.to_string().contains("64 byte limit"), "{err}");
+        let err = read_next_frame(&mut EndlessX).unwrap_err();
+        assert!(err.to_string().contains(&format!("{MAX_FRAME_BODY_BYTES} byte limit")), "{err}");
+    }
+
+    #[test]
+    fn serve_session_reports_stray_lines_as_parse_errors_and_keeps_serving() {
+        let dir = TempDir::new("stray");
+        fs::write(dir.0.join("note.txt"), "hello\n").unwrap();
+        std::env::set_var("ENPIN_DIAGNOSTICS_DIR", &dir.0);
+        let input = [
+            "garbage".to_string(),
+            json!({"jsonrpc":"2.0","id":1,"method":"ping"}).to_string(),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read","arguments":{"path":"note.txt"}}}).to_string(),
+        ]
+        .join("\n")
+        + "\n";
+        let replies = parse_replies(&run_session(make_state(&dir.0), input));
+        assert_eq!(replies[0]["error"]["code"], -32700);
+        assert!(replies[0]["id"].is_null());
+        assert!(replies[0]["error"]["message"].as_str().unwrap().contains("Parse error"));
+        assert_eq!(responses_by_id(&replies, 1)[0]["result"], json!({}));
+        let read = responses_by_id(&replies, 2)[0];
+        assert_ne!(read["result"]["isError"], true);
+        assert!(read["result"]["content"][0]["text"].as_str().unwrap().contains("hello"));
+    }
+
+    #[test]
+    fn serve_session_reports_framing_errors_as_32600_and_closes_the_session() {
+        let dir = TempDir::new("framing-error");
+        std::env::set_var("ENPIN_DIAGNOSTICS_DIR", &dir.0);
+        let input = "Content-Length: 100\r\n\r\n{}\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n";
+        let replies = parse_replies(&run_session(make_state(&dir.0), input));
+        assert_eq!(replies.len(), 1, "{replies:?}");
+        assert_eq!(replies[0]["error"]["code"], -32600);
+        assert!(replies[0]["id"].is_null());
+        assert!(replies[0]["error"]["message"].as_str().unwrap().contains("Incomplete"), "{replies:?}");
+    }
+
+    #[test]
+    fn serve_session_accepts_content_length_framed_requests_and_replies_in_kind() {
+        let dir = TempDir::new("framed");
+        let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}).to_string();
+        let input = format!("Content-Length: {}\r\n\r\n{}", body.len(), body);
+        let raw = run_session(make_state(&dir.0), input);
+        assert!(raw.starts_with("Content-Length: "), "{raw}");
+        let replies = parse_replies(&raw);
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0]["id"], 1);
+        assert!(replies[0]["result"]["tools"].is_array());
+    }
+
+    #[test]
+    fn fast_meta_requests_with_a_duplicate_active_id_are_rejected_before_execution() {
+        let dir = TempDir::new("dup-fast-meta");
+        let held = dir.0.join("held.txt");
+        // Hold the target's cooperative lock from another thread so the first write stays in flight
+        // while the reader thread processes the fast-metadata requests that reuse its id.
+        let (tx, rx) = mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            with_path_locks(&[held], || {
+                let _ = tx.send(());
+                std::thread::sleep(Duration::from_millis(400));
+                Ok::<(), String>(())
+            })
+        });
+        rx.recv().unwrap();
+        let input = [
+            json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"write","arguments":{"path":"held.txt","content":"x\n"}}}).to_string(),
+            json!({"jsonrpc":"2.0","id":7,"method":"ping"}).to_string(),
+            json!({"jsonrpc":"2.0","id":7,"method":"tools/list"}).to_string(),
+            json!({"jsonrpc":"2.0","id":8,"method":"ping"}).to_string(),
+        ]
+        .join("\n")
+        + "\n";
+        let replies = parse_replies(&run_session(make_state(&dir.0), input));
+        holder.join().unwrap().unwrap();
+
+        let id7 = responses_by_id(&replies, 7);
+        assert_eq!(id7.len(), 3, "{replies:?}");
+        assert_eq!(id7.iter().filter(|v| v["error"]["code"] == -32600).count(), 2, "{replies:?}");
+        assert!(id7.iter().any(|v| v["result"]["isError"] != true && v["result"]["structuredContent"].is_object()), "{replies:?}");
+        assert_eq!(responses_by_id(&replies, 8)[0]["result"], json!({}));
+        assert_eq!(fs::read_to_string(dir.0.join("held.txt")).unwrap(), "x\n");
+    }
+
+    #[test]
+    fn value_as_usize_accepts_integral_floats_and_rejects_everything_else() {
+        assert_eq!(value_as_usize(&json!(2)), Some(2));
+        assert_eq!(value_as_usize(&json!(2.0)), Some(2));
+        assert_eq!(value_as_usize(&json!(1e3)), Some(1000));
+        assert_eq!(value_as_usize(&json!(0.0)), Some(0));
+        assert_eq!(value_as_usize(&json!(9_007_199_254_740_991u64)), Some(9_007_199_254_740_991));
+        for bad in [
+            json!(-1), json!(-0.5), json!(2.5), json!("2"), json!(true), json!(null), json!([2]),
+            json!(9_007_199_254_740_992u64), json!(1e19), json!(1.5e300),
+        ] {
+            assert_eq!(value_as_usize(&bad), None, "{bad}");
+        }
+        assert_eq!(require_arg_usize(&json!({}), "limit").unwrap(), None);
+        assert_eq!(require_arg_usize(&json!({"limit": 3.0}), "limit").unwrap(), Some(3));
+        assert!(require_arg_usize(&json!({"limit": -3}), "limit").unwrap_err().contains("\"limit\""));
+    }
+
+    #[test]
+    fn read_and_grep_accept_integral_float_numbers_and_reject_invalid_ones() {
+        let dir = TempDir::new("numbers");
+        let lines: String = (1..=10).map(|i| format!("row{i:02}\n")).collect();
+        fs::write(dir.0.join("ten.txt"), &lines).unwrap();
+        let state = make_state(&dir.0);
+
+        for args in [
+            json!({"path":"ten.txt","offset":2.0,"limit":2.0}),
+            json!({"path":"ten.txt","ranges":[[2.0,3.0]]}),
+        ] {
+            let res = handle_tool_call(&state, "read", &args, None);
+            assert_ne!(res["isError"], true, "{args}: {res}");
+            let text = res["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains("row02") && text.contains("row03"), "{args}: {text}");
+            assert!(!text.contains("row01") && !text.contains("row04"), "{args}: {text}");
+        }
+
+        for (args, needle) in [
+            (json!({"path":"ten.txt","offset":-1}), "\"offset\""),
+            (json!({"path":"ten.txt","limit":2.5}), "\"limit\""),
+            (json!({"path":"ten.txt","ranges":[[1.5,3]]}), "ranges[0][0]"),
+            (json!({"path":"ten.txt","ranges":[[1,3.5]]}), "ranges[0][1]"),
+            (json!({"path":"ten.txt","ranges":[[-2,3]]}), "ranges[0][0]"),
+            (json!({"path":"ten.txt","ranges":[[1]]}), "ranges[0]"),
+            (json!({"path":"ten.txt","ranges":"not json"}), "\"ranges\""),
+        ] {
+            let res = handle_tool_call(&state, "read", &args, None);
+            assert_eq!(res["isError"], true, "{args}: {res}");
+            assert_eq!(res["structuredContent"]["code"], "INVALID_INPUT", "{args}: {res}");
+            assert!(res["content"][0]["text"].as_str().unwrap().contains(needle), "{args}: {res}");
+        }
+
+        for args in [
+            json!({"pattern":"row","literal":true,"context":1.0,"limit":5.0}),
+            json!({"pattern":"row","literal":true,"page":{"afterPath":"ten.txt","afterLine":2.0}}),
+        ] {
+            let res = handle_tool_call(&state, "grep", &args, None);
+            assert_ne!(res["isError"], true, "{args}: {res}");
+        }
+        for (args, needle) in [
+            (json!({"pattern":"row","literal":true,"context":-1}), "\"context\""),
+            (json!({"pattern":"row","literal":true,"limit":1.5}), "\"limit\""),
+        ] {
+            let res = handle_tool_call(&state, "grep", &args, None);
+            assert_eq!(res["isError"], true, "{args}: {res}");
+            assert_eq!(res["structuredContent"]["code"], "INVALID_INPUT", "{args}: {res}");
+            assert!(res["content"][0]["text"].as_str().unwrap().contains(needle), "{args}: {res}");
+        }
+        for after_line in [json!(2.5), json!(0), json!(-1), json!("2")] {
+            let res = handle_tool_call(&state, "grep", &json!({"pattern":"row","literal":true,"page":{"afterPath":"ten.txt","afterLine":after_line}}), None);
+            assert_eq!(res["isError"], true, "{after_line}: {res}");
+            assert_eq!(res["structuredContent"]["code"], "INVALID_INPUT", "{after_line}: {res}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tool_err_outcome_tests {
+    use super::*;
+    use enpin_core::edit::PatchCommitReceipt;
+
+    #[test]
+    fn applied_is_true_only_for_post_write_uncertainty() {
+        for (message, code, outcome, applied) in [
+            ("[NOT_FOUND; not_applied] Cannot open a.c", "NOT_FOUND", "not_applied", false),
+            ("[INVALID_INPUT; not_applied] bad args", "INVALID_INPUT", "not_applied", false),
+            ("[STALE_VERSION; not_applied] re-read first", "STALE_VERSION", "not_applied", false),
+            ("[WRITE_VERIFY_FAILED; uncertain] read-back mismatch", "WRITE_VERIFY_FAILED", "uncertain", true),
+            ("[ROLLBACK_FAILED; uncertain] undo read-back mismatch", "ROLLBACK_FAILED", "uncertain", true),
+            ("[PARTIAL_COMMIT; uncertain] move failure", "PARTIAL_COMMIT", "uncertain", true),
+            ("[WRITE_FAILED; unknown] disk state unverified", "WRITE_FAILED", "unknown", true),
+            ("[VERIFY_FAILED; unknown] identity not verified", "VERIFY_FAILED", "unknown", true),
+            ("plain message without a tag", "GREP_FAILED", "not_applied", false),
+        ] {
+            let res = tool_err(message.to_string(), "GREP_FAILED");
+            let sc = &res["structuredContent"];
+            assert_eq!(res["isError"], true, "{message}");
+            assert_eq!(sc["ok"], false, "{message}");
+            assert_eq!(sc["code"], code, "{message}");
+            assert_eq!(sc["outcome"], outcome, "{message}");
+            assert_eq!(sc["applied"], applied, "{message}");
+            assert_eq!(sc["verified"], false, "{message}");
+            assert_eq!(sc["committed"], false, "{message}");
+            assert_eq!(res["content"][0]["text"], message, "{message}");
+            assert_eq!(sc["message"], message, "{message}");
+        }
+    }
+
+    #[test]
+    fn receipt_helpers_still_override_applied_for_uncertain_outcomes() {
+        // Without a receipt the derived `applied: true` stands for an uncertain outcome.
+        let res = patch_tool_err(ApplyPatchError { message: "[PARTIAL_COMMIT; uncertain] x".into(), receipt: None });
+        assert_eq!(res["structuredContent"]["outcome"], "uncertain");
+        assert_eq!(res["structuredContent"]["applied"], true);
+
+        // A receipt that verified nothing omits `applied` instead of claiming either value.
+        let res = patch_tool_err(ApplyPatchError {
+            message: "[PARTIAL_COMMIT; uncertain] x".into(),
+            receipt: Some(PatchCommitReceipt {
+                completed_labels: vec![],
+                failed_operation_verified_change: None,
+                batch_id: None,
+                failed_operation_may_have_mutated: true,
+            }),
+        });
+        assert_eq!(res["structuredContent"]["outcome"], "uncertain");
+        assert!(res["structuredContent"].get("applied").is_none());
+
+        // A verified completed prefix reports `applied: true` explicitly.
+        let res = patch_tool_err(ApplyPatchError {
+            message: "[PARTIAL_COMMIT; uncertain] x".into(),
+            receipt: Some(PatchCommitReceipt {
+                completed_labels: vec!["A a.c".into()],
+                failed_operation_verified_change: None,
+                batch_id: Some(1),
+                failed_operation_may_have_mutated: true,
+            }),
+        });
+        assert_eq!(res["structuredContent"]["applied"], true);
+        assert_eq!(res["structuredContent"]["completedCount"], 1);
     }
 }

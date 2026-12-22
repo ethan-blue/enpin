@@ -18,6 +18,7 @@ import { clearJournal } from "../src/journal";
 import { createMcpDispatcher, MCP_TOOLS } from "../src/mcp/server";
 import { clearDecodedReadCache, clearReadBaselines } from "../src/operations";
 import { resolveReadPlan, resolveWritePlan } from "../src/resolve";
+import { PLUGIN_VERSION } from "../src/version";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const MCP_BIN = path.join(REPO_ROOT, "tools", "enpin-mcp.mjs");
@@ -1102,5 +1103,106 @@ describe("MCP 0.3.1 seven-tool surface, hidden legacy aliases, and unchanged pro
     const incidents = await rec.list();
     expect(incidents).toHaveLength(1);
     expect(incidents[0].report).toMatchObject({ code: "INTERNAL", operation: "apply_patch" });
+  });
+});
+
+describe("JSON-RPC notifications never produce replies or tool side effects", () => {
+  function makeDispatcher(dir: string) {
+    const rec = new IncidentRecorder({ root: path.join(dir, ".diag"), runtime: { client: "codex", packageVersion: PLUGIN_VERSION } });
+    return { rec, ...createMcpDispatcher(dir, undefined, { client: "codex", recorder: rec }) };
+  }
+
+  it("answers initialize only when it carries an id; `id: null` is a request, not a notification", async () => {
+    const { handleRequest } = makeDispatcher(dir);
+    const params = { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "codex" } };
+
+    expect(await handleRequest({ jsonrpc: "2.0", method: "initialize", params })).toBeNull();
+
+    const nullId = await handleRequest({ jsonrpc: "2.0", id: null, method: "initialize", params });
+    expect(nullId?.id).toBeNull();
+    expect((nullId?.result as any)?.serverInfo?.name).toBe("enpin-mcp");
+
+    const numbered = await handleRequest({ jsonrpc: "2.0", id: 1, method: "initialize", params });
+    expect(numbered?.id).toBe(1);
+    expect((numbered?.result as any)?.protocolVersion).toBe("2025-03-26");
+  });
+
+  it("never executes tools/call notifications while the same call with an id executes once", async () => {
+    const { handleRequest, rec } = makeDispatcher(dir);
+    const writeNotification = {
+      jsonrpc: "2.0",
+      method: "tools/call",
+      params: { name: "write", arguments: { path: "must-not-exist.txt", content: "side effect\n" } },
+    };
+
+    expect(await handleRequest(writeNotification)).toBeNull();
+    expect(existsSync(path.join(dir, "must-not-exist.txt"))).toBe(false);
+
+    // Malformed notifications are silent too: no -32602 replies, no fault records.
+    expect(await handleRequest({ jsonrpc: "2.0", method: "tools/call", params: { name: "enpin_patch", arguments: {} } })).toBeNull();
+    expect(await handleRequest({ jsonrpc: "2.0", method: "tools/call", params: { name: "write", arguments: [] } })).toBeNull();
+
+    const res = await handleRequest({ ...writeNotification, id: 7 });
+    expect(res?.id).toBe(7);
+    expect((res?.result as any)?.isError).toBeUndefined();
+    expect(readFileSync(path.join(dir, "must-not-exist.txt"), "utf8")).toBe("side effect\n");
+
+    await rec.flush();
+    expect(await rec.list()).toHaveLength(0);
+  });
+});
+
+describe("Tool error texts open with a machine-readable [CODE; outcome] tag", () => {
+  function makeDispatcher(dir: string) {
+    const rec = new IncidentRecorder({ root: path.join(dir, ".diag"), runtime: { client: "codex", packageVersion: PLUGIN_VERSION } });
+    return { rec, ...createMcpDispatcher(dir, undefined, { client: "codex", recorder: rec }) };
+  }
+  const call = (handleRequest: ReturnType<typeof createMcpDispatcher>["handleRequest"], args: Record<string, unknown>) =>
+    handleRequest({ jsonrpc: "2.0", id: "t", method: "tools/call", params: { name: "read", arguments: args } });
+
+  it("tags a single-path read of a missing file as [NOT_FOUND; not_applied] like Rust", async () => {
+    const { handleRequest } = makeDispatcher(dir);
+    const res = await call(handleRequest, { path: "does-not-exist.txt" });
+    const out = res?.result as { isError?: boolean; content: Array<{ text: string }>; structuredContent: any };
+    expect(out.isError).toBe(true);
+    expect(out.content[0].text).toMatch(/^\[NOT_FOUND; not_applied\] ENOENT: no such file or directory/);
+    expect(out.structuredContent).toMatchObject({ error: { code: "NOT_FOUND" }, outcome: "not_applied", applied: false, verified: false, committed: false });
+  });
+
+  it("tags each failed member of a paths[] batch and never double-tags an already tagged message", async () => {
+    const { handleRequest } = makeDispatcher(dir);
+    writeFileSync(path.join(dir, "present.txt"), "here\n", "utf8");
+
+    const batch = await call(handleRequest, { paths: ["present.txt", "missing-a.txt", "missing-b.txt"] });
+    const text = (batch?.result as any).content[0].text as string;
+    expect(text).toContain("=== missing-a.txt [ERROR] ===\n[NOT_FOUND; not_applied] ");
+    expect(text).toContain("=== missing-b.txt [ERROR] ===\n[NOT_FOUND; not_applied] ");
+    expect(text).toContain("=== present.txt ===\nhere");
+
+    // Messages produced with a tag keep exactly one.
+    const twice = await call(handleRequest, { path: "present.txt", paths: ["present.txt"] });
+    const tagged = (twice?.result as any).content[0].text as string;
+    expect(tagged.match(/^\[INVALID_INPUT; not_applied\] Supply either path/)).not.toBeNull();
+    expect(tagged.match(/\[INVALID_INPUT; not_applied\]/g)).toHaveLength(1);
+
+    // Binary targets carry the envelope code in the text as well.
+    writeFileSync(path.join(dir, "nul.bin"), Buffer.from("a\0b\n", "utf8"));
+    const binary = await call(handleRequest, { path: "nul.bin" });
+    expect((binary?.result as any).content[0].text).toMatch(/^\[BINARY_FILE; not_applied\] .*contains NUL bytes/);
+    expect((binary?.result as any).structuredContent.error.code).toBe("BINARY_FILE");
+  });
+
+  it("tags fix(action=undo) failures with the envelope code and outcome", async () => {
+    const { handleRequest } = makeDispatcher(dir);
+    const res = await handleRequest({
+      jsonrpc: "2.0",
+      id: "undo",
+      method: "tools/call",
+      params: { name: "fix", arguments: { action: "undo" } },
+    });
+    const out = res?.result as { isError?: boolean; content: Array<{ text: string }>; structuredContent: any };
+    expect(out.isError).toBe(true);
+    expect(out.content[0].text).toMatch(/^\[NOT_FOUND; not_applied\] /);
+    expect(out.structuredContent).toMatchObject({ action: "undo", outcome: "not_applied", applied: false, error: { code: "NOT_FOUND" } });
   });
 });

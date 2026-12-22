@@ -3,6 +3,8 @@
 // - Acquires multi-file locks in strict sorted canonical-key order; rejects recursive and out-of-order nesting loudly.
 // - Uses an atomic exclusive single-file `wx` claim at the exact v0.1.11 `<root>/<hash>.lock` path so legacy directory
 //   claims and new single-file claims mutually exclude one another during upgrades; NEVER steals locks blindly by age.
+// - On Windows a named kernel mutex precedes the claim. `WAIT_ABANDONED` (the previous owning thread terminated while
+//   holding it) permits removing exactly one stale claim that was written under that mutex (`"mutex": true`, foreign pid).
 // - Closes batch claim descriptors before invoking callbacks, checks AbortSignal while waiting, and verifies owner bytes
 //   plus exact 64-bit BigInt (dev, ino) before unlinking on release.
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -47,6 +49,12 @@ function kernelMutexNameForKey(root: string, canonicalKey: string): string {
   return `Local\\pi-charset-lock-v2-${rootHash}-${keyHash}`;
 }
 
+interface HeldWinKernelMutex {
+  readonly handle: number | bigint;
+  /** `WAIT_ABANDONED`: the kernel reports the previous owning thread terminated without releasing the mutex. */
+  readonly abandoned: boolean;
+}
+
 async function acquireWinKernelMutex(
   root: string,
   canonicalKey: string,
@@ -54,7 +62,7 @@ async function acquireWinKernelMutex(
   timeoutMs: number,
   claimBasename: string,
   signal?: AbortSignal,
-): Promise<number | bigint | null> {
+): Promise<HeldWinKernelMutex | null> {
   const api = loadWinKernelMutexApi();
   if (!api) return null;
   const h = api.createMutexW(null, 0, kernelMutexNameForKey(root, canonicalKey));
@@ -75,7 +83,7 @@ async function acquireWinKernelMutex(
     // Non-blocking poll (0ms) so the Node event loop stays responsive and honors AbortSignal.
     const wait = api.waitForSingleObject(h, 0);
     if (wait === 0 /* WAIT_OBJECT_0 */ || wait === 0x80 /* WAIT_ABANDONED */) {
-      return h;
+      return { handle: h, abandoned: wait === 0x80 };
     }
     if (wait !== 0x102 /* WAIT_TIMEOUT */) {
       api.closeHandle(h);
@@ -131,19 +139,29 @@ function getLockTimeoutMs(override?: number): number {
   return DEFAULT_LOCK_TIMEOUT_MS;
 }
 
-export function getCrossProcessLockRoot(): string {
-  if ((process.env.ENPIN_LOCK_DIR ?? process.env.PI_CHARSET_LOCK_DIR) && (process.env.ENPIN_LOCK_DIR ?? process.env.PI_CHARSET_LOCK_DIR)!.trim()) {
-    return path.resolve((process.env.ENPIN_LOCK_DIR ?? process.env.PI_CHARSET_LOCK_DIR)!.trim());
-  }
-  let userTag = "user";
+/** Mirror of Rust `os_user_tag()` so Node and Rust hash the same lock root. */
+export function lockUserTag(userInfo: () => { username: string; uid: number }): string {
   try {
-    const info = os.userInfo();
-    userTag = `${info.username}:${info.uid}`;
+    const info = userInfo();
+    return `${info.username}:${info.uid}`;
   } catch {
-    userTag = process.env.USERNAME || process.env.USER || "user";
+    // No passwd entry (e.g. Docker `--user 1000:1000` without /etc/passwd): Rust reports `uid:<uid>`.
+    // Windows reports uid -1 and Rust falls back to the USERNAME environment variable.
+    return typeof process.getuid === "function"
+      ? `uid:${process.getuid()}`
+      : `${process.env.USERNAME || "user"}:-1`;
   }
-  const digest = sha256Hex(userTag).slice(0, 16);
-  return path.join(os.tmpdir(), `pi-charset-locks-${digest}`);
+}
+
+/** Lock root for a user tag; Rust derives the identical `pi-charset-locks-<digest16>` directory. */
+export function crossProcessLockRootForTag(userTag: string): string {
+  return path.join(os.tmpdir(), `pi-charset-locks-${sha256Hex(userTag).slice(0, 16)}`);
+}
+
+export function getCrossProcessLockRoot(): string {
+  const override = process.env.ENPIN_LOCK_DIR ?? process.env.PI_CHARSET_LOCK_DIR;
+  if (override && override.trim()) return path.resolve(override.trim());
+  return crossProcessLockRootForTag(lockUserTag(() => os.userInfo()));
 }
 
 /**
@@ -182,6 +200,54 @@ interface LockOwnerRecord {
   readonly pid: number;
   readonly token: string;
   readonly createdAt: number;
+  /** Present only when the Windows kernel mutex was held while writing this claim. */
+  readonly mutex?: true;
+}
+
+/** Subset of `LockOwnerRecord` read back from disk; fields the recovery check does not trust are ignored. */
+interface ParsedLockOwnerRecord {
+  readonly pid: number;
+  readonly mutex?: boolean;
+}
+
+function parseLockOwnerRecord(bytes: Buffer): ParsedLockOwnerRecord | null {
+  try {
+    const value: unknown = JSON.parse(bytes.toString("utf8"));
+    if (typeof value !== "object" || value === null) return null;
+    const record = value as Record<string, unknown>;
+    if (typeof record.pid !== "number" || !Number.isSafeInteger(record.pid)) return null;
+    return { pid: record.pid, ...(record.mutex === true ? { mutex: true } : {}) };
+  } catch {
+    return null;
+  }
+}
+
+/** A claim qualifies only when written under the kernel mutex for another pid; our own pid is never removed. */
+function isAbandonedMutexClaim(record: ParsedLockOwnerRecord | null): boolean {
+  return record?.mutex === true && record.pid > 0 && record.pid !== process.pid;
+}
+
+/**
+ * Remove one stale claim left by a writer that terminated while owning the Windows kernel mutex (WAIT_ABANDONED).
+ * Requires a regular single-link file whose record says `"mutex": true` for another pid; legacy records, symlinks,
+ * hard links, directories, and our own pid are never removed, so a live claim can never be stolen.
+ */
+async function removeAbandonedMutexClaim(claimPath: string): Promise<void> {
+  const MAX_RECORD_BYTES = 4096n;
+  let inspected: import("node:fs").BigIntStats;
+  try {
+    const st = await lstat(claimPath, { bigint: true });
+    if (!st.isFile() || st.isSymbolicLink() || st.nlink !== 1n || st.size <= 0n || st.size > MAX_RECORD_BYTES) return;
+    if (!isAbandonedMutexClaim(parseLockOwnerRecord(await readFile(claimPath)))) return;
+    inspected = st;
+  } catch {
+    return; // Absent or unreadable: the normal claim loop reports any contention.
+  }
+  // Re-verify identity and timestamps immediately before unlinking so a concurrently replaced claim survives.
+  const current = await lstat(claimPath, { bigint: true }).catch(() => null);
+  if (!current || current.dev !== inspected.dev || current.ino !== inspected.ino || current.size !== inspected.size ||
+      current.mtimeNs !== inspected.mtimeNs || current.ctimeNs !== inspected.ctimeNs) return;
+  await unlink(claimPath).catch(() => undefined);
 }
 
 interface HeldOsLock {
@@ -272,6 +338,11 @@ async function acquireOsLockClaim(
     path.basename(claimPath),
     signal,
   );
+  // WAIT_ABANDONED is kernel proof that the previous mutex owner terminated abnormally. A claim tagged "mutex":true
+  // is unlinked before that mutex is released, so it is stale once the owner is gone. Recover it exactly once instead
+  // of waiting for LOCK_BUSY; legacy records and normally acquired mutexes never trigger removal.
+  if (kernelMutex?.abandoned) await removeAbandonedMutexClaim(claimPath);
+  const kernelHandle = kernelMutex?.handle ?? null;
   let backoff = 2;
 
   try {
@@ -290,7 +361,12 @@ async function acquireOsLockClaim(
       // Single atomic exclusive file claim at `<root>/<hash>.lock` mutually excludes both new `wx` claims
       // and legacy v0.1.11 `mkdir` claims at the exact same directory entry.
       const fh = await open(claimPath, pinIdentity && process.platform === "win32" ? "wx+" : "wx", 0o600);
-      const record: LockOwnerRecord = { pid: process.pid, token, createdAt: PROCESS_EPOCH_MS };
+      const record: LockOwnerRecord = {
+        pid: process.pid,
+        token,
+        createdAt: PROCESS_EPOCH_MS,
+        ...(kernelMutex ? { mutex: true as const } : {}),
+      };
       const ownerBytes = Buffer.from(JSON.stringify(record), "utf8");
       let dev = 0n;
       let ino = 0n;
@@ -311,9 +387,9 @@ async function acquireOsLockClaim(
         await fh.close();
         throw initErr;
       }
-      if (pinIdentity) return { claimPath, ownerBytes, dev, ino, pin: fh, kernelMutex };
+      if (pinIdentity) return { claimPath, ownerBytes, dev, ino, pin: fh, kernelMutex: kernelHandle };
       await fh.close();
-      return { claimPath, ownerBytes, dev, ino, kernelMutex };
+      return { claimPath, ownerBytes, dev, ino, kernelMutex: kernelHandle };
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
       if (code === "ENOENT") {
@@ -349,7 +425,7 @@ async function acquireOsLockClaim(
     }
   }
   } catch (err) {
-    releaseWinKernelMutex(kernelMutex);
+    releaseWinKernelMutex(kernelHandle);
     throw err;
   }
 }

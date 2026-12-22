@@ -223,6 +223,62 @@ describe("searchFiles 多编码搜索", () => {
   });
 });
 
+describe("filesOnly limit and deterministic ordering", () => {
+  it("does not report the files limit when matching files exactly fill it", async () => {
+    cfg();
+    for (const name of ["a.txt", "b.txt", "c.txt"]) writeFileSync(join(root, name), "needle\n", "utf-8");
+    const exact = await searchFiles(root, { pattern: "needle", literal: true, filesOnly: true, limit: 3 });
+    expect(exact!.text).toBe("a.txt (1)\nb.txt (1)\nc.txt (1)");
+    expect(exact!.details.matchLimitReached).toBeUndefined();
+    const beyond = await searchFiles(root, { pattern: "needle", literal: true, filesOnly: true, limit: 2 });
+    // ripgrep streams matches in walk order, so only the count, membership and order are fixed.
+    const rows = beyond!.text.split("\n\n")[0].split("\n");
+    expect(rows).toHaveLength(2);
+    expect(rows.map((r) => r.split(" ")[0]).every((f) => ["a.txt", "b.txt", "c.txt"].includes(f))).toBe(true);
+    expect(rows).toEqual([...rows].sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b))));
+    expect(beyond!.details.matchLimitReached).toBe(2);
+    expect(beyond!.text).toContain("2 files limit reached. Use limit=4 for more, or refine pattern");
+  });
+
+  it("keeps the exact-limit rule across concurrent encoding passes", async () => {
+    cfg({ sourceEncoding: "GB18030" });
+    writeFileSync(join(root, "gb1.c"), iconv.encode("// 标记一\r\n", "GB18030"));
+    writeFileSync(join(root, "gb2.c"), iconv.encode("// 标记二\r\n", "GB18030"));
+    writeFileSync(join(root, "u8.md"), "# 标记三\n", "utf-8");
+    const exact = await searchFiles(root, { pattern: "标记", literal: true, filesOnly: true, limit: 3 });
+    expect(exact!.searchedWith).toEqual(["UTF-8", "GB18030"]);
+    expect(exact!.text).toBe("gb1.c (1)\ngb2.c (1)\nu8.md (1)");
+    expect(exact!.details.matchLimitReached).toBeUndefined();
+    const beyond = await searchFiles(root, { pattern: "标记", literal: true, filesOnly: true, limit: 2 });
+    // Concurrent passes race to fill the limit, so only the count, membership and order are fixed.
+    const rows = beyond!.text.split("\n\n")[0].split("\n");
+    expect(rows).toHaveLength(2);
+    expect(rows.map((r) => r.split(" ")[0]).every((f) => ["gb1.c", "gb2.c", "u8.md"].includes(f))).toBe(true);
+    expect(rows).toEqual([...rows].sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b))));
+    expect(beyond!.details.matchLimitReached).toBe(2);
+    expect(beyond!.text).toContain("2 files limit reached");
+  });
+
+  it("orders non-paged, paged and filesOnly rows by byte-order path comparison", async () => {
+    cfg();
+    // Locale collation sorts alpha < Beta < Zeta; byte order sorts Beta < Zeta < alpha.
+    writeFileSync(join(root, "alpha.txt"), "needle 1\nneedle 2\n", "utf-8");
+    writeFileSync(join(root, "Beta.md"), "needle\n", "utf-8");
+    writeFileSync(join(root, "Zeta.txt"), "needle\n", "utf-8");
+    const lines = await searchFiles(root, { pattern: "needle", literal: true });
+    expect(lines!.text.split("\n")).toEqual([
+      "Beta.md:1: needle",
+      "Zeta.txt:1: needle",
+      "alpha.txt:1: needle 1",
+      "alpha.txt:2: needle 2",
+    ]);
+    const files = await searchFiles(root, { pattern: "needle", literal: true, filesOnly: true });
+    expect(files!.text.split("\n")).toEqual(["Beta.md (1)", "Zeta.txt (1)", "alpha.txt (2)"]);
+    const paged = await searchFiles(root, { pattern: "needle", literal: true, page: {} });
+    expect(paged!.text).toBe(lines!.text);
+  });
+});
+
 describe("与内置 grep 的行为对齐", () => {
   it("无配置目录同样支持混合编码中文搜索", async () => {
     writeFileSync(join(root, "gb.c"), iconv.encode("/* 零配置中文标记 */\r\nint x = 1;\r\n", "GBK"));

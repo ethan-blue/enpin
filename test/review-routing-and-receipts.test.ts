@@ -6,12 +6,12 @@
 //    (including "absent") on `enpin_apply_patch`.
 // 3. CLI `check` fail-closed behavior (`READ_FAILED` / `unchecked: true`), `doctor` AGY `.agents` shadowing +
 //    three-layer `protectionLayers`, and read-only `hook-config` templates.
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import iconv from "iconv-lite";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { ResolvedConfig } from "../src/config";
 import { DEFAULT_AUTO_CANDIDATES } from "../src/encoding/classify";
 import { createMcpDispatcher, MCP_TOOLS } from "../src/mcp/server";
@@ -213,7 +213,10 @@ describe("Shared-MCP per-caller read receipts & multi-file expectedVersions", ()
       4,
     );
     expect(writeA.isError).toBe(true);
-    expect(errorCodeOf(writeA)).toBe("STALE_VERSION");
+    // Baseline-guarded staleness reports STALE_READ (message tag, Rust server, and N-API bridge agree);
+    // only an explicit expectedVersion mismatch reports STALE_VERSION.
+    expect(errorCodeOf(writeA)).toBe("STALE_READ");
+    expect(writeA.content?.[0]?.text).toContain("[STALE_READ; not_applied]");
 
     // Agent A attempts edit WITHOUT expectedVersion (only callerId="agent-a") -> MUST also be rejected!
     const editA = await callMcp(
@@ -443,5 +446,120 @@ describe("CLI check fail-closed, doctor .agents shadowing & protectionLayers, an
     expect(claudeMcp.stdout).toContain("mcp__enpin__read");
     expect(claudeMcp.stdout).toContain("mcp__enpin__patch");
     expect(claudeMcp.stdout).not.toMatch(/\benpin_(?:read|write|edit|apply_patch|grep|check|fix)\b/);
+  });
+});
+
+describe("enpin check policy and index robustness", () => {
+  const gbkLf = iconv.encode("// 电机\nint rpm = 4;\n", "GBK");
+  const crlfPolicy = JSON.stringify({ sourceEncoding: "GBK", newFileLineEnding: "CRLF" });
+  const bom = Buffer.from([0xef, 0xbb, 0xbf]);
+  let fixture: string;
+  let repo: string;
+  let env: NodeJS.ProcessEnv;
+  type Report = { ok: boolean; checked: number; violations: Array<{ file: string; code: string; message?: string; detail?: string; unchecked?: boolean }> };
+
+  function git(...args: string[]): string {
+    return execFileSync("git", args, { cwd: repo, env, encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "pipe"] }).trim();
+  }
+  function put(rel: string, data: string | Buffer): void {
+    writeFileSync(path.join(repo, rel), data);
+  }
+  function check(args: string[]): { status: number; stdout: string; stderr: string } {
+    const res = spawnSync(process.execPath, [CLI, "check", ...args], { cwd: repo, env, encoding: "utf8", windowsHide: true });
+    expect(res.error).toBeUndefined();
+    return { status: res.status!, stdout: res.stdout, stderr: res.stderr };
+  }
+  function checkJson(args: string[]): Report & { status: number } {
+    const res = check([...args, "--json"]);
+    expect(res.stderr).toBe("");
+    return { status: res.status, ...JSON.parse(res.stdout) };
+  }
+
+  beforeEach(() => {
+    fixture = makeTempDir("enpin-check-policy-");
+    repo = path.join(fixture, "repo");
+    mkdirSync(repo);
+    const blank = path.join(fixture, "empty-attrs");
+    writeFileSync(blank, "");
+    env = { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: blank, GIT_ATTR_NOSYSTEM: "1" };
+    for (const key of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"]) delete env[key];
+    git("init", "-q");
+    git("config", "core.autocrlf", "false");
+    git("config", "core.attributesFile", blank);
+    git("config", "user.name", "t");
+    git("config", "user.email", "t@example.com");
+  });
+
+  it("skips staged gitlinks (submodules) and symlinks instead of failing git cat-file on them", { timeout: 30_000 }, () => {
+    git("commit", "-q", "--allow-empty", "-m", "init");
+    const commit = git("rev-parse", "HEAD");
+    // Index-only entries: a gitlink naming a commit and a symlink whose "content" is the target path.
+    const linkBlob = execFileSync("git", ["hash-object", "-w", "--stdin"], { cwd: repo, env, input: "a.c", encoding: "utf8" }).trim();
+    git("update-index", "--add", "--cacheinfo", `160000,${commit},vendor/sub`);
+    git("update-index", "--add", "--cacheinfo", `120000,${linkBlob},link.c`);
+    put("a.c", gbkLf);
+    git("add", "--", "a.c");
+    expect(() => git("cat-file", "blob", commit)).toThrow(); // The gitlink OID is not a blob; this used to surface as READ_FAILED.
+    // Only the regular file is inspected: the gitlink and symlink entries are neither checked nor reported.
+    expect(checkJson(["--staged", "--strict-eol", "--encoding", "GBK", "--eol", "CRLF"])).toMatchObject({
+      status: 1, ok: false, checked: 1, violations: [{ file: "a.c", code: "EOL_MISMATCH", detail: "Expected CRLF, found LF" }],
+    });
+  });
+
+  it("prints the INVALID_CONFIG and READ_FAILED reasons in text output instead of undefined", { timeout: 30_000 }, () => {
+    put(".enpin.json", "{ broken");
+    put("a.c", gbkLf);
+    git("add", "--", ".enpin.json", "a.c");
+    const staged = check(["--staged"]);
+    expect(staged.status).toBe(1);
+    expect(staged.stderr).toContain("[INVALID_CONFIG] .enpin.json: Cannot use staged policy:");
+    expect(staged.stderr).not.toContain("undefined");
+
+    const worktree = check([]);
+    expect(worktree.status).toBe(1);
+    expect(worktree.stderr).toContain("[INVALID_CONFIG] .enpin.json: Cannot use repository policy:");
+    expect(worktree.stderr).not.toContain("undefined");
+
+    const unreadable = check(["missing.c"]);
+    expect(unreadable.status).toBe(1);
+    expect(unreadable.stderr).toContain("[READ_FAILED] missing.c: Unchecked path:");
+    expect(unreadable.stderr).not.toContain("undefined");
+  });
+
+  it("honors a UTF-8 BOM .enpin.json identically in check and check --staged", { timeout: 30_000 }, () => {
+    put(".enpin.json", Buffer.concat([bom, Buffer.from(crlfPolicy, "utf8")]));
+    put("a.c", gbkLf);
+    git("add", "--", ".enpin.json", "a.c");
+    const eolMismatch = [{ file: "a.c", code: "EOL_MISMATCH", detail: "Expected CRLF, found LF" }];
+    // The BOM policy is read (no INVALID_CONFIG) and enforced in both modes.
+    expect(checkJson(["--staged", "--strict-eol"])).toMatchObject({ status: 1, checked: 1, violations: eolMismatch });
+    expect(checkJson(["a.c", "--strict-eol"])).toMatchObject({ status: 1, checked: 1, violations: eolMismatch });
+    // Without --strict-eol the GBK bytes satisfy the GBK policy in both modes.
+    expect(checkJson(["--staged"])).toMatchObject({ status: 0, ok: true, checked: 1, violations: [] });
+    expect(checkJson([])).toMatchObject({ status: 0, ok: true, checked: 1, violations: [] });
+  });
+
+  it("surfaces malformed overrides as INVALID_CONFIG (unchecked) in both modes instead of silently passing", { timeout: 30_000 }, () => {
+    // Previously validation threw, findNearestConfig swallowed it to null, and the worktree check reported
+    // "OK ... 0 violations" against zero-config defaults; the staged path printed an internal TypeError.
+    put(".enpin.json", JSON.stringify({ sourceEncoding: "GBK", newFileLineEnding: "CRLF", overrides: { "*.c": { encoding: "GBK" } } }));
+    put("a.c", gbkLf);
+    git("add", "--", ".enpin.json", "a.c");
+    const expected = [{ file: ".enpin.json", code: "INVALID_CONFIG", unchecked: true, message: expect.stringContaining("overrides") }];
+    expect(checkJson(["--strict-eol"])).toMatchObject({ status: 1, ok: false, checked: 0, violations: expected });
+    expect(checkJson(["--staged", "--strict-eol"])).toMatchObject({ status: 1, ok: false, checked: 0, violations: expected });
+    expect(check(["--json"]).stdout).toContain("Cannot use repository policy");
+    expect(check(["--staged", "--json"]).stdout).toContain("Cannot use staged policy");
+
+    // A syntactically broken policy file is also reported once per file rather than substituted with defaults.
+    put(".enpin.json", "{ broken");
+    expect(checkJson(["a.c"])).toMatchObject({ status: 1, checked: 0, violations: [{ file: ".enpin.json", code: "INVALID_CONFIG", unchecked: true }] });
+    expect(checkJson(["a.c"]).violations).toHaveLength(1);
+
+    // Genuine zero-config and an explicit valid policy target keep passing.
+    rmSync(path.join(repo, ".enpin.json"));
+    expect(checkJson(["a.c"])).toMatchObject({ status: 0, ok: true, checked: 1, violations: [] });
+    put(".enpin.json", crlfPolicy);
+    expect(checkJson([".enpin.json"])).toMatchObject({ status: 0, ok: true, checked: 0, violations: [] });
   });
 });

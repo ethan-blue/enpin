@@ -8,6 +8,13 @@
 
 ## [Unreleased]
 
+- **编辑引擎与补丁解析**：收紧 TS Hashline 回显前缀剥离，避免误删合法的 `HH:MM|...` 内容；修复删除无末尾换行符最后一行时与相邻插入误报 `OVERLAPPING_EDITS`；`EditError.toFaultMetadata().applied` 改为按 `commitState` 准确派生；对齐 Rust unified diff 按 `@@` 声明行数消费（保留被删的 `-- ...` 行并拒绝行数不匹配）、单次剥离 `a/`/`b/` 与时间戳、Hashline 重叠拒绝及 120 字符 `HASH_MISMATCH` 截断。
+- **搜索（`grep`）**：修复 Rust 正则 `{n,m}` 量词泄漏为必含字面量导致的漏检；对齐 Rust `CompiledGlob` 的 `!` 取反与含 `/` 根锚定规则；将 `>2 MiB` 大文件按路径顺序归并，消除 indexed 与 `bypassIndex` 在 `limit` 下的顺序分歧；修复 TS `filesOnly` 恰好等于 `limit` 时的误报截断并统一字节序路径排序。
+- **MCP 服务、守护进程与 N-API**：加固 Rust JSON-RPC 分帧（仅识别合法头前缀、严格校验 `Content-Length`、有界读行、显式返回 `-32600` 分帧错误、fast-meta 前置重复 ID 检查、支持整型浮点参数，以及写后不确定状态回报 `applied: true`）；对齐 Antigravity/客户端名称匹配与 Node 通知/错误标签行为；补齐 Unix 守护进程 socket 排他锁、`setsid()` 与子进程回收、Windows 管道关闭限时取消、事件客户端归因及 N-API 空指针/整型安全校验。
+- **存储、锁与撤销**：修复 TS `edit`/`apply_patch` 跟随叶子符号链接的问题，与 `write` 拒绝策略保持一致；对齐 Node 与 Rust 无 passwd 容器的锁目录回退（`uid:<uid>`）；新增 Windows 崩溃写进程 `WAIT_ABANDONED` 互斥锁残留清理；补齐 macOS/Unix 创建提交防覆盖（`renamex_np`/`hard_link`）、Rust 随机暂存后缀与基线保护写入的 `STALE_READ` 错误码一致。
+- **CLI、配置与安装适配器**：对非 UTF-8/UTF-16 宿主规则与 Codex TOML 文件 fail-closed 拒绝修改，回滚改为原字节二进制写回；识别 Codex TOML 点号键与 Pi JSONC 注释；统一剥离 `.enpin.json` 前导 UTF-8 BOM；加固畸形 `overrides` 与工作区 `enpin check` 策略校验；`check --staged` 跳过 submodule 与符号链接；通过 Git 展开 `core.hooksPath` 中的 `~`；修复 `INVALID_CONFIG`/`READ_FAILED` 文本输出打印 `undefined`。
+- **属性测试**：新增 TS 与 Rust 种子确定性属性测试套件，覆盖分类器、编解码、二进制守卫、换行符、Gate 1 与流式转码器。
+
 ## [0.3.4] - 2026-12-21
 
 - 扩展 npm 关键词并重写包描述，提升搜索可发现性。新增通用编码词（`iconv`、`codepage`、`cjk`、`legacy-encoding`）、语言词（`japanese`、`korean`）与 `coding-agent` 场景词，移除裸 `pi` 关键词。

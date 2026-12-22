@@ -273,6 +273,39 @@ describe("v0.1.11 write-review hardening & regressions", () => {
     expect(readFileSync(emptyNew).length).toBe(0);
   });
 
+  it("reports STALE_READ for baseline-guarded stale writes like Rust and the N-API bridge, keeping STALE_VERSION for explicit expectedVersion mismatches", async () => {
+    const scope = createReadScope();
+    const reader = makeReadOperations((k, h) => scope.baselines.set(k, h));
+    const target = path.join(dir, "stale_codes.txt");
+    writeFileSync(target, "v1\n");
+    await reader.readFile(target);
+
+    // External modification after the read with no expectedVersion: only the baseline guards the write.
+    writeFileSync(target, "v2\n");
+    await expect(writeFileDetailed(target, "v3\n", scope)).rejects.toThrow(/^\[STALE_READ; not_applied\]/);
+    await expect(writeFileDetailed(target, "v3\n", scope)).rejects.toMatchObject({
+      fault: { code: "STALE_READ", category: "conflict", outcome: "not_applied" },
+    });
+    // An explicit expectedVersion mismatch keeps its distinct STALE_VERSION code.
+    await expect(writeFileDetailed(target, "v3\n", scope, "0".repeat(40))).rejects.toThrow(/^\[STALE_VERSION; not_applied\]/);
+    await expect(writeFileDetailed(target, "v3\n", scope, "0".repeat(40))).rejects.toMatchObject({
+      fault: { code: "STALE_VERSION", outcome: "not_applied" },
+    });
+    expect(readFileSync(target, "utf8")).toBe("v2\n");
+
+    // External deletion after the read is STALE_READ as well and never recreates the file.
+    const gone = path.join(dir, "stale_deleted.txt");
+    writeFileSync(gone, "g1\n");
+    await reader.readFile(gone);
+    unlinkSync(gone);
+    await expect(writeFileDetailed(gone, "g2\n", scope)).rejects.toThrow(/^\[STALE_READ; not_applied\]/);
+    await expect(writeFileDetailed(gone, "g2\n", scope)).rejects.toMatchObject({
+      fault: { code: "STALE_READ", outcome: "not_applied" },
+    });
+    expect(existsSync(gone)).toBe(false);
+    expect(journalEntries()).toHaveLength(0);
+  });
+
   it("isolates per-invocation Pi write outcomes across 6 concurrent files and honors AbortSignal cancellation", async () => {
     const tools = new Map<string, any>();
     const fakePi = {

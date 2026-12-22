@@ -191,5 +191,5 @@ enpin-mcp --daemon-status
 enpin-mcp --daemon-stop
 ```
 
-- **本地传输与隔离**：Windows 使用全双工 `FILE_FLAG_OVERLAPPED` 命名管道（`\\.\pipe\enpin-daemon-v1-<user>-<ver>`，启用 `PIPE_REJECT_REMOTE_CLIENTS`；自拉起采用 `CreateProcessW` + `bInheritHandles = FALSE`，绝不继承客户端标准输出管道导致宿主退出挂起）；Linux/macOS 使用 `0o600` 私有 Unix 域套接字。无活跃客户端超过 `ENPIN_DAEMON_IDLE_SECS`（默认 600 秒）后自动优雅退出。
+- **本地传输与隔离**：Windows 使用全双工 `FILE_FLAG_OVERLAPPED` 命名管道（`\\.\pipe\enpin-daemon-v1-<user>-<ver>`，启用 `PIPE_REJECT_REMOTE_CLIENTS`；自拉起采用 `CreateProcessW` + `bInheritHandles = FALSE`，绝不继承客户端标准输出管道导致宿主退出挂起）；Linux/macOS 使用 `0o600` 私有 Unix 域套接字（并发启动方通过同目录的 `<socket>.lock` 锁文件串行化陈旧套接字探测与重绑；自拉起的守护进程通过 `setsid` 运行在独立会话中）。无活跃客户端超过 `ENPIN_DAEMON_IDLE_SECS`（默认 600 秒）后自动优雅退出。
 - **32 进程高并发实测（400 文件混合 GBK+UTF-8 仓库）**：P95 延迟降低 **5.69×**（`641.78 ms → 112.83 ms`），总吞吐提升 **+56.3%**（`231.6 → 362.0 ops/s`），多进程总常驻内存降低 **56.8%**（`421.0 MiB → 182.0 MiB`）。

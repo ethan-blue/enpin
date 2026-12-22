@@ -2,12 +2,14 @@
 // Uses permanent absolute Node + MCP entrypoints (no npx cache flakiness, no shell interpolation, no network on startup)
 // Keep configuration inspection separate from standalone package verification.
 import { spawnSync } from "node:child_process";
+import { isUtf8 } from "node:buffer";
 import { createHash, randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import iconv from "iconv-lite";
+import { stripJsonComments } from "../config";
 import { PLUGIN_VERSION } from "../version";
 import type { PackageProbeStage } from "../diagnostics/incidents";
 
@@ -162,7 +164,8 @@ function probeBinary(cmd: string): string | null {
   return null;
 }
 
-function atomicWriteText(targetPath: string, content: string): void {
+/** Atomic binary write (temp file + rename) preserving the existing mode; rollback paths use it to restore exact bytes. */
+function atomicWriteBinary(targetPath: string, content: Buffer): void {
   const dir = path.dirname(targetPath);
   fs.mkdirSync(dir, { recursive: true });
   let mode: number | undefined;
@@ -175,11 +178,15 @@ function atomicWriteText(targetPath: string, content: string): void {
   }
   const tmp = `${targetPath}.${randomBytes(6).toString("hex")}.enpin.tmp`;
   try {
-    fs.writeFileSync(tmp, content, { encoding: "utf8", flag: "wx", ...(mode !== undefined ? { mode } : {}) });
+    fs.writeFileSync(tmp, content, { flag: "wx", ...(mode !== undefined ? { mode } : {}) });
     fs.renameSync(tmp, targetPath);
   } finally {
     try { fs.unlinkSync(tmp); } catch { /* cleaned up */ }
   }
+}
+
+function atomicWriteText(targetPath: string, content: string): void {
+  atomicWriteBinary(targetPath, Buffer.from(content, "utf8"));
 }
 
 function buildMcpArgs(mcpEntryPath: string | null, client: HostClientId, opts: SetupOptions, prevArgs?: readonly string[]): string[] {
@@ -504,8 +511,10 @@ function rollbackJsonMcpConfig(
 const CODEX_MAIN_HEADER = /^\s*\[\s*mcp_servers\s*\.\s*(?:"enpin"|'enpin'|enpin|"pi-charset"|'pi-charset'|pi-charset)\s*\]\s*(?:#.*)?$/;
 const CODEX_SUBTABLE_HEADER = /^\s*\[\s*mcp_servers\s*\.\s*(?:"enpin"|'enpin'|enpin|"pi-charset"|'pi-charset'|pi-charset)\s*\..*\]\s*(?:#.*)?$/;
 const ANY_TOML_SECTION = /^\s*\[{1,2}[^\]]+\]{1,2}\s*(?:#.*)?$/;
+// Inside `[mcp_servers]`, both `enpin = {...}` and dotted keys such as `enpin.command = ...` (also quoted or
+// legacy names) are enpin registrations the surgical table editor cannot model; refuse them, never treat as absent.
 const UNSUPPORTED_CODEX_INLINE_OR_DOTTED =
-  /^\s*(?:mcp_servers\s*\.\s*(?:"enpin"|'enpin'|enpin|"pi-charset"|'pi-charset'|pi-charset)\s*(?:=|\.)|(?:"enpin"|'enpin'|enpin|"pi-charset"|'pi-charset'|pi-charset)\s*=)/;
+  /^\s*(?:mcp_servers\s*\.\s*(?:"enpin"|'enpin'|enpin|"pi-charset"|'pi-charset'|pi-charset)\s*(?:=|\.)|(?:"enpin"|'enpin'|enpin|"pi-charset"|'pi-charset'|pi-charset)\s*(?:=|\.))/;
 const MCP_SERVERS_ROOT_HEADER = /^\s*\[\s*mcp_servers\s*\]\s*(?:#.*)?$/;
 
 interface TomlSectionSpan {
@@ -562,7 +571,7 @@ function scanCodexToml(lines: readonly string[]): {
     }
 
     if (inMcpServersRoot && UNSUPPORTED_CODEX_INLINE_OR_DOTTED.test(line)) {
-      return { mainSpans, subSpans, unsupportedError: `Unsupported inline/dotted enpin syntax at line ${i + 1}; edit ${"config.toml"} manually.` };
+      return { mainSpans, subSpans, unsupportedError: `Unsupported inline-table or dotted-key enpin registration (e.g. enpin.command = ...) at line ${i + 1}; use a [mcp_servers.enpin] table or edit config.toml manually.` };
     }
     if (!currentSpan && /^\s*mcp_servers\s*\.\s*(?:"enpin"|'enpin'|enpin|"pi-charset"|'pi-charset'|pi-charset)\s*(?:=|\.)/.test(line)) {
       return { mainSpans, subSpans, unsupportedError: `Unsupported dotted-key mcp_servers.enpin syntax at line ${i + 1}; edit config.toml manually.` };
@@ -804,6 +813,10 @@ function updateCodexTomlConfig(
   const eol = cur.raw.includes("\r\n") ? "\r\n" : "\n";
   const lines = cur.raw ? cur.raw.split(/\r?\n/) : [];
   const rawBefore = cur.exists ? fs.readFileSync(configPath) : null;
+  // TOML is UTF-8 by specification; rewriting a legacy-encoded (e.g. GBK) or BOM-less UTF-16 file would corrupt it.
+  if (rawBefore && (!isUtf8(rawBefore) || rawBefore.includes(0))) {
+    return { action: "failed", detail: `Refused to modify ${configPath}: file is not valid UTF-8; convert it to UTF-8 first (left untouched).` };
+  }
 
   if (desired === null) {
     const ownedSpans = [...(cur.mainSpan ? [cur.mainSpan] : []), ...cur.subSpans].sort((a, b) => b.start - a.start);
@@ -898,8 +911,8 @@ function rollbackCodexTomlConfig(
     try { fs.unlinkSync(configPath); } catch { /* absent */ }
     return { action: "rolled_back", status: "unregistered", detail: `Removed ${configPath} (did not exist before setup)` };
   }
-  const restored = Buffer.from(bak.record.rawBeforeBase64, "base64").toString("utf8");
-  atomicWriteText(configPath, restored);
+  // Restore the exact pre-setup bytes; a text round-trip would not be byte-exact for non-UTF-8 content.
+  atomicWriteBinary(configPath, Buffer.from(bak.record.rawBeforeBase64, "base64"));
   const afterEntry = readCodexTomlEntry(configPath).entry;
   return {
     action: "rolled_back",
@@ -1090,6 +1103,16 @@ function updateHostRuleFile(
   }
   const existed = fs.existsSync(target.targetPath);
   const rawBuf = existed ? fs.readFileSync(target.targetPath) : null;
+  // Rule files are edited as UTF-8 text; decoding a GBK/legacy or BOM-less UTF-16 file would corrupt it, so fail closed.
+  if (rawBuf && (!isUtf8(rawBuf) || rawBuf.includes(0))) {
+    return {
+      client: target.client,
+      path: target.targetPath,
+      ...(aliases ? { aliases } : {}),
+      action: "failed",
+      detail: `Refused to modify ${target.targetPath}: file is not valid UTF-8 (legacy encoding such as GBK?); convert it to UTF-8 first. File left untouched.`,
+    };
+  }
   const raw = rawBuf ? rawBuf.toString("utf8") : "";
   const hasBom = raw.startsWith("\uFEFF");
   const body = hasBom ? raw.slice(1) : raw;
@@ -1281,7 +1304,8 @@ function rollbackHostRuleFile(target: ResolvedRuleTarget, backupRoot: string, dr
       detail: `Removed ${target.targetPath} (did not exist before setup)`,
     };
   }
-  atomicWriteText(target.targetPath, Buffer.from(bak.record.rawBeforeBase64, "base64").toString("utf8"));
+  // Restore the exact pre-setup bytes rather than a UTF-8 text round-trip.
+  atomicWriteBinary(target.targetPath, Buffer.from(bak.record.rawBeforeBase64, "base64"));
   return {
     client: target.client,
     path: target.targetPath,
@@ -1350,7 +1374,19 @@ export function inspectHostRules(opts: { homeDir?: string; skipCliProbe?: boolea
         continue;
       }
       try {
-        const text = fs.readFileSync(target.targetPath, "utf8");
+        const raw = fs.readFileSync(target.targetPath);
+        // Setup refuses non-UTF-8 rule files, so surface the same reason here instead of inspecting U+FFFD text.
+        if (!isUtf8(raw)) {
+          out.push({
+            client: c.id,
+            path: target.targetPath,
+            ...(aliases ? { aliases } : {}),
+            status: "malformed",
+            detail: `${path.basename(target.targetPath)} is not valid UTF-8 (legacy encoding?); convert it to UTF-8 before enpin manages its rules`,
+          });
+          continue;
+        }
+        const text = raw.toString("utf8");
         const { sIdx, eIdx, endLength } = ruleBounds(text);
         if (sIdx !== -1 && eIdx !== -1 && eIdx > sIdx) {
           const managedBlock = text.slice(sIdx, eIdx + endLength).replace(/\r\n/g, "\n");
@@ -1579,8 +1615,8 @@ export function inspectClients(opts: { homeDir?: string; skipCliProbe?: boolean 
       let invalidSettings = false;
       if (fs.existsSync(info.configPath)) {
         try {
-          const raw = fs.readFileSync(info.configPath, "utf8");
-          const settings = JSON.parse(raw.replace(/^\uFEFF/, ""));
+          // Pi tolerates // comments in settings.json; strip them (and a leading BOM) exactly like src/pi-settings.ts.
+          const settings = JSON.parse(stripJsonComments(fs.readFileSync(info.configPath, "utf8")));
           invalidSettings = !settings || typeof settings !== "object" || Array.isArray(settings)
             || (settings.packages !== undefined && !Array.isArray(settings.packages));
           for (const pkg of Array.isArray(settings?.packages) ? settings.packages : []) {

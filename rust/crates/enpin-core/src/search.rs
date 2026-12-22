@@ -369,6 +369,28 @@ fn extract_literal_branches(pattern: &str, literal: bool) -> Option<Vec<String>>
     Some(branches)
 }
 
+/// Length of the top-level counted repetition `{n}`, `{n,}` or `{n,m}` that starts at `br[idx] == '{'`,
+/// measured up to and including the closing `}`. `None` for anything else (a literal `{`, a malformed
+/// or unclosed repetition), which callers must treat as unsafe to prefilter.
+fn counted_repetition_len(br: &[char], idx: usize) -> Option<usize> {
+    let mut i = idx + 1;
+    let mut digits = 0usize;
+    while i < br.len() && br[i].is_ascii_digit() {
+        i += 1;
+        digits += 1;
+    }
+    if digits == 0 {
+        return None;
+    }
+    if i < br.len() && br[i] == ',' {
+        i += 1;
+        while i < br.len() && br[i].is_ascii_digit() {
+            i += 1;
+        }
+    }
+    (i < br.len() && br[i] == '}').then_some(i + 1 - idx)
+}
+
 /// Conservatively extract one required literal substring (>= 3 UTF-8 bytes) per top-level regex
 /// branch for trigram-index and SIMD raw-byte prefiltering ONLY (full regex still runs on candidates).
 /// Returns `None` on inline flags, `\Q`, or any branch without a provably required >=3-byte literal
@@ -509,13 +531,24 @@ fn extract_required_regex_literals(pattern: &str) -> Option<Vec<String>> {
                     depth = 1;
                     idx += 1;
                 }
-                '.' | '^' | '$' | '+' | '*' | '?' | '{' | '}' => {
+                '.' | '^' | '$' | '+' | '*' | '?' | '}' => {
                     if cur.len() > best.len() {
                         best = std::mem::take(&mut cur);
                     } else {
                         cur.clear();
                     }
                     idx += 1;
+                }
+                '{' => {
+                    if cur.len() > best.len() {
+                        best = std::mem::take(&mut cur);
+                    } else {
+                        cur.clear();
+                    }
+                    // A top-level `{n}`, `{n,}` or `{n,m}` quantifies the previous atom, so its digits and
+                    // comma are never literal text. Any other `{` cannot be proven safe: reject the whole
+                    // pattern instead of risking a prefilter that drops real matches.
+                    idx += counted_repetition_len(br, idx)?;
                 }
                 _ => {
                     // If this literal char is immediately followed by `?`, `*`, or `{`, it may match 0 times.
@@ -627,44 +660,22 @@ fn expand_brace_glob(glob: &str) -> Vec<String> {
     vec![glob.to_string()]
 }
 
-struct CompiledGlob {
+/// `*.ext` or `**/*.ext` with a plain extension: matched by suffix without building a regex.
+fn plain_extension(glob: &str) -> Option<&str> {
+    let rest = glob.strip_prefix("**/*.").or_else(|| glob.strip_prefix("*."))?;
+    (!rest.contains(['*', '?', '/', '[', ']'])).then_some(rest)
+}
+
+/// One side of a glob filter. A path matches when any extension suffix or any regex matches.
+#[derive(Default)]
+struct GlobRule {
     extensions: Vec<String>,
     regexes: Vec<regex::Regex>,
 }
 
-impl CompiledGlob {
-    fn compile(glob_opt: Option<&str>) -> Option<Self> {
-        let raw = glob_opt.map(str::trim).filter(|g| !g.is_empty())?;
-        let parts = expand_brace_glob(raw);
-        let mut extensions = Vec::new();
-        let mut regexes = Vec::new();
-        for g in parts {
-            let clean = g.trim();
-            if let Some(ext) = clean.strip_prefix("*.").filter(|e| !e.contains(['*', '?', '/', '[', ']'])) {
-                extensions.push(format!(".{ext}"));
-                continue;
-            }
-            if let Some(ext) = clean.strip_prefix("**/*.").filter(|e| !e.contains(['*', '?', '/', '[', ']'])) {
-                extensions.push(format!(".{ext}"));
-                continue;
-            }
-            let pat = regex::escape(clean)
-                .replace(r"\*\*", ".*")
-                .replace(r"\*", "[^/]*")
-                .replace(r"\?", ".");
-            let anchored = if clean.contains('/') {
-                format!("^(?:.*/)?{pat}$")
-            } else {
-                format!("^(?:.*/)?{pat}$")
-            };
-            if let Ok(re) = RegexBuilder::new(&anchored)
-                .case_insensitive(cfg!(windows))
-                .build()
-            {
-                regexes.push(re);
-            }
-        }
-        Some(Self { extensions, regexes })
+impl GlobRule {
+    fn is_empty(&self) -> bool {
+        self.extensions.is_empty() && self.regexes.is_empty()
     }
 
     #[inline]
@@ -680,12 +691,65 @@ impl CompiledGlob {
                 return true;
             }
         }
-        for re in &self.regexes {
-            if re.is_match(rel_path) {
-                return true;
+        self.regexes.iter().any(|re| re.is_match(rel_path))
+    }
+}
+
+struct CompiledGlob {
+    /// Positive patterns. Empty means every path not matched by `excludes` is included.
+    includes: GlobRule,
+    /// `!`-prefixed patterns. A path matching any of them is excluded regardless of `includes`.
+    excludes: GlobRule,
+}
+
+impl CompiledGlob {
+    fn compile(glob_opt: Option<&str>) -> Option<Self> {
+        let raw = glob_opt.map(str::trim).filter(|g| !g.is_empty())?;
+        let mut includes = GlobRule::default();
+        let mut excludes = GlobRule::default();
+        for part in expand_brace_glob(raw) {
+            let trimmed = part.trim();
+            let (negated, body) = match trimmed.strip_prefix('!') {
+                Some(rest) => (true, rest.trim()),
+                None => (false, trimmed),
+            };
+            // `./src/**` and `/src/**` are root-relative spellings of `src/**`.
+            let body = body.strip_prefix("./").or_else(|| body.strip_prefix('/')).unwrap_or(body);
+            if body.is_empty() {
+                continue;
+            }
+            let target = if negated { &mut excludes } else { &mut includes };
+            if let Some(ext) = plain_extension(body) {
+                target.extensions.push(format!(".{ext}"));
+                continue;
+            }
+            let pat = regex::escape(body)
+                .replace(r"\*\*", ".*")
+                .replace(r"\*", "[^/]*")
+                .replace(r"\?", ".");
+            // Like ripgrep overrides, a glob containing `/` is relative to the search root; a bare
+            // name pattern matches at any depth.
+            let anchored = if body.contains('/') {
+                format!("^{pat}$")
+            } else {
+                format!("^(?:.*/)?{pat}$")
+            };
+            if let Ok(re) = RegexBuilder::new(&anchored)
+                .case_insensitive(cfg!(windows))
+                .build()
+            {
+                target.regexes.push(re);
             }
         }
-        false
+        Some(Self { includes, excludes })
+    }
+
+    #[inline]
+    fn is_match(&self, rel_path: &str) -> bool {
+        if self.excludes.is_match(rel_path) {
+            return false;
+        }
+        self.includes.is_empty() || self.includes.is_match(rel_path)
     }
 }
 
@@ -1724,24 +1788,19 @@ impl SearchEngine {
                         };
                         let indexed_files = idx_ro.docs.len() + large_paths.len();
                         let mem_bytes = idx_ro.mem_bytes;
-                        let mut checked = 0usize;
-                        let mut matched_docs: Vec<(Arc<IndexedDoc>, Option<String>, Vec<usize>)> = Vec::new();
-                        let mut total_hits = 0usize;
-                        let mut hit_limit_early = false;
+                        let large_rels: Vec<String> =
+                            large_paths.iter().map(|lp| root_relative_path(lp, &workspace)).collect();
+                        // Validate and snapshot every indexed candidate under the read lock, then release it
+                        // before any file I/O so scanning > 2 MiB files never blocks writers on this root.
+                        let mut ordered: Vec<ScanCandidate> = Vec::with_capacity(cand_ids.len() + large_paths.len());
                         let mut saw_stale = false;
-
                         for doc_id in cand_ids {
-                            if cancelled(&query.cancel) {
-                                return Err("[CANCELLED; not_applied] Search cancelled.".to_string());
-                            }
-                            if !query.files_only && total_hits >= limit {
-                                hit_limit_early = true;
-                                break;
-                            }
                             let Some(doc) = idx_ro.docs.get(doc_id as usize).and_then(|d| d.as_ref()) else {
                                 continue;
                             };
-                            let Some(relative) = doc.relative_to(&target, &workspace) else { continue };
+                            if doc.relative_to(&target, &workspace).is_none() {
+                                continue;
+                            }
                             if doc.dirty {
                                 saw_stale = true;
                                 break;
@@ -1753,87 +1812,44 @@ impl SearchEngine {
                                     break;
                                 }
                             }
-                            if let Some(ref g) = compiled_glob {
-                                if !g.is_match(&relative) {
-                                    continue;
-                                }
-                            }
-                            checked += 1;
-                            let rem = if query.files_only { None } else { Some(limit - total_hits) };
-                            let (lines, more) = collect_search_preview(doc, finder.as_ref(), regex.as_ref(), rem);
-                            if more {
-                                hit_limit_early = true;
-                            }
-                            if !lines.is_empty() {
-                                if query.files_only && matched_docs.len() >= limit {
-                                    hit_limit_early = true;
-                                    break;
-                                }
-                                total_hits += lines.len();
-                                let scoped = match relative {
-                                    std::borrow::Cow::Borrowed(_) => None,
-                                    std::borrow::Cow::Owned(s) => Some(s),
-                                };
-                                matched_docs.push((Arc::clone(doc), scoped, lines));
-                            }
+                            ordered.push(ScanCandidate::Indexed(Arc::clone(doc)));
                         }
+                        if !saw_stale {
+                            // Merge large files into path order so `limit` truncation matches a bypass scan.
+                            ordered.extend((0..large_paths.len()).map(ScanCandidate::Large));
+                            order_candidates(&mut ordered, &large_rels);
+                        }
+                        drop(idx_ro);
 
                         if !saw_stale {
-                            drop(idx_ro);
-                            if !large_paths.is_empty() && !hit_limit_early {
-                                let mut buf = Vec::new();
-                                for lp in large_paths {
-                                    if cancelled(&query.cancel) {
-                                        return Err("[CANCELLED; not_applied] Search cancelled.".to_string());
-                                    }
-                                    if !query.files_only && total_hits >= limit {
-                                        hit_limit_early = true;
-                                        break;
-                                    }
-                                    let rel = lp.strip_prefix(&target).unwrap_or(&lp).to_string_lossy().replace('\\', "/");
-                                    if let Some(ref g) = compiled_glob {
-                                        if !g.is_match(&rel) {
-                                            continue;
-                                        }
-                                    }
-                                    checked += 1;
-                                    if let Some((doc, lines, more)) = scan_single_disk_file(
-                                        &target,
-                                        lp,
-                                        &mut buf,
-                                        prefilter.as_ref(),
-                                        finder.as_ref(),
-                                        regex.as_ref(),
-                                        store,
-                                        if query.files_only { None } else { Some(limit - total_hits) },
-                                    ) {
-                                        if query.files_only && matched_docs.len() >= limit {
-                                            hit_limit_early = true;
-                                            break;
-                                        }
-                                        if more {
-                                            hit_limit_early = true;
-                                        }
-                                        total_hits += lines.len();
-                                        matched_docs.push((Arc::new(doc), None, lines));
-                                    }
+                            let mut scan = OrderedScan::new();
+                            for candidate in ordered {
+                                if cancelled(&query.cancel) {
+                                    return Err("[CANCELLED; not_applied] Search cancelled.".to_string());
+                                }
+                                if !scan.scan(
+                                    candidate,
+                                    &target,
+                                    &workspace,
+                                    &large_paths,
+                                    query,
+                                    compiled_glob.as_ref(),
+                                    prefilter.as_ref(),
+                                    finder.as_ref(),
+                                    regex.as_ref(),
+                                    store,
+                                    limit,
+                                ) {
+                                    break;
                                 }
                             }
-                            matched_docs.sort_by(|a, b| {
-                                let ra = a.1.as_deref().unwrap_or(&a.0.rel_path);
-                                let rb = b.1.as_deref().unwrap_or(&b.0.rel_path);
-                                ra.cmp(rb)
-                            });
-                            let refs: Vec<(&IndexedDoc, &str, &[usize])> = matched_docs
-                                .iter()
-                                .map(|(d, rel, l)| (&**d, rel.as_deref().unwrap_or(&d.rel_path), l.as_slice()))
-                                .collect();
-                            return render_search_output(
-                                &refs,
+                            let checked = scan.checked;
+                            let total_hits = scan.total_hits;
+                            return scan.render(
                                 query,
                                 limit,
-                                finder.as_ref(), regex.as_ref(),
-                                hit_limit_early,
+                                finder.as_ref(),
+                                regex.as_ref(),
                                 SearchStats {
                                     mode: "trigram_index".into(),
                                     indexed_files,
@@ -1870,104 +1886,54 @@ impl SearchEngine {
                     }
                     let indexed_files = idx.docs.len() + large_paths.len();
                     let mem_bytes = idx.mem_bytes;
-                    let mut checked = 0usize;
-                    let mut matched_docs: Vec<(Arc<IndexedDoc>, Option<String>, Vec<usize>)> = Vec::new();
-                    let mut total_hits = 0usize;
-                    let mut hit_limit_early = false;
-
-                    for doc_id in cand_ids {
+                    let large_rels: Vec<String> =
+                        large_paths.iter().map(|lp| root_relative_path(lp, &workspace)).collect();
+                    // Refresh every indexed candidate under the write lock and snapshot it, then release the
+                    // lock before matching so > 2 MiB scans never block other readers on this root.
+                    let mut ordered: Vec<ScanCandidate> = Vec::with_capacity(cand_ids.len() + large_paths.len());
+                    for &doc_id in &cand_ids {
                         if cancelled(&query.cancel) {
                             return Err("[CANCELLED; not_applied] Search cancelled.".to_string());
                         }
-                        if !query.files_only && total_hits >= limit {
-                            hit_limit_early = true;
-                            break;
-                        }
                         if let Some(doc) = idx.ensure_fresh(doc_id, store).cloned() {
-                            let Some(relative) = doc.relative_to(&target, &workspace) else { continue };
-                            if let Some(ref g) = compiled_glob {
-                                if !g.is_match(&relative) {
-                                    continue;
-                                }
-                            }
-                            checked += 1;
-                            let rem = if query.files_only { None } else { Some(limit - total_hits) };
-                            let (lines, more) = collect_search_preview(&doc, finder.as_ref(), regex.as_ref(), rem);
-                            if more {
-                                hit_limit_early = true;
-                            }
-                            if !lines.is_empty() {
-                                if query.files_only && matched_docs.len() >= limit {
-                                    hit_limit_early = true;
-                                    break;
-                                }
-                                total_hits += lines.len();
-                                let scoped = match relative {
-                                    std::borrow::Cow::Borrowed(_) => None,
-                                    std::borrow::Cow::Owned(s) => Some(s),
-                                };
-                                matched_docs.push((doc, scoped, lines));
+                            if doc.relative_to(&target, &workspace).is_some() {
+                                ordered.push(ScanCandidate::Indexed(doc));
                             }
                         }
                     }
+                    // Merge large files into path order so `limit` truncation matches a bypass scan.
+                    ordered.extend((0..large_paths.len()).map(ScanCandidate::Large));
+                    order_candidates(&mut ordered, &large_rels);
                     drop(idx);
 
-                    // Also scan tracked large (> 2 MiB) files if limit not yet reached!
-                    if !large_paths.is_empty() && !hit_limit_early {
-                        let mut buf = Vec::new();
-                        for lp in large_paths {
-                            if cancelled(&query.cancel) {
-                                return Err("[CANCELLED; not_applied] Search cancelled.".to_string());
-                            }
-                            if !query.files_only && total_hits >= limit {
-                                hit_limit_early = true;
-                                break;
-                            }
-                            let rel = lp.strip_prefix(&target).unwrap_or(&lp).to_string_lossy().replace('\\', "/");
-                            if let Some(ref g) = compiled_glob {
-                                if !g.is_match(&rel) {
-                                    continue;
-                                }
-                            }
-                            checked += 1;
-                            if let Some((doc, lines, more)) = scan_single_disk_file(
-                                &target,
-                                lp,
-                                &mut buf,
-                                prefilter.as_ref(),
-                                finder.as_ref(),
-                                regex.as_ref(),
-                                store,
-                                if query.files_only { None } else { Some(limit - total_hits) },
-                            ) {
-                                if query.files_only && matched_docs.len() >= limit {
-                                    hit_limit_early = true;
-                                    break;
-                                }
-                                if more {
-                                    hit_limit_early = true;
-                                }
-                                total_hits += lines.len();
-                                matched_docs.push((Arc::new(doc), None, lines));
-                            }
+                    let mut scan = OrderedScan::new();
+                    for candidate in ordered {
+                        if cancelled(&query.cancel) {
+                            return Err("[CANCELLED; not_applied] Search cancelled.".to_string());
+                        }
+                        if !scan.scan(
+                            candidate,
+                            &target,
+                            &workspace,
+                            &large_paths,
+                            query,
+                            compiled_glob.as_ref(),
+                            prefilter.as_ref(),
+                            finder.as_ref(),
+                            regex.as_ref(),
+                            store,
+                            limit,
+                        ) {
+                            break;
                         }
                     }
-
-                    matched_docs.sort_by(|a, b| {
-                        let ra = a.1.as_deref().unwrap_or(&a.0.rel_path);
-                        let rb = b.1.as_deref().unwrap_or(&b.0.rel_path);
-                        ra.cmp(rb)
-                    });
-                    let refs: Vec<(&IndexedDoc, &str, &[usize])> = matched_docs
-                        .iter()
-                        .map(|(d, rel, l)| (&**d, rel.as_deref().unwrap_or(&d.rel_path), l.as_slice()))
-                        .collect();
-                    return render_search_output(
-                        &refs,
+                    let checked = scan.checked;
+                    let total_hits = scan.total_hits;
+                    return scan.render(
                         query,
                         limit,
-                        finder.as_ref(), regex.as_ref(),
-                        hit_limit_early,
+                        finder.as_ref(),
+                        regex.as_ref(),
                         SearchStats {
                             mode: "trigram_index".into(),
                             indexed_files,
@@ -2628,6 +2594,149 @@ fn scan_single_disk_file(
     }
 }
 
+/// One candidate of a trigram-indexed search: an in-memory document snapshot or a tracked > 2 MiB file.
+enum ScanCandidate {
+    Indexed(Arc<IndexedDoc>),
+    Large(usize),
+}
+
+/// Root-relative `/`-separated spelling of an absolute path, matching `IndexedDoc::rel_path`.
+fn root_relative_path(abs: &Path, root: &Path) -> String {
+    abs.strip_prefix(root).unwrap_or(abs).to_string_lossy().replace('\\', "/")
+}
+
+/// Sort candidates by root-relative path so `limit` truncation keeps the same files as an indexed
+/// bypass scan, independent of `doc_id` assignment order and of where large files sort.
+fn order_candidates(candidates: &mut [ScanCandidate], large_rels: &[String]) {
+    candidates.sort_by(|a, b| candidate_key(a, large_rels).cmp(candidate_key(b, large_rels)));
+}
+
+fn candidate_key<'a>(candidate: &'a ScanCandidate, large_rels: &'a [String]) -> &'a str {
+    match candidate {
+        ScanCandidate::Indexed(doc) => &doc.rel_path,
+        ScanCandidate::Large(i) => &large_rels[*i],
+    }
+}
+
+/// Accumulator for one path-ordered pass over `ScanCandidate`s shared by both trigram-indexed search paths.
+struct OrderedScan {
+    checked: usize,
+    matched_docs: Vec<(Arc<IndexedDoc>, Option<String>, Vec<usize>)>,
+    total_hits: usize,
+    hit_limit_early: bool,
+    buf: Vec<u8>,
+}
+
+impl OrderedScan {
+    fn new() -> Self {
+        Self {
+            checked: 0,
+            matched_docs: Vec::new(),
+            total_hits: 0,
+            hit_limit_early: false,
+            buf: Vec::new(),
+        }
+    }
+
+    /// Scan one candidate in path order. Returns `false` once the limit is reached and the walk must stop.
+    #[allow(clippy::too_many_arguments)]
+    fn scan(
+        &mut self,
+        candidate: ScanCandidate,
+        target: &Path,
+        workspace: &Path,
+        large_paths: &[PathBuf],
+        query: &SearchQuery,
+        glob: Option<&CompiledGlob>,
+        prefilter: Option<&RawBytePrefilter>,
+        finder: Option<&memmem::Finder<'_>>,
+        regex: Option<&regex::Regex>,
+        store: Option<&CharsetStore>,
+        limit: usize,
+    ) -> bool {
+        if !query.files_only && self.total_hits >= limit {
+            self.hit_limit_early = true;
+            return false;
+        }
+        match candidate {
+            ScanCandidate::Indexed(doc) => {
+                let Some(relative) = doc.relative_to(target, workspace) else { return true };
+                if glob.is_some_and(|g| !g.is_match(&relative)) {
+                    return true;
+                }
+                self.checked += 1;
+                let rem = if query.files_only { None } else { Some(limit - self.total_hits) };
+                let (lines, more) = collect_search_preview(&doc, finder, regex, rem);
+                if more {
+                    self.hit_limit_early = true;
+                }
+                if !lines.is_empty() {
+                    if query.files_only && self.matched_docs.len() >= limit {
+                        self.hit_limit_early = true;
+                        return false;
+                    }
+                    self.total_hits += lines.len();
+                    let scoped = match relative {
+                        std::borrow::Cow::Borrowed(_) => None,
+                        std::borrow::Cow::Owned(s) => Some(s),
+                    };
+                    self.matched_docs.push((doc, scoped, lines));
+                }
+            }
+            ScanCandidate::Large(i) => {
+                let lp = &large_paths[i];
+                let rel = lp.strip_prefix(target).unwrap_or(lp).to_string_lossy().replace('\\', "/");
+                if glob.is_some_and(|g| !g.is_match(&rel)) {
+                    return true;
+                }
+                self.checked += 1;
+                if let Some((doc, lines, more)) = scan_single_disk_file(
+                    target,
+                    lp.clone(),
+                    &mut self.buf,
+                    prefilter,
+                    finder,
+                    regex,
+                    store,
+                    if query.files_only { None } else { Some(limit - self.total_hits) },
+                ) {
+                    if query.files_only && self.matched_docs.len() >= limit {
+                        self.hit_limit_early = true;
+                        return false;
+                    }
+                    if more {
+                        self.hit_limit_early = true;
+                    }
+                    self.total_hits += lines.len();
+                    self.matched_docs.push((Arc::new(doc), None, lines));
+                }
+            }
+        }
+        true
+    }
+
+    fn render(
+        mut self,
+        query: &SearchQuery,
+        limit: usize,
+        finder: Option<&memmem::Finder<'_>>,
+        regex: Option<&regex::Regex>,
+        stats: SearchStats,
+    ) -> Result<SearchOutput, String> {
+        self.matched_docs.sort_by(|a, b| {
+            let ra = a.1.as_deref().unwrap_or(&a.0.rel_path);
+            let rb = b.1.as_deref().unwrap_or(&b.0.rel_path);
+            ra.cmp(rb)
+        });
+        let refs: Vec<(&IndexedDoc, &str, &[usize])> = self
+            .matched_docs
+            .iter()
+            .map(|(d, rel, l)| (&**d, rel.as_deref().unwrap_or(&d.rel_path), l.as_slice()))
+            .collect();
+        render_search_output(&refs, query, limit, finder, regex, self.hit_limit_early, stats)
+    }
+}
+
 fn load_search_doc(
     root: &Path, abs_path: PathBuf, buf: &mut Vec<u8>, prefilter: Option<&RawBytePrefilter>,
     store: Option<&CharsetStore>,
@@ -3208,6 +3317,149 @@ mod tests {
         assert_eq!(extract_required_regex_literals(r"\Qtarget_speed\E?"), None);
         assert_eq!(extract_required_regex_literals("a+b+c+"), None);
         assert_eq!(extract_required_regex_literals("ab|target_speed"), None);
+    }
+
+    #[test]
+    fn counted_repetition_quantifiers_never_leak_into_required_literals() {
+        // Quantifier digits and commas are syntax, never literal text that a prefilter may require.
+        assert_eq!(extract_required_regex_literals("abc{1,2}"), None);
+        assert_eq!(extract_required_regex_literals("[A-Z]{2,4}"), None);
+        assert_eq!(extract_required_regex_literals(r"foo\s{0,10}bar"), Some(vec!["foo".into()]));
+        assert_eq!(extract_required_regex_literals(r"\d{2,5}"), None);
+        // A literal directly followed by `{` may still be optional, so only the preceding run is required.
+        assert_eq!(extract_required_regex_literals("abcde{2}"), Some(vec!["abcd".into()]));
+        assert_eq!(extract_required_regex_literals("abcde{2,}"), Some(vec!["abcd".into()]));
+        assert_eq!(extract_required_regex_literals("abcde{2,3}fgh"), Some(vec!["abcd".into()]));
+        assert_eq!(extract_required_regex_literals("ab{0,2}cdefgh"), Some(vec!["cdefgh".into()]));
+        assert_eq!(extract_required_regex_literals("目标{2}"), Some(vec!["目".into()]));
+        // Quantifiers inside a class or group stay scoped to it.
+        assert_eq!(extract_required_regex_literals("[a{2}]bcd"), Some(vec!["bcd".into()]));
+        assert_eq!(extract_required_regex_literals("(abc{2})defg"), Some(vec!["defg".into()]));
+        assert_eq!(extract_required_regex_literals(r"(\d{2,5})"), None);
+        // Any branch without a provably literal disables the whole prefilter.
+        assert_eq!(extract_required_regex_literals("abc{2}|def{3}"), None);
+        // Malformed, unclosed, empty or non-digit repetitions fail safe instead of guessing.
+        for malformed in ["abc{2,x}", "abc{2", "abc{", "abc{,2}", "abc{ 2}", "abc{}"] {
+            assert_eq!(extract_required_regex_literals(malformed), None, "pattern={malformed:?}");
+        }
+    }
+
+    /// File rows of either output form (`rel:line: text` or `rel (n)`), sorted by relative path.
+    fn sorted_file_rows(txt: &str) -> Vec<String> {
+        let mut v: Vec<String> = txt
+            .lines()
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty() && !l.starts_with('['))
+            .map(|l| match (l.find(':'), l.find(" (")) {
+                (Some(c), Some(f)) => &l[..c.min(f)],
+                (Some(c), None) => &l[..c],
+                (None, Some(f)) => &l[..f],
+                (None, None) => l,
+            })
+            .map(str::to_string)
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn counted_repetition_regexes_match_bypass_on_indexed_search() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("hits.c"),
+            "abcd\nabc\nABCDE\nfoobar\nfoo          bar\n42\n12345\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join("miss.c"), "ab\nfoo           bar\n7\na\n").unwrap();
+        let (gbk, _, _) = encoding_rs::GBK.encode("// 电机 abcd\r\n// foo bar\r\n");
+        fs::write(dir.path().join("gbk_hit.c"), gbk.as_ref()).unwrap();
+
+        let engine = SearchEngine::new(4 * 1024 * 1024, 1);
+        for (pat, expected_hits, expected_files) in [
+            ("abc{1,2}", vec!["gbk_hit.c:1: // 电机 abcd", "hits.c:1: abcd", "hits.c:2: abc"],
+                vec!["gbk_hit.c", "hits.c"]),
+            ("[A-Z]{2,4}", vec!["hits.c:3: ABCDE"], vec!["hits.c"]),
+            (r"foo\s{0,10}bar", vec!["gbk_hit.c:2: // foo bar", "hits.c:4: foobar", "hits.c:5: foo          bar"],
+                vec!["gbk_hit.c", "hits.c"]),
+            (r"\d{2,5}", vec!["hits.c:6: 42", "hits.c:7: 12345"], vec!["hits.c"]),
+        ] {
+            for files_only in [false, true] {
+                let mut q_idx = q_lit(pat);
+                q_idx.literal = false;
+                q_idx.files_only = files_only;
+                let mut q_byp = q_idx.clone();
+                q_byp.bypass_index = true;
+                let indexed = engine.search(dir.path(), &q_idx).unwrap();
+                let bypass = engine.search(dir.path(), &q_byp).unwrap();
+                assert_eq!(indexed.match_count, bypass.match_count, "pattern={pat} files_only={files_only}");
+                assert_eq!(indexed.text, bypass.text, "pattern={pat} files_only={files_only}");
+                if files_only {
+                    assert_eq!(sorted_file_rows(&indexed.text), expected_files, "pattern={pat}");
+                } else {
+                    assert_eq!(indexed.text.split('\n').collect::<Vec<_>>(), expected_hits, "pattern={pat}");
+                }
+            }
+        }
+        // The one pattern with a provably required literal must take the trigram prefilter path.
+        let mut q_tri = q_lit(r"foo\s{0,10}bar");
+        q_tri.literal = false;
+        assert_eq!(engine.search(dir.path(), &q_tri).unwrap().stats.mode, "trigram_index");
+    }
+
+    #[test]
+    fn glob_filters_support_negation_root_anchoring_and_braces() {
+        let dir = tempdir().unwrap();
+        for rel in [
+            "a.test.ts",
+            "b.ts",
+            "z.h",
+            "q.txt",
+            "src/x.ts",
+            "src/sub/y.c",
+            "other/src/x.ts",
+        ] {
+            let p = dir.path().join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, "needle\n").unwrap();
+        }
+
+        let engine = SearchEngine::new(4 * 1024 * 1024, 1);
+        for (glob, expected) in [
+            // `!` patterns exclude; with no positive pattern everything else is included.
+            ("!*.test.ts", vec!["b.ts", "other/src/x.ts", "q.txt", "src/sub/y.c", "src/x.ts", "z.h"]),
+            // A glob containing `/` is anchored to the search root, with or without `./` or `/` prefixes.
+            ("src/**", vec!["src/sub/y.c", "src/x.ts"]),
+            ("./src/**", vec!["src/sub/y.c", "src/x.ts"]),
+            ("/src/**", vec!["src/sub/y.c", "src/x.ts"]),
+            ("src/*", vec!["src/x.ts"]),
+            ("src/*.ts", vec!["src/x.ts"]),
+            // Bare name globs keep matching at any depth; braces expand before classification.
+            ("*.ts", vec!["a.test.ts", "b.ts", "other/src/x.ts", "src/x.ts"]),
+            ("*.{c,h}", vec!["src/sub/y.c", "z.h"]),
+            ("src/**/*.{c,h}", vec!["src/sub/y.c"]),
+            // Positive and negative patterns combine: include match AND no exclude match.
+            ("{*.ts,!*.test.ts}", vec!["b.ts", "other/src/x.ts", "src/x.ts"]),
+        ] {
+            for bypass_index in [false, true] {
+                for files_only in [false, true] {
+                    let q = SearchQuery {
+                        pattern: "needle".into(),
+                        literal: true,
+                        files_only,
+                        glob: Some(glob.into()),
+                        bypass_index,
+                        ..SearchQuery::default()
+                    };
+                    let out = engine.search(dir.path(), &q).unwrap();
+                    assert_eq!(
+                        sorted_file_rows(&out.text),
+                        expected,
+                        "glob={glob:?} bypass={bypass_index} files_only={files_only}: {}",
+                        out.text
+                    );
+                }
+            }
+        }
     }
 
     #[test]

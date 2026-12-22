@@ -10,6 +10,50 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const SLOTS: usize = 64;
 const RETENTION_DAYS: u64 = 14;
 
+/// Maps a raw `--client` value or `initialize.clientInfo.name` onto a canonical client bucket.
+/// The bucket set is identical to the TypeScript recorder's `CLIENTS` list
+/// (`src/diagnostics/incidents.ts`) so native and JS records share one enum.
+/// Matching is case-insensitive and treats spaces, underscores and hyphens alike, so vendor
+/// spellings such as `Claude Code`, `claude-code`, `codex-cli`, `Antigravity IDE` and
+/// `pi-coding-agent` are attributed instead of falling through to `unknown`.
+pub(crate) fn canonical_client(raw: &str) -> &'static str {
+    let mut normalized = String::with_capacity(raw.len());
+    for ch in raw.trim().chars() {
+        match ch {
+            ' ' | '_' | '\t' => normalized.push('-'),
+            other => normalized.extend(other.to_lowercase()),
+        }
+    }
+    match normalized.as_str() {
+        "" | "generic" => return "generic",
+        "agy" => return "agy",
+        _ => {}
+    }
+    // Distinctive vendor names match as substrings before the `pi` token fallback so names like
+    // `codex-pi` attribute to `codex` (matching TS `mapClientName`). Antigravity variants precede
+    // the bare vendor name so `antigravity-ide` is not collapsed into the generic `agy` bucket.
+    const VENDOR_BUCKETS: [(&str, &str); 7] = [
+        ("antigravity-ide", "antigravity-ide"),
+        ("antigravity-app", "antigravity-app"),
+        ("antigravity", "agy"),
+        ("codex", "codex"),
+        ("claude", "claude"),
+        ("cursor", "cursor"),
+        ("windsurf", "windsurf"),
+    ];
+    for (needle, bucket) in VENDOR_BUCKETS {
+        if normalized.contains(needle) {
+            return bucket;
+        }
+    }
+    // `pi` must be a whole hyphen-separated token so names like `pipeline-agent` are not
+    // misattributed. The built-in Pi package bridge identifies itself as `enpin-extension`.
+    if normalized == "enpin-extension" || normalized.split('-').any(|token| token == "pi") {
+        return "pi";
+    }
+    "unknown"
+}
+
 fn state_root() -> Option<PathBuf> {
     let nonempty = |name: &str| std::env::var_os(name).or_else(|| std::env::var_os(name.replacen("ENPIN_", "PI_CHARSET_", 1))).filter(|v| !v.is_empty()).map(PathBuf::from);
     if let Some(root) = nonempty("ENPIN_DIAGNOSTICS_DIR") {
@@ -59,10 +103,7 @@ pub fn record(client: &str, code: &str, operation: &str, outcome: &str) {
         "read" | "write" | "edit" | "apply_patch" | "grep" | "check" | "fix" | "undo" => operation,
         _ => "unknown",
     };
-    let client = match client {
-        "pi" | "codex" | "agy" | "claude" | "cursor" | "generic" => client,
-        _ => "unknown",
-    };
+    let client = canonical_client(client);
     let outcome = match outcome {
         "not_applied" | "rolled_back" | "applied_verified" | "uncertain" => outcome,
         _ => "unknown",
@@ -118,5 +159,87 @@ pub fn record(client: &str, code: &str, operation: &str, outcome: &str) {
             let _ = file.write_all(payload.as_bytes());
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Mirrors the TypeScript recorder's `CLIENTS` list; `record` must only emit these values.
+    const CLIENT_BUCKETS: [&str; 10] = [
+        "pi", "codex", "agy", "antigravity-ide", "antigravity-app",
+        "claude", "cursor", "windsurf", "generic", "unknown",
+    ];
+
+    #[test]
+    fn vendor_spellings_map_to_canonical_buckets() {
+        let cases = [
+            ("claude-code", "claude"),
+            ("Claude Code", "claude"),
+            ("claude_desktop", "claude"),
+            ("CLAUDE-CODE", "claude"),
+            ("Cursor", "cursor"),
+            ("cursor-vscode", "cursor"),
+            ("Antigravity IDE", "antigravity-ide"),
+            ("antigravity-ide", "antigravity-ide"),
+            ("Antigravity App", "antigravity-app"),
+            ("antigravity", "agy"),
+            ("agy", "agy"),
+            ("AGY", "agy"),
+            ("codex-cli", "codex"),
+            ("Codex CLI", "codex"),
+            ("codex", "codex"),
+            ("pi-coding-agent", "pi"),
+            ("pi", "pi"),
+            ("Pi", "pi"),
+            ("enpin-extension", "pi"),
+            ("Windsurf", "windsurf"),
+            ("generic", "generic"),
+            ("", "generic"),
+            ("   ", "generic"),
+            ("pipeline-agent", "unknown"),
+            ("some-unknown-ide", "unknown"),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(canonical_client(raw), expected, "raw client name {raw:?}");
+        }
+    }
+
+    #[test]
+    fn canonical_buckets_are_fixed_points() {
+        for bucket in CLIENT_BUCKETS {
+            assert_eq!(canonical_client(bucket), bucket);
+        }
+    }
+
+    #[test]
+    fn record_persists_the_canonical_client() {
+        let root = std::env::temp_dir().join(format!("enpin-incidents-test-{}-{}", std::process::id(), now_ms()));
+        std::fs::create_dir_all(&root).expect("create diagnostics dir");
+        // Only this test touches the diagnostics directory env var.
+        std::env::set_var("ENPIN_DIAGNOSTICS_DIR", &root);
+        record("claude-code", "WRITE_VERIFY_FAILED", "write", "not_applied");
+        std::env::remove_var("ENPIN_DIAGNOSTICS_DIR");
+
+        let mut attributed = false;
+        for entry in std::fs::read_dir(root.join("native")).expect("native slot dir") {
+            let path = entry.expect("slot entry").path();
+            let text = std::fs::read_to_string(&path).expect("slot json");
+            let value: Value = serde_json::from_str(&text).expect("slot parses");
+            if value["code"] == "WRITE_VERIFY_FAILED" && value["operation"] == "write" {
+                assert_eq!(value["client"], "claude");
+                attributed = true;
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(attributed, "record wrote the verify incident with its canonical client");
+    }
+
+    fn now_ms() -> u128 {
+        std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_millis()
     }
 }

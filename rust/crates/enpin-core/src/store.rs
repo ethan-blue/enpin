@@ -3560,7 +3560,13 @@ pub(crate) fn stage_temp_file_with_durability(
         .parent()
         .ok_or_else(|| format!("Target path has no parent directory: {}", abs_path.display()))?;
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = dir.join(format!(".enpin-{}-{seq}", std::process::id()));
+    // Random nonce like Node's staging name: a reused PID after a crash must not collide with a leftover
+    // stage file, since create_new would then fail every later write with TEMP_WRITE_FAILED.
+    let nonce = {
+        use std::hash::{BuildHasher, Hasher};
+        std::collections::hash_map::RandomState::new().build_hasher().finish()
+    };
+    let tmp_path = dir.join(format!(".enpin-{}-{seq}-{nonce:016x}.tmp", std::process::id()));
 
     // A replacement inherits the directory's default mode, not the target's; carry the original permission
     // bits over so a 0750 script does not silently become 0644 (Node keeps them the same way).

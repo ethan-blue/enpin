@@ -34,11 +34,13 @@ export class EditError extends Error {
 
   toFaultMetadata(): FaultMetadata {
     const base = EDIT_ERROR_MAP[this.code];
-    const outcome = this.commitState === "not_applied" ? "not_applied" : "uncertain";
+    // "unknown" means bytes may already be on disk (post-write verification failed or commit outcome unknown),
+    // matching operations.ts GATE2 reporting; it must never be presented as "nothing was applied".
+    const uncertain = this.commitState === "unknown";
     return {
       ...base,
-      outcome,
-      applied: false,
+      outcome: uncertain ? "uncertain" : "not_applied",
+      applied: uncertain,
       verified: false,
       committed: false,
     };

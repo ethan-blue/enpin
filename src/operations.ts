@@ -838,7 +838,9 @@ async function writeEncodedLocked(
             ? `[STALE_READ; not_applied] Refused to write ${absPath}: file was deleted externally after the last read.`
             : `[STALE_READ; not_applied] 拒写 ${absPath}：文件自上次读取后已被外部删除。请重新确认后再操作。`,
           {
-            code: "STALE_VERSION",
+            // Baseline-guarded staleness reports STALE_READ like Rust and the N-API bridge; only an
+            // explicit expectedVersion mismatch below reports STALE_VERSION.
+            code: "STALE_READ",
             category: "conflict",
             phase: "validate",
             outcome: "not_applied",
@@ -853,7 +855,7 @@ async function writeEncodedLocked(
             ? `[STALE_READ; not_applied] Refused to write ${absPath}: file was modified externally since the last read. Re-read before writing.`
             : `[STALE_READ; not_applied] 拒写 ${absPath}：文件自上次读取后已被外部修改（磁盘内容与读取基线不一致）。请重新读取该文件后再修改。`,
           {
-            code: "STALE_VERSION",
+            code: "STALE_READ",
             category: "conflict",
             phase: "validate",
             outcome: "not_applied",
@@ -1416,6 +1418,26 @@ function assertEditableFile(st: Stats, absPath: string): void {
   }
 }
 
+/**
+ * Refuse a leaf symbolic link before canonical resolution. `canonicalTarget` follows the leaf link through
+ * `realpath`, which would silently redirect the edit onto the link target; the write tool rejects the same
+ * path with SYMLINK_REFUSED and the Rust core checks `symlink_metadata` before canonicalizing.
+ */
+async function resolveEditableTarget(absPath: string): Promise<string> {
+  const leafPath = path.resolve(absPath);
+  let leaf: import("node:fs").BigIntStats | null;
+  try {
+    leaf = await lstat(leafPath, { bigint: true });
+  } catch (e) {
+    if (!isNotFound(e)) throw new EditError("UNSUPPORTED_FILE", `Cannot inspect ${leafPath}: ${String(e)}`);
+    leaf = null;
+  }
+  if (leaf?.isSymbolicLink()) {
+    throw new EditError("UNSUPPORTED_FILE", `Refused to edit symbolic link: ${leafPath}. Edit the link target directly.`);
+  }
+  return canonicalTarget(absPath);
+}
+
 function encodeExact(text: string, encoding: string): Buffer {
   return encoding === "UTF-8" ? Buffer.from(text, "utf8") : encodeFromUtf8(text, encoding);
 }
@@ -1478,7 +1500,7 @@ async function loadEditSnapshot(
   observedRead?: DecodedReadEntry,
 ): Promise<FileSnapshot> {
   const normCaller = normalizeCallerId(callerId);
-  const resolved = await canonicalTarget(absPath);
+  const resolved = await resolveEditableTarget(absPath);
   const key = normalizePathKey(resolved);
   let raw: Buffer;
   let identity: FileIdentity;

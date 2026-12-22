@@ -5,7 +5,9 @@
 //! - Non-blocking `invokeAsync(sessionId, op, payloadJson) -> Promise<string>` executes on libuv
 //!   worker threads via `napi_create_async_work` (never stalls the JS event loop on large files).
 //! - Direct `invokeSync(sessionId, op, payloadJson) -> string` serves tiny control/state calls in ~5us.
-//! - Every path uses total `Result` error handling so `panic=abort` release builds never crash Node.
+//! - Every N-API call is status-checked and worker panics are contained with `catch_unwind`
+//!   (the workspace release profile builds with `panic = "unwind"`), so a failing operation never
+//!   unwinds into Node and no null `napi_value` reaches `napi_resolve_deferred`.
 
 #![allow(non_camel_case_types)]
 
@@ -39,7 +41,22 @@ type napi_async_work = *mut c_void;
 type napi_status = i32;
 
 const NAPI_OK: napi_status = 0;
+/// Status reported when Node returns `napi_ok` together with a null value.
+const NAPI_GENERIC_FAILURE: napi_status = 9;
 const NAPI_AUTO_LENGTH: usize = usize::MAX;
+
+/// Largest integer an `f64` represents exactly (JS `Number.MAX_SAFE_INTEGER`, 2^53 - 1).
+const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+
+/// Envelope used when the native response itself cannot be encoded for JS. The operation has
+/// already run, so the outcome is reported as uncertain.
+const UNENCODABLE_RESPONSE_JSON: &str =
+    r#"{"ok":false,"error":"[ENGINE_ERROR; uncertain] Native bridge could not encode the response. Re-read the target before retrying."}"#;
+/// Nothing has executed when scheduling fails, so these outcomes are `not_applied`.
+const SCHEDULE_FAILED_JSON: &str =
+    r#"{"ok":false,"error":"[ENGINE_ERROR; not_applied] Failed to schedule N-API async work."}"#;
+const QUEUE_FAILED_JSON: &str =
+    r#"{"ok":false,"error":"[ENGINE_ERROR; not_applied] Failed to queue N-API async work."}"#;
 
 type NapiCallback = unsafe extern "C" fn(napi_env, napi_callback_info) -> napi_value;
 type NapiAsyncExecute = unsafe extern "C" fn(napi_env, *mut c_void);
@@ -211,16 +228,71 @@ unsafe fn read_js_u64(api: &Api, env: napi_env, val: napi_value) -> Option<u64> 
         return None;
     }
     let mut num = 0.0f64;
-    if (api.get_f64)(env, val, &mut num) != NAPI_OK || !num.is_finite() || num < 0.0 {
+    if (api.get_f64)(env, val, &mut num) != NAPI_OK {
+        return None;
+    }
+    checked_u64_from_f64(num)
+}
+
+/// Strict conversion for JS numbers that must be integers (session ids). Fractional, negative,
+/// non-finite and unsafe-integer values are rejected instead of being truncated by `as u64`.
+fn checked_u64_from_f64(num: f64) -> Option<u64> {
+    if !num.is_finite() || num < 0.0 || num.fract() != 0.0 || num > MAX_SAFE_INTEGER {
         return None;
     }
     Some(num as u64)
 }
 
-unsafe fn make_js_string(api: &Api, env: napi_env, s: &str) -> napi_value {
+/// Creates a JS string or reports the Node status. Callers must never forward a null
+/// `napi_value` to `napi_resolve_deferred` or `napi_create_async_work`.
+unsafe fn make_js_string(api: &Api, env: napi_env, s: &str) -> Result<napi_value, napi_status> {
     let mut out = std::ptr::null_mut();
-    (api.create_str)(env, s.as_ptr() as *const c_char, s.len(), &mut out);
-    out
+    let status = (api.create_str)(env, s.as_ptr() as *const c_char, s.len(), &mut out);
+    if status != NAPI_OK {
+        return Err(status);
+    }
+    if out.is_null() {
+        return Err(NAPI_GENERIC_FAILURE);
+    }
+    Ok(out)
+}
+
+/// Callback return value for a fallible string: `false` when Node cannot allocate the string.
+/// The JS wrapper rejects a non-string envelope as a native failure instead of reading garbage.
+/// A null return is the last resort: Node maps it to `undefined`, or propagates the exception
+/// that made `napi_create_string_utf8` report `napi_pending_exception`.
+unsafe fn js_string_or_false(api: &Api, env: napi_env, s: &str) -> napi_value {
+    match make_js_string(api, env, s) {
+        Ok(value) => value,
+        Err(_) => {
+            let mut fallback = std::ptr::null_mut();
+            if (api.get_bool)(env, false, &mut fallback) == NAPI_OK && !fallback.is_null() {
+                fallback
+            } else {
+                std::ptr::null_mut()
+            }
+        }
+    }
+}
+
+/// Resolves `deferred` with `payload`, degrading to a constant error envelope and then to the
+/// boolean `false` when Node cannot allocate the string. `napi_resolve_deferred` dereferences its
+/// value, so the promise is left pending instead of ever receiving null.
+unsafe fn resolve_deferred_json(api: &Api, env: napi_env, deferred: napi_deferred, payload: &str) {
+    let value = match make_js_string(api, env, payload) {
+        Ok(value) => value,
+        Err(_) => match make_js_string(api, env, UNENCODABLE_RESPONSE_JSON) {
+            Ok(value) => value,
+            Err(_) => {
+                let mut fallback = std::ptr::null_mut();
+                if (api.get_bool)(env, false, &mut fallback) != NAPI_OK || fallback.is_null() {
+                    return;
+                }
+                fallback
+            }
+        },
+    };
+    (api.resolve_deferred)(env, deferred, value);
 }
 
 #[derive(Deserialize)]
@@ -687,7 +759,7 @@ fn dispatch_inner(session: &NapiSession, op: &str, payload: &str) -> Result<Valu
 
 unsafe extern "C" fn js_version(env: napi_env, _info: napi_callback_info) -> napi_value {
     let Some(api) = API.get() else { return std::ptr::null_mut(); };
-    make_js_string(api, env, PKG_VERSION)
+    js_string_or_false(api, env, PKG_VERSION)
 }
 
 unsafe extern "C" fn js_create_session(env: napi_env, _info: napi_callback_info) -> napi_value {
@@ -748,7 +820,7 @@ unsafe extern "C" fn js_invoke_sync(env: napi_env, info: napi_callback_info) -> 
         _ => json!({ "ok": false, "error": "[INVALID_INPUT; not_applied] invokeSync requires (sessionId, op, payloadJson)." }),
     };
     let text = resp.to_string();
-    make_js_string(api, env, &text)
+    js_string_or_false(api, env, &text)
 }
 
 struct AsyncJob {
@@ -777,8 +849,7 @@ unsafe extern "C" fn async_complete(env: napi_env, status: napi_status, data: *m
         } else {
             r#"{"ok":false,"error":"[ENGINE_ERROR; uncertain] Native worker did not return an outcome."}"#
         };
-        let js_val = make_js_string(api, env, response);
-        (api.resolve_deferred)(env, job.deferred, js_val);
+        resolve_deferred_json(api, env, job.deferred, response);
         if !job.work.is_null() {
             (api.delete_async_work)(env, job.work);
         }
@@ -809,7 +880,14 @@ unsafe extern "C" fn js_invoke_async(env: napi_env, info: napi_callback_info) ->
         work: std::ptr::null_mut(),
         result_json: String::new(),
     }));
-    let resource_name = make_js_string(api, env, "enpin_napi_work");
+    let resource_name = match make_js_string(api, env, "enpin_napi_work") {
+        Ok(name) => name,
+        Err(_) => {
+            let job = Box::from_raw(job);
+            resolve_deferred_json(api, env, job.deferred, SCHEDULE_FAILED_JSON);
+            return promise;
+        }
+    };
     let mut work = std::ptr::null_mut();
     if (api.create_async_work)(
         env,
@@ -822,16 +900,14 @@ unsafe extern "C" fn js_invoke_async(env: napi_env, info: napi_callback_info) ->
     ) != NAPI_OK
     {
         let job = Box::from_raw(job);
-        let err_str = make_js_string(api, env, r#"{"ok":false,"error":"[ENGINE_ERROR; not_applied] Failed to schedule N-API async work."}"#);
-        (api.resolve_deferred)(env, job.deferred, err_str);
+        resolve_deferred_json(api, env, job.deferred, SCHEDULE_FAILED_JSON);
         return promise;
     }
     (*job).work = work;
     if (api.queue_async_work)(env, work) != NAPI_OK {
         let job = Box::from_raw(job);
         (api.delete_async_work)(env, work);
-        let err_str = make_js_string(api, env, r#"{"ok":false,"error":"[ENGINE_ERROR; not_applied] Failed to queue N-API async work."}"#);
-        (api.resolve_deferred)(env, job.deferred, err_str);
+        resolve_deferred_json(api, env, job.deferred, QUEUE_FAILED_JSON);
         return promise;
     }
     promise
@@ -861,4 +937,192 @@ pub unsafe extern "C" fn napi_register_module_v1(env: napi_env, exports: napi_va
         }
     }
     exports
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU64, AtomicUsize, Ordering::SeqCst};
+
+    #[test]
+    fn checked_u64_rejects_fractional_negative_and_unsafe_values() {
+        for rejected in [1.5, 0.5, -0.5, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e30] {
+            assert_eq!(checked_u64_from_f64(rejected), None, "{rejected}");
+        }
+        // 2^53 is the first integer `f64` can represent but JS cannot hold safely.
+        assert_eq!(checked_u64_from_f64(9_007_199_254_740_992.0), None);
+    }
+
+    #[test]
+    fn checked_u64_accepts_exact_safe_integers() {
+        assert_eq!(checked_u64_from_f64(0.0), Some(0));
+        assert_eq!(checked_u64_from_f64(42.0), Some(42));
+        assert_eq!(checked_u64_from_f64(1e15), Some(1_000_000_000_000_000));
+        assert_eq!(checked_u64_from_f64(MAX_SAFE_INTEGER), Some(9_007_199_254_740_991));
+    }
+
+    #[test]
+    fn fallback_envelopes_are_valid_json_with_explicit_outcomes() {
+        let uncertain: Value = serde_json::from_str(UNENCODABLE_RESPONSE_JSON).expect("valid json");
+        assert_eq!(uncertain["ok"], false);
+        assert!(uncertain["error"].as_str().expect("error text").contains("[ENGINE_ERROR; uncertain]"));
+        for not_applied in [SCHEDULE_FAILED_JSON, QUEUE_FAILED_JSON] {
+            let value: Value = serde_json::from_str(not_applied).expect("valid json");
+            assert_eq!(value["ok"], false);
+            assert!(value["error"].as_str().expect("error text").contains("[ENGINE_ERROR; not_applied]"));
+        }
+    }
+
+    // Fake node.exe: stubs return sentinel addresses that are compared but never dereferenced,
+    // so the null-safety of the deferred path is exercised without a JS runtime.
+    static FAKE_HOST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static CREATE_STR_STATUS: AtomicI32 = AtomicI32::new(NAPI_OK);
+    static CREATE_STR_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static FAILING_CALL_INDEX: AtomicI64 = AtomicI64::new(-1);
+    static RESOLVED_VALUE: AtomicUsize = AtomicUsize::new(0);
+    static F64_VALUE: AtomicU64 = AtomicU64::new(0);
+    const STRING_SENTINEL: usize = 0x1000;
+    const BOOL_SENTINEL: usize = 0x2000;
+
+    unsafe extern "C" fn stub_create_str(_env: napi_env, _s: *const c_char, _len: usize, out: *mut napi_value) -> napi_status {
+        let call = CREATE_STR_CALLS.fetch_add(1, SeqCst) as i64;
+        let status = if call == FAILING_CALL_INDEX.load(SeqCst) {
+            NAPI_GENERIC_FAILURE
+        } else {
+            CREATE_STR_STATUS.load(SeqCst)
+        };
+        if status == NAPI_OK {
+            out.write(STRING_SENTINEL as napi_value);
+        } else {
+            out.write(std::ptr::null_mut());
+        }
+        status
+    }
+
+    unsafe extern "C" fn stub_get_bool(_env: napi_env, _value: bool, out: *mut napi_value) -> napi_status {
+        out.write(BOOL_SENTINEL as napi_value);
+        NAPI_OK
+    }
+
+    unsafe extern "C" fn stub_get_f64(_env: napi_env, _value: napi_value, out: *mut f64) -> napi_status {
+        out.write(f64::from_bits(F64_VALUE.load(SeqCst)));
+        NAPI_OK
+    }
+
+    unsafe extern "C" fn stub_resolve_deferred(_env: napi_env, _deferred: napi_deferred, value: napi_value) -> napi_status {
+        RESOLVED_VALUE.store(value as usize, SeqCst);
+        NAPI_OK
+    }
+
+    // Any other host call is a test bug.
+    unsafe extern "C" fn unexpected_cb_info(_: napi_env, _: napi_callback_info, _: *mut usize, _: *mut napi_value, _: *mut napi_value, _: *mut *mut c_void) -> napi_status {
+        panic!("unexpected napi_get_cb_info")
+    }
+    unsafe extern "C" fn unexpected_get_str(_: napi_env, _: napi_value, _: *mut c_char, _: usize, _: *mut usize) -> napi_status {
+        panic!("unexpected napi_get_value_string_utf8")
+    }
+    unsafe extern "C" fn unexpected_create_f64(_: napi_env, _: f64, _: *mut napi_value) -> napi_status {
+        panic!("unexpected napi_create_double")
+    }
+    unsafe extern "C" fn unexpected_create_fn(_: napi_env, _: *const c_char, _: usize, _: NapiCallback, _: *mut c_void, _: *mut napi_value) -> napi_status {
+        panic!("unexpected napi_create_function")
+    }
+    unsafe extern "C" fn unexpected_set_prop(_: napi_env, _: napi_value, _: *const c_char, _: napi_value) -> napi_status {
+        panic!("unexpected napi_set_named_property")
+    }
+    unsafe extern "C" fn unexpected_create_promise(_: napi_env, _: *mut napi_deferred, _: *mut napi_value) -> napi_status {
+        panic!("unexpected napi_create_promise")
+    }
+    unsafe extern "C" fn unexpected_create_work(_: napi_env, _: napi_value, _: napi_value, _: NapiAsyncExecute, _: NapiAsyncComplete, _: *mut c_void, _: *mut napi_async_work) -> napi_status {
+        panic!("unexpected napi_create_async_work")
+    }
+    unsafe extern "C" fn unexpected_queue_work(_: napi_env, _: napi_async_work) -> napi_status {
+        panic!("unexpected napi_queue_async_work")
+    }
+    unsafe extern "C" fn unexpected_delete_work(_: napi_env, _: napi_async_work) -> napi_status {
+        panic!("unexpected napi_delete_async_work")
+    }
+
+    fn fake_api() -> Api {
+        Api {
+            get_cb_info: unexpected_cb_info,
+            get_str: unexpected_get_str,
+            get_f64: stub_get_f64,
+            create_str: stub_create_str,
+            create_f64: unexpected_create_f64,
+            get_bool: stub_get_bool,
+            create_fn: unexpected_create_fn,
+            set_prop: unexpected_set_prop,
+            create_promise: unexpected_create_promise,
+            resolve_deferred: stub_resolve_deferred,
+            create_async_work: unexpected_create_work,
+            queue_async_work: unexpected_queue_work,
+            delete_async_work: unexpected_delete_work,
+        }
+    }
+
+    fn reset_host(status: napi_status, failing_call: i64) {
+        CREATE_STR_STATUS.store(status, SeqCst);
+        FAILING_CALL_INDEX.store(failing_call, SeqCst);
+        CREATE_STR_CALLS.store(0, SeqCst);
+        RESOLVED_VALUE.store(0, SeqCst);
+    }
+
+    #[test]
+    fn make_js_string_reports_host_status_instead_of_null() {
+        let _guard = FAKE_HOST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let api = fake_api();
+        let env = std::ptr::null_mut::<c_void>();
+        unsafe {
+            reset_host(NAPI_OK, -1);
+            assert_eq!(make_js_string(&api, env, "ok"), Ok(STRING_SENTINEL as napi_value));
+            reset_host(NAPI_GENERIC_FAILURE, -1);
+            assert_eq!(make_js_string(&api, env, "x"), Err(NAPI_GENERIC_FAILURE));
+            // Callback return path degrades to `false` rather than a null value.
+            assert_eq!(js_string_or_false(&api, env, "x"), BOOL_SENTINEL as napi_value);
+        }
+    }
+
+    #[test]
+    fn resolve_deferred_json_never_hands_null_to_node() {
+        let _guard = FAKE_HOST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let api = fake_api();
+        let env = std::ptr::null_mut::<c_void>();
+        let deferred = 0x30 as napi_deferred;
+        unsafe {
+            // Healthy host: the payload value is forwarded unchanged.
+            reset_host(NAPI_OK, -1);
+            resolve_deferred_json(&api, env, deferred, r#"{"ok":true}"#);
+            assert_eq!(RESOLVED_VALUE.load(SeqCst), STRING_SENTINEL);
+            assert_eq!(CREATE_STR_CALLS.load(SeqCst), 1);
+
+            // Payload encoding fails once: the constant uncertain envelope is resolved instead.
+            reset_host(NAPI_OK, 0);
+            resolve_deferred_json(&api, env, deferred, r#"{"ok":true}"#);
+            assert_eq!(RESOLVED_VALUE.load(SeqCst), STRING_SENTINEL);
+            assert_eq!(CREATE_STR_CALLS.load(SeqCst), 2);
+
+            // Every string fails: the boolean fallback is resolved, never null.
+            reset_host(NAPI_GENERIC_FAILURE, -1);
+            resolve_deferred_json(&api, env, deferred, r#"{"ok":true}"#);
+            assert_eq!(RESOLVED_VALUE.load(SeqCst), BOOL_SENTINEL);
+        }
+    }
+
+    #[test]
+    fn read_js_u64_rejects_fractional_session_ids() {
+        let _guard = FAKE_HOST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let api = fake_api();
+        let env = std::ptr::null_mut::<c_void>();
+        let value = 0x10 as napi_value;
+        unsafe {
+            assert_eq!(read_js_u64(&api, env, std::ptr::null_mut()), None);
+            for rejected in [1.5, -3.0, f64::NAN, f64::INFINITY, 9_007_199_254_740_992.0] {
+                F64_VALUE.store(rejected.to_bits(), SeqCst);
+                assert_eq!(read_js_u64(&api, env, value), None, "{rejected}");
+            }
+            F64_VALUE.store(7.0f64.to_bits(), SeqCst);
+            assert_eq!(read_js_u64(&api, env, value), Some(7));
+        }
+    }
 }

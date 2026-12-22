@@ -1,6 +1,7 @@
 // MCP stdio protocol hardening tests:
 // - queued notifications/cancelled aborts queued writes before disk mutation (initialize never cancelled)
 // - duplicate active request ID rejected (-32600) without clobbering original cancellation ownership
+// - initialize and tools/call notifications are fire-and-forget (no reply, no tool side effect); `id: null` is a request
 // - batch member admission limit (>64 write members rejected boundedly with 0 disk writes; >64 notifications get 0 replies)
 // - expected rejections return structured not_applied envelopes and record 0 incidents
 // - tools/list destructiveHint accuracy for mutating vs read-only tools
@@ -106,6 +107,38 @@ describe("MCP cancellation, admission control, duplicate IDs, tool annotations, 
         expect(byName.get(mut)?.annotations?.readOnlyHint, mut).toBe(false);
         expect(byName.get(mut)?.annotations?.destructiveHint, mut).toBe(true);
       }
+    } finally {
+      await h.close();
+    }
+  });
+
+  it("treats initialize and tools/call notifications as fire-and-forget: zero replies and zero side effects", async () => {
+    const h = new RawMcpHarness(dir, { ENPIN_DIAGNOSTICS_DIR: diagDir });
+    try {
+      h.sendRaw({ jsonrpc: "2.0", method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "codex" } } });
+      h.sendRaw({
+        jsonrpc: "2.0",
+        method: "tools/call",
+        params: { name: "write", arguments: { path: "notif-must-not-exist.txt", content: "nope\n" } },
+      });
+      h.sendRaw({ jsonrpc: "2.0", method: "notifications/initialized" });
+      // A request with `id: null` is NOT a notification: it executes and is answered with `id: null`.
+      h.sendRaw({
+        jsonrpc: "2.0",
+        id: null,
+        method: "tools/call",
+        params: { name: "write", arguments: { path: "null-id-write.txt", content: "allowed\n" } },
+      });
+      h.sendRaw({ jsonrpc: "2.0", id: 1, method: "ping" });
+      const pong = await h.waitForId(1);
+      expect(pong.result).toEqual({});
+
+      // Only the ping and the `id: null` write were answered; the three notifications produced nothing.
+      expect(h.messages.filter((m) => m.id === undefined)).toHaveLength(0);
+      expect(h.messages.filter((m) => m.id === null)).toHaveLength(1);
+      expect(h.messages).toHaveLength(2);
+      expect(existsSync(path.join(dir, "notif-must-not-exist.txt"))).toBe(false);
+      expect(readFileSync(path.join(dir, "null-id-write.txt"), "utf8")).toBe("allowed\n");
     } finally {
       await h.close();
     }

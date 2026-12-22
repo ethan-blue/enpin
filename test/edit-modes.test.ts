@@ -12,7 +12,7 @@ import { clearClassifyCache } from "../src/encoding/classify";
 import { clearEncodingNotes } from "../src/notify";
 import { clearJournal, undoWrite } from "../src/journal";
 import { clearReadBaselines, createReadScope } from "../src/operations";
-import { formatHashlines, lineHash, planHashlineEdits, type HashlineOp } from "../src/edit/hashline";
+import { formatHashlines, formatUpdatedHashlines, lineHash, planHashlineEdits, type HashlineOp } from "../src/edit/hashline";
 import { parseMultiFilePatch, parseSearchReplaceBlocks, planPatchEdits } from "../src/edit/patch";
 import { planEdits, planWholeFile } from "../src/edit/plan";
 import { executeApplyPatch } from "../src/edit/apply-patch";
@@ -119,6 +119,60 @@ describe("Mode 1: Hashline content-addressed editing", () => {
         { op: "insert_before", anchor: `2:${lineHash("b")}`, content: "y" },
       ]),
     ).toThrow(/OVERLAPPING_EDITS/);
+  });
+
+  it("allows deleting an unterminated final line together with a boundary insert without a false OVERLAPPING_EDITS", () => {
+    const h = lineHash;
+    const ops: HashlineOp[] = [
+      { op: "insert_after", anchor: `2:${h("b")}`, content: "x" },
+      { op: "delete", start: `3:${h("c")}` },
+    ];
+    // Terminated file already worked; the widened delete only used to collide with the insert once the EOL was gone.
+    expect(planHashlineEdits("a\nb\nc\n", ops).after).toBe("a\nb\nx\n");
+    for (const src of ["a\nb\nc", "a\nb\nc"]) {
+      const plan = planHashlineEdits(src, ops);
+      expect(plan.after).toBe("a\nb\nx");
+      expect(formatUpdatedHashlines(plan)).toMatchObject({ lines: [`3:${h("x")}|x`], lineDelta: 0, omitted: 0 });
+      // Order independence: the same pair in the reverse order yields the same bytes.
+      expect(planHashlineEdits(src, [...ops].reverse()).after).toBe("a\nb\nx");
+      // insert_before(k) shares the same boundary slot and is re-anchored identically.
+      expect(
+        planHashlineEdits(src, [{ op: "insert_before", anchor: `3:${h("c")}`, content: "x" }, { op: "delete", start: `3:${h("c")}` }]).after,
+      ).toBe("a\nb\nx");
+    }
+    expect(planHashlineEdits("a\r\nb\r\nc", ops).after).toBe("a\r\nb\r\nx");
+    // insert_after on the deleted last line itself keeps the existing separator behaviour.
+    expect(planHashlineEdits("a\nb\nc", [{ op: "delete", start: `3:${h("c")}` }, { op: "insert_after", anchor: `3:${h("c")}`, content: "x" }]).after).toBe("a\nb\nx");
+    // Genuine overlaps on an unterminated file are still rejected.
+    expect(() =>
+      planHashlineEdits("a\nb\nc", [
+        { op: "insert_before", anchor: `3:${h("c")}`, content: "x" },
+        { op: "insert_after", anchor: `2:${h("b")}`, content: "y" },
+      ]),
+    ).toThrow(/OVERLAPPING_EDITS/);
+  });
+
+  it("keeps timestamp-like content intact and absorbs only verified echoed read prefixes", () => {
+    const src = "a\nb\n";
+    const [ha, hb] = [lineHash("a"), lineHash("b")];
+    // `HH:MM|text` data is not an echoed `<line>:<hash>|` prefix: the tag neither hashes to the text nor matches the real source line.
+    expect(planHashlineEdits(src, [{ op: "insert_after", anchor: `1:${ha}`, content: "12:30|lunch" }]).after).toBe("a\n12:30|lunch\nb\n");
+    expect(planHashlineEdits(src, [{ op: "insert_before", anchor: `2:${hb}`, content: "12:30|lunch\n13:00|walk" }]).after).toBe("a\n12:30|lunch\n13:00|walk\nb\n");
+    expect(planHashlineEdits(src, [{ op: "replace", start: `1:${ha}`, content: "12:30|lunch" }]).after).toBe("12:30|lunch\nb\n");
+    // A line number that coincides with the target range still needs the real source tag or a self-hashing body.
+    const schedule = Array.from({ length: 13 }, (_, i) => `row ${i + 1}`).join("\n") + "\n";
+    expect(planHashlineEdits(schedule, [{ op: "replace", start: `12:${lineHash("row 12")}`, content: "12:30|lunch" }]).after).toContain("12:30|lunch\nrow 13\n");
+    // True echoes keep being absorbed: the real read-view tag of the targeted line with an edited body (OMP dialect).
+    expect(planHashlineEdits(src, [{ op: "replace", start: `2:${hb}`, content: `L2#${hb}|b edited` }]).after).toBe("a\nb edited\n");
+    // A verbatim echoed line (tag hashes to its own body) is absorbed for inserts regardless of the anchor.
+    expect(planHashlineEdits(src, [{ op: "insert_after", anchor: `2:${hb}`, content: `1:${ha}|a` }]).after).toBe("a\nb\na\n");
+    // A prefix borrowed from the real neighbouring line for an insert is absorbed; a stale or foreign one is kept.
+    expect(planHashlineEdits(src, [{ op: "insert_before", anchor: `2:${hb}`, content: `2:${hb}|inserted` }]).after).toBe("a\ninserted\nb\n");
+    const big = Array.from({ length: 40 }, (_, i) => `l${i}`).join("\n") + "\n";
+    expect(planHashlineEdits(big, [{ op: "insert_after", anchor: `2:${lineHash("l1")}`, content: `37:${lineHash("l36")}|far away` }]).after).toContain("\nl1\n37:");
+    // Files that already store read-view output keep their prefixes.
+    const annotated = `1:${ha}|a\n2:${hb}|b\n`;
+    expect(planHashlineEdits(annotated, [{ op: "replace", start: `1:${lineHash(`1:${ha}|a`)}`, content: `1:${ha}|a` }]).after).toBe(annotated);
   });
 
   it("property: permutation invariance across 100 shuffled non-overlapping Hashline batches", () => {

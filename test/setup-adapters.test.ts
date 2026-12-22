@@ -570,3 +570,150 @@ it("upgrades the exact v0.3.1 managed rules block to the current compact block v
   // Compact budget guard: the whole managed block stays near 200 o200k_base tokens (measured 196 tokens / 665 chars).
   expect(HOST_RULES_BLOCK.length).toBeLessThanOrEqual(850);
 });
+
+it("refuses non-UTF-8 host rule files without touching a byte, in setup, doctor --fix, and inspection", () => {
+  const claudeDir = path.join(fakeHome, ".claude");
+  const codexDir = path.join(fakeHome, ".codex");
+  mkdirSync(claudeDir, { recursive: true });
+  mkdirSync(codexDir, { recursive: true });
+  // "# 项目规则\n" encoded as GBK: invalid UTF-8, so a text round-trip would rewrite it with U+FFFD.
+  const gbk = Buffer.concat([Buffer.from("# "), Buffer.from([0xc4, 0xe3, 0xba, 0xc3, 0xb9, 0xe6, 0xd4, 0xf2]), Buffer.from("\n")]);
+  const claudeMd = path.join(claudeDir, "CLAUDE.md");
+  const agentsMd = path.join(codexDir, "AGENTS.md");
+  writeFileSync(claudeMd, gbk);
+  writeFileSync(agentsMd, gbk);
+  const opts = { homeDir: fakeHome, stateDir, mcpEntryPath: MCP_ENTRY, skipSmokeTest: true };
+
+  const inspected = inspectHostRules({ homeDir: fakeHome, skipCliProbe: true });
+  for (const client of ["claude", "codex"]) {
+    expect(inspected.find((r) => r.client === client)).toMatchObject({ status: "malformed", detail: expect.stringContaining("not valid UTF-8") });
+  }
+
+  const setup = runSetup({ clients: ["claude", "codex"], ...opts });
+  expect(setup.ok).toBe(false);
+  expect(setup.ruleResults.map((r) => [r.client, r.action])).toEqual([["claude", "failed"], ["codex", "failed"]]);
+  for (const r of setup.ruleResults) expect(r.detail).toContain("not valid UTF-8");
+  expect(readFileSync(claudeMd).equals(gbk)).toBe(true);
+  expect(readFileSync(agentsMd).equals(gbk)).toBe(true);
+
+  // doctor --fix takes the same legacy-upgrade path and must also leave the bytes alone.
+  const repaired = repairDegradedRegistrations(opts);
+  expect(repaired.filter((r) => r.action === "failed").map((r) => r.id).sort()).toEqual(["claude", "codex"]);
+  expect(readFileSync(claudeMd).equals(gbk)).toBe(true);
+  expect(readFileSync(agentsMd).equals(gbk)).toBe(true);
+
+  // Uninstall has nothing to remove and still refuses rather than rewriting the file.
+  const uninstall = runSetup({ clients: ["claude"], ...opts, uninstall: true });
+  expect(uninstall.ruleResults[0].action).toBe("failed");
+  expect(readFileSync(claudeMd).equals(gbk)).toBe(true);
+});
+
+it("rolls back host rule files and Codex TOML to the exact pre-setup bytes, including non-UTF-8 originals", () => {
+  const claudeMd = path.join(fakeHome, ".claude", "CLAUDE.md");
+  const codexToml = path.join(fakeHome, ".codex", "config.toml");
+  mkdirSync(path.dirname(claudeMd), { recursive: true });
+  mkdirSync(path.dirname(codexToml), { recursive: true });
+  // Same digest the adapters record for the post-setup file text (sha256Text).
+  const sha256 = (data: string | Buffer) => createHash("sha256").update(data).digest("hex");
+
+  // 1. Real setup -> rollback round trip is byte-exact for BOM + CRLF + non-ASCII UTF-8 rule files and TOML.
+  const utf8Rules = Buffer.from("\uFEFF# 项目规则\r\nKeep.\r\n", "utf8");
+  const utf8Toml = Buffer.from('# 注释\r\nmodel = "x"\r\n', "utf8");
+  writeFileSync(claudeMd, utf8Rules);
+  writeFileSync(codexToml, utf8Toml);
+  const opts = { clients: ["claude", "codex"] as const, homeDir: fakeHome, stateDir, mcpEntryPath: MCP_ENTRY, skipSmokeTest: true };
+  expect(runSetup(opts).ok).toBe(true);
+  expect(readFileSync(claudeMd).equals(utf8Rules)).toBe(false);
+  const rb = runSetup({ ...opts, rollback: true });
+  expect(rb.ok).toBe(true);
+  expect(rb.results[0].action).toBe("rolled_back");
+  expect(rb.ruleResults[0].action).toBe("rolled_back");
+  expect(readFileSync(claudeMd).equals(utf8Rules)).toBe(true);
+  expect(readFileSync(codexToml).equals(utf8Toml)).toBe(true);
+
+  // 2. An earlier release decoded a GBK file as text (U+FFFD) and appended its block, but recorded the true
+  //    original bytes. Rollback must write those bytes verbatim instead of a lossy UTF-8 text round-trip.
+  const gbkName = Buffer.from([0xc4, 0xe3, 0xba, 0xc3]);
+  const gbkRules = Buffer.concat([Buffer.from("# "), gbkName, Buffer.from("\n")]);
+  const gbkToml = Buffer.concat([Buffer.from("# "), gbkName, Buffer.from('\n[mcp_servers]\nother.command = "x"\n')]);
+  const corruptedRules = Buffer.from(gbkRules.toString("utf8") + HOST_RULES_BLOCK + "\n", "utf8");
+  const corruptedToml = Buffer.from(gbkToml.toString("utf8") + '\n[mcp_servers.enpin]\ncommand = "node"\nargs = []\n', "utf8");
+  writeFileSync(claudeMd, corruptedRules);
+  writeFileSync(codexToml, corruptedToml);
+  const legacyState = path.join(fakeHome, "legacy-state");
+  mkdirSync(legacyState, { recursive: true });
+  const norm = process.platform === "win32" ? path.resolve(claudeMd).toLowerCase() : path.resolve(claudeMd);
+  const rulesKey = createHash("sha256").update(norm, "utf8").digest("hex").slice(0, 16);
+  writeFileSync(path.join(legacyState, `rules-${rulesKey}.json`), JSON.stringify({
+    kind: "rules", path: claudeMd, savedAt: "2026-01-01T00:00:00.000Z", existedBefore: true,
+    rawBeforeBase64: gbkRules.toString("base64"), postFileSha256: sha256(corruptedRules.toString("utf8")),
+  }));
+  writeFileSync(path.join(legacyState, "codex.json"), JSON.stringify({
+    id: "codex", kind: "toml", savedAt: "2026-01-01T00:00:00.000Z", existedBefore: true,
+    rawBeforeBase64: gbkToml.toString("base64"), postFileSha256: sha256(corruptedToml.toString("utf8")),
+  }));
+  const legacy = runSetup({ ...opts, stateDir: legacyState, rollback: true });
+  expect(legacy.ok).toBe(true);
+  expect(legacy.results.map((r) => [r.id, r.action])).toEqual([["claude", "skipped"], ["codex", "rolled_back"]]);
+  expect(legacy.ruleResults[0]).toMatchObject({ client: "claude", action: "rolled_back" });
+  expect(readFileSync(claudeMd).equals(gbkRules)).toBe(true);
+  expect(readFileSync(codexToml).equals(gbkToml)).toBe(true);
+  expect(readFileSync(claudeMd).includes(Buffer.from([0xef, 0xbf, 0xbd]))).toBe(false);
+});
+
+it("detects dotted-key enpin registrations inside [mcp_servers] as unsupported instead of appending a duplicate table", () => {
+  const codexDir = path.join(fakeHome, ".codex");
+  mkdirSync(codexDir, { recursive: true });
+  const codexToml = path.join(codexDir, "config.toml");
+  const opts = { clients: ["codex"] as const, homeDir: fakeHome, stateDir, mcpEntryPath: MCP_ENTRY, skipSmokeTest: true };
+  const dotted = [
+    '[mcp_servers]\nenpin.command = "node"\n',
+    '[mcp_servers]\n"enpin".command = "node"\n',
+    '[mcp_servers]\nenpin . command = "node"\n',
+    '[mcp_servers]\npi-charset.command = "node"\n',
+    '[mcp_servers]\n"pi-charset".command = "node"\n',
+    '[mcp_servers]\nenpin.env = { FOO = "1" }\n',
+  ];
+  for (const raw of dotted) {
+    writeFileSync(codexToml, raw);
+    const inspected = inspectClients({ homeDir: fakeHome, skipCliProbe: true }).find((c) => c.id === "codex")!;
+    expect(inspected.status, raw).toBe("degraded");
+    expect(inspected.detail, raw).toMatch(/dotted-key|inline-table/);
+    expect(inspected.detail, raw).toContain("line 2");
+    const res = runSetup(opts);
+    expect(res.ok, raw).toBe(false);
+    expect(res.results[0].action, raw).toBe("failed");
+    expect(res.results[0].detail, raw).toContain("enpin.command");
+    // Non-destructive: the exact input is left on disk and no second [mcp_servers.enpin] table is appended.
+    expect(readFileSync(codexToml, "utf8"), raw).toBe(raw);
+    expect(runSetup({ ...opts, rollback: true }).results[0].action, raw).toBe("skipped");
+  }
+
+  // A real [mcp_servers] root section that only hosts third-party servers keeps working and is extended in place.
+  writeFileSync(codexToml, '[mcp_servers]\n# enpin.command in a comment is not a registration\nother.command = "x"\nenpin_extra = "keep"\n');
+  expect(inspectClients({ homeDir: fakeHome, skipCliProbe: true }).find((c) => c.id === "codex")!.status).toBe("unregistered");
+  const ok = runSetup(opts);
+  expect(ok.ok).toBe(true);
+  expect(ok.results[0].action).toBe("registered");
+  const after = readFileSync(codexToml, "utf8");
+  expect(after).toContain('[mcp_servers.enpin]');
+  expect(after.match(/\[mcp_servers\.enpin\]/g)).toHaveLength(1);
+  expect(after).toContain('other.command = "x"');
+  expect(after).toContain('enpin_extra = "keep"');
+  expect(after).toContain("# enpin.command in a comment is not a registration");
+});
+
+it("parses Pi settings.json as JSONC (// comments and BOM) instead of reporting it invalid", () => {
+  const dir = path.join(fakeHome, ".pi", "agent");
+  mkdirSync(dir, { recursive: true });
+  const settings = path.join(dir, "settings.json");
+  const inspect = () => inspectClients({ homeDir: fakeHome, skipCliProbe: true }).find((c) => c.id === "pi")!;
+  writeFileSync(settings, '{\n  // Pi itself strips // comments from settings.json\n  "packages": ["npm:enpin"] /* trailing */\n}\n');
+  expect(inspect()).toMatchObject({ status: "registered", detail: "enpin referenced in Pi settings" });
+  writeFileSync(settings, '\uFEFF{ "packages": ["npm:pi-charset"] }\n');
+  expect(inspect()).toMatchObject({ status: "degraded", detail: expect.stringContaining("pi-charset") });
+  // Still fail closed on genuinely broken JSON.
+  writeFileSync(settings, '{ "packages": [');
+  expect(inspect().status).toBe("degraded");
+  expect(inspect().detail).toMatch(/Invalid Pi settings\.json/);
+});

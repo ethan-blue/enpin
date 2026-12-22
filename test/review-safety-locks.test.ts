@@ -2,17 +2,87 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import * as os from "node:os";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
+import { Worker } from "node:worker_threads";
 import iconv from "iconv-lite";
+import { normalizePathKey } from "../src/path-key";
 import {
   canonicalLockKey,
+  crossProcessLockRootForTag,
+  getCrossProcessLockRoot,
   lockDirPathForKey,
+  lockUserTag,
   withCooperativeFileLocks,
 } from "../src/file-lock";
 
 const MCP_BIN = path.resolve(process.cwd(), "tools", "enpin-mcp.mjs");
+const sha256 = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
+
+// Windows named kernel mutex used by src/file-lock.ts; a worker thread owns it and exits without ReleaseMutex
+// so the kernel reports WAIT_ABANDONED to the next waiter, exactly as after a crashed writer.
+const koffiEntry = process.platform === "win32" ? path.join(process.cwd(), "node_modules", "koffi", "index.cjs") : "";
+const mutexNameFor = (root: string, key: string) =>
+  `Local\\pi-charset-lock-v2-${sha256(normalizePathKey(root)).slice(0, 16)}-${sha256(key).slice(0, 32)}`;
+
+function abandonKernelMutex(name: string): Promise<boolean> {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(
+      `
+      const { workerData } = require("node:worker_threads");
+      const kernel = require(workerData.koffi).load("kernel32.dll");
+      const h = kernel.func("intptr_t __stdcall CreateMutexW(void *, int, str16)")(null, 0, workerData.name);
+      const wait = kernel.func("uint32_t __stdcall WaitForSingleObject(intptr_t, uint32_t)")(h, 0xffffffff);
+      // Terminate the owning thread without ReleaseMutex: the kernel marks the mutex abandoned.
+      process.exit(wait === 0 ? 0 : 3);
+      `,
+      { eval: true, workerData: { koffi: koffiEntry, name } },
+    );
+    worker.on("error", reject);
+    worker.on("exit", (code) => resolve(code === 0));
+  });
+}
+
+function liveKernelMutexWriter(name: string, claim: string, holdMs: number): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(
+      `
+      const { workerData } = require("node:worker_threads");
+      const fs = require("node:fs");
+      const kernel = require(workerData.koffi).load("kernel32.dll");
+      const h = kernel.func("intptr_t __stdcall CreateMutexW(void *, int, str16)")(null, 0, workerData.name);
+      if (kernel.func("uint32_t __stdcall WaitForSingleObject(intptr_t, uint32_t)")(h, 0xffffffff) !== 0) process.exit(2);
+      fs.writeFileSync(workerData.claim, JSON.stringify({ pid: 999999, token: "live-writer", createdAt: 1, mutex: true }));
+      setTimeout(() => {
+        fs.unlinkSync(workerData.claim);
+        kernel.func("int __stdcall ReleaseMutex(intptr_t)")(h);
+        kernel.func("int __stdcall CloseHandle(intptr_t)")(h);
+        process.exit(0);
+      }, workerData.holdMs);
+      `,
+      { eval: true, workerData: { koffi: koffiEntry, name, claim, holdMs } },
+    );
+    worker.on("error", reject);
+    // Exit code 0 follows the claim unlink and ReleaseMutex, so the waiter is released by then.
+    worker.on("exit", (code) => (code === 0 ? resolve() : reject(new Error(`writer worker exited ${code}`))));
+  });
+}
+
+// Keeps the named mutex object alive while the owning thread dies, so WAIT_ABANDONED stays observable.
+function pinKernelMutex(name: string): () => void {
+  const kernel = createRequire(import.meta.url)("koffi").load("kernel32.dll");
+  const h = kernel.func("intptr_t __stdcall CreateMutexW(void *, int, str16)")(null, 0, name);
+  if (!h) throw new Error("CreateMutexW failed");
+  return () => kernel.func("int __stdcall CloseHandle(intptr_t)")(h);
+}
+
+const winMutexReady = (() => {
+  if (process.platform !== "win32") return false;
+  try { pinKernelMutex(`Local\\pi-charset-lock-probe-${process.pid}`)(); return true; } catch { return false; }
+})();
 
 function runMcpCall(
   cwd: string,
@@ -203,4 +273,96 @@ describe("Cross-process cooperative file locks & 2-OS-process concurrency", () =
       else process.env.ENPIN_LOCK_DIR = prevLockDir;
     }
   });
+
+  it("hashes the same lock root as Rust os_user_tag(), including the uid:<uid> fallback without a passwd entry", () => {
+    const prevLockDir = process.env.ENPIN_LOCK_DIR;
+    const prevLegacyDir = process.env.PI_CHARSET_LOCK_DIR;
+    delete process.env.ENPIN_LOCK_DIR;
+    delete process.env.PI_CHARSET_LOCK_DIR;
+    try {
+      expect(lockUserTag(() => ({ username: "alice", uid: 1000 }))).toBe("alice:1000");
+      expect(lockUserTag(() => ({ username: "alice", uid: -1 }))).toBe("alice:-1");
+      // os.userInfo() throws when getpwuid_r finds no entry (e.g. Docker `--user 1000:1000` without /etc/passwd).
+      const noPasswdEntry = () => {
+        throw Object.assign(new Error("ENOENT: no such file or directory, uv_os_get_passwd"), { code: "ENOENT" });
+      };
+      expect(lockUserTag(noPasswdEntry)).toBe(process.platform === "win32" ? `${process.env.USERNAME || "user"}:-1` : `uid:${process.getuid!()}`);
+      // The Rust unit test in lock.rs asserts these identical digests for the same tags.
+      expect(crossProcessLockRootForTag("alice:1000")).toBe(path.join(tmpdir(), "pi-charset-locks-d0439b5e0bc6fa70"));
+      expect(crossProcessLockRootForTag("uid:1000")).toBe(path.join(tmpdir(), "pi-charset-locks-abeaaca75e2bf8bc"));
+      expect(crossProcessLockRootForTag("runner:-1")).toBe(path.join(tmpdir(), "pi-charset-locks-f63184f45cba5fc8"));
+      expect(getCrossProcessLockRoot()).toBe(crossProcessLockRootForTag(lockUserTag(() => os.userInfo())));
+    } finally {
+      if (prevLockDir !== undefined) process.env.ENPIN_LOCK_DIR = prevLockDir;
+      if (prevLegacyDir !== undefined) process.env.PI_CHARSET_LOCK_DIR = prevLegacyDir;
+    }
+  });
+
+  it.skipIf(process.platform !== "win32" || !winMutexReady)(
+    "recovers an abandoned mutex:true claim from a crashed writer instead of timing out, and never steals other claims",
+    async () => {
+      process.env.ENPIN_LOCK_DIR = lockRoot;
+      const root = path.resolve(lockRoot);
+      const target = path.join(dir, "crashed.c");
+      writeFileSync(target, "x\n");
+      const key = await canonicalLockKey(target);
+      const claim = lockDirPathForKey(key);
+      mkdirSync(lockRoot, { recursive: true });
+      const unpin = pinKernelMutex(mutexNameFor(root, key));
+      const writeClaim = (record: Record<string, unknown>) => writeFileSync(claim, JSON.stringify(record));
+      try {
+        // 1. WAIT_ABANDONED + "mutex":true written by another pid: removed once, then the claim is acquired promptly.
+        writeClaim({ pid: 999999, token: "crashed", createdAt: 1, mutex: true });
+        expect(await abandonKernelMutex(mutexNameFor(root, key))).toBe(true);
+        const started = Date.now();
+        expect(await withCooperativeFileLocks([target], async () => "recovered", { timeoutMs: 8_000 })).toBe("recovered");
+        expect(Date.now() - started).toBeLessThan(4_000);
+        expect(existsSync(claim)).toBe(false);
+
+        // 2. Normal WAIT_OBJECT_0 acquisition never removes a live "mutex":true claim: wait, then LOCK_BUSY.
+        writeClaim({ pid: 999999, token: "live", createdAt: 1, mutex: true });
+        await expect(withCooperativeFileLocks([target], async () => "never", { timeoutMs: 150 }))
+          .rejects.toMatchObject({ fault: { code: "LOCK_BUSY", outcome: "not_applied" } });
+        expect(JSON.parse(readFileSync(claim, "utf8")).token).toBe("live");
+        unlinkSync(claim);
+
+        // 3. WAIT_ABANDONED never removes legacy, own-pid, hard-linked, or malformed claims.
+        const survivors: Array<() => void> = [
+          () => writeClaim({ pid: 999999, token: "legacy", createdAt: 1 }),
+          () => writeClaim({ pid: process.pid, token: "own", createdAt: 1, mutex: true }),
+          () => writeFileSync(claim, "{not json"),
+          () => writeClaim({ pid: "999999", token: "string-pid", createdAt: 1, mutex: true }),
+          () => {
+            writeClaim({ pid: 999999, token: "hardlinked", createdAt: 1, mutex: true });
+            linkSync(claim, path.join(dir, "hardlink.lock"));
+          },
+        ];
+        for (const arrange of survivors) {
+          arrange();
+          const before = readFileSync(claim);
+          expect(await abandonKernelMutex(mutexNameFor(root, key))).toBe(true);
+          await expect(withCooperativeFileLocks([target], async () => "never", { timeoutMs: 150 }))
+            .rejects.toMatchObject({ fault: { code: "LOCK_BUSY", outcome: "not_applied" } });
+          expect(readFileSync(claim)).toEqual(before);
+          rmSync(path.join(dir, "hardlink.lock"), { force: true });
+          unlinkSync(claim);
+        }
+
+        // 4. A live writer holding the mutex is never stolen; the waiter proceeds only after that writer releases.
+        const released = liveKernelMutexWriter(mutexNameFor(root, key), claim, 500);
+        await new Promise<void>((resolve) => {
+          const poll = () => (existsSync(claim) ? resolve() : setTimeout(poll, 10));
+          poll();
+        });
+        const waitedAt = Date.now();
+        expect(await withCooperativeFileLocks([target], async () => "after-live-writer", { timeoutMs: 8_000 })).toBe("after-live-writer");
+        await released;
+        expect(Date.now() - waitedAt).toBeGreaterThanOrEqual(300);
+        expect(existsSync(claim)).toBe(false);
+      } finally {
+        unpin();
+        delete process.env.ENPIN_LOCK_DIR;
+      }
+    },
+  );
 });

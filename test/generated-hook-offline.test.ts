@@ -99,6 +99,44 @@ describe("owned offline pre-commit hook", () => {
     expect(readFileSync(hook, "utf8")).toContain('exec node "$enpin_cli" check --staged');
   });
 
+  it("installs into the directory Git expands core.hooksPath=~ to, even when HOME and USERPROFILE differ", { timeout: 30_000 }, () => {
+    // Git expands `~` from HOME (on Windows too) while os.homedir() prefers USERPROFILE, and a literal `~`
+    // directory is never run; only Git's own expansion (git config --type=path) yields the directory `git hook run` uses.
+    const gitHome = path.join(fixture, "git-home");
+    const otherHome = path.join(fixture, "other-home");
+    mkdirSync(gitHome);
+    mkdirSync(otherHome);
+    env = { ...env, HOME: gitHome, USERPROFILE: otherHome };
+    git("config", "core.hooksPath", "~/hooks");
+
+    expect(install().status).toBe(0);
+    const effective = path.join(gitHome, "hooks", "pre-commit");
+    expect(existsSync(effective)).toBe(true);
+    expect(existsSync(path.join(otherHome, "hooks", "pre-commit"))).toBe(false);
+    expect(existsSync(path.join(gitRoot, "~", "hooks", "pre-commit"))).toBe(false);
+
+    // doctor reports the effective directory together with the configured value.
+    const diag = run(process.execPath, CLI, "doctor", "--json");
+    expect(diag.status, diag.stderr).toBe(0);
+    expect(JSON.parse(diag.stdout).gitHook).toMatchObject({
+      hooksDir: path.join(gitHome, "hooks"), customHooksPath: "~/hooks", preCommitState: "enforced_managed",
+    });
+
+    // Prove Git executes from that same directory: a stand-in hook placed there runs on `git hook run`.
+    const marker = path.join(fixture, "hook-ran");
+    writeFileSync(effective, "#!/bin/sh\ntouch '" + marker.replace(/'/g, "'\\''") + "'\n");
+    const executed = run("git", "hook", "run", "pre-commit");
+    expect(executed.status, executed.stderr).toBe(0);
+    expect(existsSync(marker)).toBe(true);
+
+    // A bare `~` expands to the home directory itself.
+    git("config", "core.hooksPath", "~");
+    const bare = install(CLI, "--force");
+    expect(bare.status, bare.stderr + bare.stdout).toBe(0);
+    expect(existsSync(path.join(gitHome, "pre-commit"))).toBe(true);
+    expect(bare.stdout).toContain("Installed pre-commit encoding gate at " + gitHome);
+  });
+
   it("protects incomplete, tampered, or mixed-brand legacy pi-charset hooks in both install-hook and doctor", { timeout: 20_000 }, () => {
     mkdirSync(path.dirname(hook));
     const opts = " " + strictFlags.join(" ");

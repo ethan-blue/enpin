@@ -3,6 +3,7 @@
 // as the Pi extension and `enpin-mcp` (zero classifier drift across Pi, MCP, and CLI).
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -99,11 +100,13 @@ function gitStagedBlobs(cwd) {
     const header = parts[i++];
     if (!header || !header.startsWith(":")) continue;
     const fields = header.slice(1).split(" ");
+    const newMode = fields[1];
     const newOid = fields[3];
     const status = fields[4] || "";
     const firstPath = parts[i++];
     const relPath = (status.startsWith("R") || status.startsWith("C")) ? parts[i++] : firstPath;
-    if (!relPath || !newOid || /^0+$/.test(newOid)) continue;
+    // Gitlinks (160000) name commits and symlinks (120000) hold a target path; neither blob is text to check.
+    if (!relPath || !newOid || /^0+$/.test(newOid) || (newMode !== "100644" && newMode !== "100755")) continue;
     items.push({
       relPath,
       absPath: path.resolve(topLevel, relPath),
@@ -212,9 +215,23 @@ function stagedConfigLoader(topLevel, core, violations) {
         if (entry.stage !== "0") throw new Error("Policy is unmerged in the Git index");
         if (entry.mode !== "100644" && entry.mode !== "100755") throw new Error("Policy is not a regular staged file");
         const bytes = gitBuffer(topLevel, ["cat-file", "blob", entry.oid]);
-        const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+        // ignoreBOM:false (the default) strips a leading UTF-8 BOM so a BOM-prefixed policy parses like the worktree loader.
+        const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes);
         const found = core.parseConfigText(text, configPath);
-        parsed.set(relPath, { found: { ...found, configDir: path.dirname(configPath), configPath } });
+        if (found.warnings.length) {
+          // A policy that was not honored exactly as written must not judge files against silently substituted defaults.
+          for (const message of found.warnings) {
+            violations.push({
+              file: relPath,
+              code: "INVALID_CONFIG",
+              unchecked: true,
+              message: `Cannot use staged policy: ${message}`,
+            });
+          }
+          parsed.set(relPath, { found: null });
+        } else {
+          parsed.set(relPath, { found: { ...found, configDir: path.dirname(configPath), configPath } });
+        }
       } catch (e) {
         parsed.set(relPath, { found: null });
         violations.push({
@@ -242,6 +259,22 @@ function stagedConfigLoader(topLevel, core, violations) {
   };
 }
 
+/**
+ * Expand core.hooksPath exactly as Git does before running hooks: `git config --type=path` applies Git's own
+ * `~`/`~user` expansion (HOME-based on Windows, unlike os.homedir()), so the hook lands in the directory Git
+ * actually executes. Git older than 2.18 lacks --type=path and falls back to expanding a leading `~/` manually.
+ */
+function expandHooksPath(topLevel, raw) {
+  try {
+    return gitText(topLevel, ["config", "--type=path", "--get", "core.hooksPath"]).trim() || raw;
+  } catch (e) {
+    if (e?.status === 1) return raw; // unset between the two reads
+  }
+  if (raw === "~") return os.homedir();
+  if (raw.startsWith("~/") || raw.startsWith("~\\")) return path.join(os.homedir(), raw.slice(2));
+  return raw;
+}
+
 function resolveEffectiveHooksDir(cwd) {
   const topLevel = gitTopLevel(cwd);
   let customHooksPath = null;
@@ -250,11 +283,64 @@ function resolveEffectiveHooksDir(cwd) {
     if (raw) customHooksPath = raw;
   } catch { /* unset */ }
   if (customHooksPath) {
-    const resolved = path.isAbsolute(customHooksPath) ? customHooksPath : path.resolve(topLevel, customHooksPath);
+    const expanded = expandHooksPath(topLevel, customHooksPath);
+    // path.resolve keeps native separators for both relative values and absolute paths Git expanded from `~`.
+    const resolved = path.resolve(topLevel, expanded);
     return { hooksDir: resolved, topLevel, customHooksPath };
   }
   const commonDir = gitText(cwd, ["rev-parse", "--git-common-dir"]).trim();
   return { hooksDir: path.resolve(cwd, commonDir, "hooks"), topLevel, customHooksPath: null };
+}
+
+/**
+ * Worktree policy gate. findNearestConfig reports malformed JSON only as warnings (after substituting defaults) and
+ * returns null when validation throws, so files judged against it can silently pass. Report each untrustworthy policy
+ * once as INVALID_CONFIG (unchecked: true) and skip the files it governs, mirroring the staged path's broken-policy skip.
+ */
+function worktreePolicyGate(core, baseDir, violations) {
+  const reported = new Set();
+  const policyFiles = new Map();
+  // Nearest existing policy file at or above dir (null when none) tells a broken policy apart from genuine zero-config.
+  const policyFileAbove = (dir) => {
+    if (policyFiles.has(dir)) return policyFiles.get(dir);
+    const direct = [CONFIG_NAME, ".pi-charset.json"].map((name) => path.join(dir, name)).find((p) => fs.existsSync(p)) ?? null;
+    const parent = path.dirname(dir);
+    const found = direct ?? (parent === dir ? null : policyFileAbove(parent));
+    policyFiles.set(dir, found);
+    return found;
+  };
+  const report = (configPath, message) => {
+    const key = configPath + "\n" + message;
+    if (reported.has(key)) return;
+    reported.add(key);
+    violations.push({
+      file: path.relative(baseDir, configPath).replace(/\\/g, "/") || configPath,
+      code: "INVALID_CONFIG",
+      unchecked: true,
+      message: "Cannot use repository policy: " + message,
+    });
+  };
+  return async (dir) => {
+    const found = await core.findNearestConfig(dir);
+    if (found) {
+      const warnings = found.warnings ?? [];
+      for (const warning of warnings) report(found.configPath ?? dir, warning);
+      return { found: warnings.length ? null : found, ok: warnings.length === 0 };
+    }
+    const existing = policyFileAbove(dir);
+    if (!existing) return { found: null, ok: true };
+    if (!reported.has(existing)) {
+      reported.add(existing);
+      let message = "policy file exists but could not be loaded";
+      try {
+        core.parseConfigText(fs.readFileSync(existing, "utf8"), existing);
+      } catch (e) {
+        message = e?.message ?? String(e);
+      }
+      report(existing, message);
+    }
+    return { found: null, ok: false };
+  };
 }
 
 function requireVal(args, flag, i) {
@@ -353,16 +439,24 @@ async function runCheck(args, core) {
   }
 
   let checked = 0;
+  // Worktree mode judges the policy itself first: a policy that was not honored exactly as written is INVALID_CONFIG,
+  // and the files it governs are skipped instead of being checked against silently substituted defaults.
+  const resolveWorktreePolicy = staged ? null : worktreePolicyGate(core, baseDir, violations);
+  if (resolveWorktreePolicy && (targets.length === 0 || items.length === 0)) await resolveWorktreePolicy(baseDir);
   for (const item of items) {
     const abs = item.absPath;
-    if ([CONFIG_NAME, ".pi-charset.json"].includes(path.basename(abs))) {
+    const isPolicyFile = [CONFIG_NAME, ".pi-charset.json"].includes(path.basename(abs));
+    if (isPolicyFile && staged) {
       stagedConfig?.read(item.relPath);
       continue;
     }
 
     const indexed = stagedConfig?.nearest(item.relPath);
     if (indexed && !indexed.found) continue;
-    const found = staged ? indexed?.found : await core.findNearestConfig(path.dirname(abs));
+    const policy = staged ? { found: indexed?.found, ok: true } : await resolveWorktreePolicy(path.dirname(abs));
+    if (!policy.ok) continue;
+    const found = policy.found;
+    if (isPolicyFile) continue;
     const baseRule = found
       ? core.resolveFileRule(abs, found)
       : {
@@ -486,7 +580,7 @@ async function runCheck(args, core) {
   } else {
     console.error(`[enpin check] FAILED: ${violations.length} violation(s) across ${checked} file(s):`);
     for (const v of violations) {
-      console.error(`  [${v.code}] ${v.file}: ${v.detail}`);
+      console.error(`  [${v.code}] ${v.file}: ${v.detail ?? v.message ?? ""}`);
     }
   }
   process.exit(violations.length === 0 ? 0 : 1);

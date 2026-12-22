@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach } from "vitest";
-import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -11,6 +11,7 @@ import {
   parseConfigText,
   resolveFileRule,
   resolveOverrideEncoding,
+  stripJsonComments,
 } from "../src/config";
 
 let root: string;
@@ -145,5 +146,95 @@ describe("durability", () => {
       if (prev === undefined) delete process.env.ENPIN_DURABILITY;
       else process.env.ENPIN_DURABILITY = prev;
     }
+  });
+});
+
+describe("UTF-8 BOM policy files", () => {
+  const policy = JSON.stringify({ sourceEncoding: "GBK", newFileLineEnding: "CRLF" });
+
+  it("stripJsonComments drops exactly one leading BOM", () => {
+    expect(stripJsonComments("\uFEFF" + policy)).toBe(policy);
+    expect(stripJsonComments("\uFEFF// c\n" + policy)).toBe("\n" + policy);
+    // A second BOM is malformed content, not an encoding marker, and must survive for JSON.parse to reject.
+    expect(stripJsonComments("\uFEFF\uFEFF" + policy)).toBe("\uFEFF" + policy);
+    expect(stripJsonComments(policy)).toBe(policy);
+  });
+
+  it("parses identically with and without a BOM across parseConfigText, findNearestConfig and findNearestConfigSync", async () => {
+    const plain = parseConfigText(policy, root);
+    const bom = parseConfigText("\uFEFF" + policy, root);
+    expect(bom).toEqual(plain);
+    expect(bom.warnings).toEqual([]);
+    expect(bom.config.sourceEncoding).toBe("GBK");
+
+    writeFileSync(join(root, ".enpin.json"), Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(policy, "utf8")]));
+    expect(readFileSync(join(root, ".enpin.json"), "utf8").startsWith("\uFEFF")).toBe(true); // Node keeps the BOM when decoding
+    const viaSync = findNearestConfigSync(root);
+    const viaAsync = await findNearestConfig(root);
+    for (const found of [viaSync, viaAsync]) {
+      expect(found?.configPath).toBe(join(root, ".enpin.json"));
+      expect(found?.warnings).toEqual([]);
+      expect(found?.config.sourceEncoding).toBe("GBK");
+      expect(found?.config.newFileLineEnding).toBe("CRLF");
+    }
+    expect(resolveFileRule(join(root, "a.c"), viaAsync!)).toMatchObject({ sourceEncoding: "GBK", newFileLineEnding: "CRLF" });
+  });
+});
+
+describe("malformed overrides never disable the policy", () => {
+  it("a non-array overrides value is reported as a warning and ignored while the rest of the policy applies", async () => {
+    for (const bad of [{ "*.c": { encoding: "GBK" } }, "*.c", 42, true]) {
+      clearConfigCache();
+      const text = JSON.stringify({ sourceEncoding: "GBK", newFileLineEnding: "CRLF", overrides: bad });
+      const direct = parseConfigText(text, root);
+      expect(direct.config.sourceEncoding, JSON.stringify(bad)).toBe("GBK");
+      expect(direct.config.newFileLineEnding, JSON.stringify(bad)).toBe("CRLF");
+      expect(direct.config.overrides, JSON.stringify(bad)).toBeUndefined();
+      expect(direct.warnings.some((w) => w.includes("overrides")), JSON.stringify(bad)).toBe(true);
+
+      writeFileSync(join(root, ".enpin.json"), text);
+      // Previously validation threw inside overrides.map, findNearestConfig swallowed it, and the directory
+      // silently behaved as zero-config (policy dropped) for both the async and sync lookup paths.
+      const found = await findNearestConfig(root);
+      expect(found, JSON.stringify(bad)).not.toBeNull();
+      expect(found?.configPath, JSON.stringify(bad)).toBe(join(root, ".enpin.json"));
+      expect(found?.config.sourceEncoding, JSON.stringify(bad)).toBe("GBK");
+      expect(found?.warnings?.some((w) => w.includes("overrides")), JSON.stringify(bad)).toBe(true);
+      expect(findNearestConfigSync(root)?.config.sourceEncoding, JSON.stringify(bad)).toBe("GBK");
+      expect(resolveFileRule(join(root, "a.c"), found!).sourceEncoding, JSON.stringify(bad)).toBe("GBK");
+    }
+  });
+
+  it("null treats overrides as unset without a warning", () => {
+    const { config, warnings } = parseConfigText(JSON.stringify({ sourceEncoding: "GBK", overrides: null }), root);
+    expect(config.overrides).toBeUndefined();
+    expect(warnings).toEqual([]);
+  });
+
+  it("drops entries that are not objects with a non-empty string pattern instead of throwing", () => {
+    const { config, warnings } = parseConfigText(
+      JSON.stringify({ sourceEncoding: "GBK", overrides: [null, "*.c", { encoding: "GBK" }, "", { pattern: "docs/**", encoding: "UTF-8" }] }),
+      root,
+    );
+    expect(config.overrides).toEqual([expect.objectContaining({ pattern: "docs/**", encoding: "UTF-8" })]);
+    expect(warnings.filter((w) => w.includes("overrides["))).toHaveLength(4);
+  });
+
+  it("keeps encoding-less overrides effective (EOL, durability, force) and only warns when they set nothing", () => {
+    const eolOnly = parseConfigText(
+      JSON.stringify({ sourceEncoding: "GB18030", overrides: [{ pattern: "docs/**", newFileLineEnding: "LF" }] }),
+      root,
+    );
+    expect(eolOnly.warnings).toEqual([]);
+    expect(resolveFileRule(join(root, "docs", "a.md"), { ...eolOnly, configDir: root })).toMatchObject({
+      sourceEncoding: "GB18030", newFileLineEnding: "LF",
+    });
+
+    const forceOnly = parseConfigText(JSON.stringify({ sourceEncoding: "GBK", overrides: [{ pattern: "*.c", force: true }] }), root);
+    expect(forceOnly.warnings).toEqual([]);
+    expect(resolveFileRule(join(root, "a.c"), { ...forceOnly, configDir: root })).toMatchObject({ sourceEncoding: "GBK", force: true });
+
+    const inert = parseConfigText(JSON.stringify({ sourceEncoding: "GBK", overrides: [{ pattern: "*.c" }] }), root);
+    expect(inert.warnings.some((w) => w.includes('"*.c"') && w.includes("不生效"))).toBe(true);
   });
 });

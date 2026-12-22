@@ -849,8 +849,10 @@ export function findNearestConfigSync(startDir: string): FoundConfig | null {
   }
 }
 
-/** Strip // line comments and /* *\/ block comments from JSONC while preserving string literals. */
+/** Strip // line comments and /* *\/ block comments from JSONC while preserving string literals.
+ * Also drops a single leading UTF-8 BOM (Node keeps it when decoding; JSON.parse rejects it). */
 export function stripJsonComments(src: string, strict = false): string {
+  if (src.charCodeAt(0) === 0xfeff) src = src.slice(1);
   let out = "";
   let inStr = false;
   let quote = "";
@@ -996,26 +998,44 @@ function validateConfig(parsed: Record<string, unknown>, where: string): { confi
   merged.newFileLineEnding = normalizeNewFileLineEnding(parsed.newFileLineEnding, where, warnings);
   merged.durability = normalizeDurability(parsed.durability, where, warnings);
   merged.bashFileDump = checkBool("bashFileDump", parsed.bashFileDump, DEFAULTS.bashFileDump);
-  if (merged.overrides) {
-    merged.overrides = merged.overrides.map((r) => {
+  if (merged.overrides == null) {
+    // `null` is accepted like the Rust Option<Vec> and normalized to the declared optional type.
+    merged.overrides = undefined;
+  } else if (!Array.isArray(merged.overrides)) {
+    // A non-array `overrides` must not abort validation (callers fall back to zero-config on a throw); warn and ignore.
+    warnings.push(`${where}: overrides 必须是数组，收到 ${typeof merged.overrides}，已忽略`);
+    merged.overrides = undefined;
+  } else {
+    // Drop entries that are not objects with a non-empty string pattern; they could never match and may carry non-object values.
+    const usable = merged.overrides.filter((r, index) => {
+      const ok = Boolean(r) && typeof r === "object" && !Array.isArray(r) && typeof r.pattern === "string" && r.pattern !== "";
+      if (!ok) warnings.push(`${where}: overrides[${index}] 必须是带非空 pattern 字符串的对象，已忽略`);
+      return ok;
+    });
+    merged.overrides = usable.map((r) => {
       const rule: OverrideRule = { ...r };
       // Normalize before the missing-encoding bail-out so a kept rule never carries a raw tier label.
       rule.durability = normalizeDurability(r.durability, `${where}: override "${r.pattern}"`, warnings);
       const label = r.encoding;
       if (!label) {
-        warnings.push(`${where}: override "${r.pattern}" 缺少 encoding，已忽略`);
-        return rule;
-      }
-      try {
-        const n = normalizeEncoding(String(label));
-        rule.encoding = n;
-        if ((isSingleByteEncoding(n) || isStatefulEncoding(n)) && rule.force !== true) {
-          warnings.push(
-            `${where}: override "${r.pattern}" 的编码 ${n} 为单字节或转义序列编码，需设置 "force": true 才会生效`,
-          );
+        // Like the Rust core, an override without `encoding` still applies its other fields (EOL, durability,
+        // write encoding, force, ...); only a rule setting none of them has no effect and deserves a warning.
+        const hasEffect = r.writeEncoding !== undefined || r.readStrategy !== undefined || r.unmappable !== undefined
+          || r.autoCandidates !== undefined || r.protectUtf8 !== undefined || r.preferSourceOverUtf8 !== undefined
+          || r.verifyWrite !== undefined || r.newFileLineEnding !== undefined || r.durability !== undefined || r.force !== undefined;
+        if (!hasEffect) warnings.push(`${where}: override "${r.pattern}" 未设置 encoding 或其他字段，不生效`);
+      } else {
+        try {
+          const n = normalizeEncoding(String(label));
+          rule.encoding = n;
+          if ((isSingleByteEncoding(n) || isStatefulEncoding(n)) && rule.force !== true) {
+            warnings.push(
+              `${where}: override "${r.pattern}" 的编码 ${n} 为单字节或转义序列编码，需设置 "force": true 才会生效`,
+            );
+          }
+        } catch (e) {
+          warnings.push(`${where}: override "${r.pattern}" 的编码 "${label}" 不可用（${(e as UnsupportedEncodingError).message}）`);
         }
-      } catch (e) {
-        warnings.push(`${where}: override "${r.pattern}" 的编码 "${label}" 不可用（${(e as UnsupportedEncodingError).message}）`);
       }
       if (rule.writeEncoding) {
         try {

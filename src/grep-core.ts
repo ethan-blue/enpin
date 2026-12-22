@@ -610,6 +610,9 @@ async function searchWithRg(rg: string, rootAbs: string, input: GrepInput, signa
 
   const full = new AbortController();
   let accepted = 0;
+  // Set only when a verified matching file beyond `effectiveLimit` is seen; exactly `effectiveLimit`
+  // matching files is not truncation.
+  let sawFileBeyondLimit = false;
   let binaryFailures = 0;
   await Promise.all(passes.map(async (enc) => {
     if (signal?.aborted) return;
@@ -635,17 +638,18 @@ async function searchWithRg(rg: string, rootAbs: string, input: GrepInput, signa
         if (pageMatches.length > effectiveLimit + 1) pageMatches.pop();
         return false;
       }
-      if (filesOnly) {
-        if (!matchedFiles.has(match.file) && matchedFiles.size >= effectiveLimit) {
-          passStop.abort();
-          return false;
-        }
-      } else if (accepted >= effectiveLimit) {
+      if (!filesOnly && accepted >= effectiveLimit) {
         return false;
       }
       match.encoding = enc;
       const key = `${match.file}:${match.line}`;
       if (seen.has(key) || passKeys.has(key) || !trusted(match.file, match)) return false;
+      if (filesOnly && !matchedFiles.has(match.file) && matchedFiles.size >= effectiveLimit) {
+        // Checked after verification so pseudo-hits from other encoding passes never raise the limit notice.
+        sawFileBeyondLimit = true;
+        passStop.abort();
+        return false;
+      }
       passKeys.add(key);
       seen.add(key);
       if (filesOnly) matchedFiles.add(match.file);
@@ -700,7 +704,7 @@ async function searchWithRg(rg: string, rootAbs: string, input: GrepInput, signa
   return formatLikeBuiltin(searchPath, isDir, pageResults, effectiveLimit, input, used, skipped, failedPasses, {
     text: (abs, line) => sourceFor(abs)?.text(line),
     count: (abs) => sourceFor(abs)?.count ?? 0,
-  }, emitHashlines);
+  }, emitHashlines, filesOnly && sawFileBeyondLimit);
 }
 
 function formatLikeBuiltin(
@@ -714,6 +718,7 @@ function formatLikeBuiltin(
   failedPasses: GrepPassFailure[],
   lines: { text(abs: string, line: number): string | undefined; count(abs: string): number },
   emitHashlines = false,
+  filesLimitReached = false,
 ): SearchResult {
   const status: "ok" | "partial" = failedPasses.length > 0 ? "partial" : "ok";
   const partialNotice = failedPasses.length > 0
@@ -727,19 +732,21 @@ function formatLikeBuiltin(
     const text = partialNotice ? `No matches found\n\n[${partialNotice}]` : "No matches found";
     return { text, details, searchedWith: used, skippedPasses: skipped, failedPasses, status };
   }
-  if (!input.page) matches.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line);
   const formatPath = (file: string) => displayedPath(searchPath, isDir, file);
+  // Byte-order path comparison keeps non-paged, paged and filesOnly rows in one deterministic order
+  // that also matches the Rust engine, independent of the host locale.
+  if (!input.page) matches.sort((a, b) => comparePagePath(formatPath(a.file), formatPath(b.file)) || a.line - b.line);
   if (input.filesOnly) {
     const counts = new Map<string, number>();
     for (const m of matches) {
       const rel = formatPath(m.file);
       counts.set(rel, (counts.get(rel) ?? 0) + 1);
     }
-    const rows = [...counts.entries()].sort((a, b) => a[0].localeCompare(b[0])).map(([rel, n]) => `${rel} (${n})`);
+    const rows = [...counts.entries()].sort((a, b) => comparePagePath(a[0], b[0])).map(([rel, n]) => `${rel} (${n})`);
     const truncation = truncateHead(rows.join("\n"), { maxLines: Number.MAX_SAFE_INTEGER });
     let output = truncation.content;
     const notices: string[] = [];
-    if (counts.size >= effectiveLimit) {
+    if (filesLimitReached) {
       notices.push(`${effectiveLimit} files limit reached. Use limit=${effectiveLimit * 2} for more, or refine pattern`);
       details.matchLimitReached = effectiveLimit;
     }

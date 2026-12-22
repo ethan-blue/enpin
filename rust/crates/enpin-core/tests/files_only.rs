@@ -42,7 +42,8 @@ fn files_only_counts_matching_lines_and_keeps_oversized_and_ignored_paths_distin
         let extra = engine.search(dir, &query(bypass, 1)).unwrap();
         assert_eq!(extra.match_count, 1);
         assert!(extra.match_limit_reached);
-        assert!(matches!(extra.text.as_str(), "small.c (3)" | "large.c (2)"));
+        // `large.c` sorts first, so both scan modes must keep it under `limit: 1`.
+        assert_eq!(extra.text, "large.c (2)", "bypass={bypass}");
     }
 }
 

@@ -142,6 +142,7 @@ mod transport {
     const ERROR_BROKEN_PIPE: u32 = 109;
     const ERROR_PIPE_BUSY: u32 = 231;
     const ERROR_ACCESS_DENIED: u32 = 5;
+    const WAIT_TIMEOUT: u32 = 258;
     const INFINITE: u32 = 0xFFFF_FFFF;
 
     #[repr(C)]
@@ -199,6 +200,7 @@ mod transport {
         fn CreateEventW(sec: *const c_void, manual_reset: i32, initial: i32, name: *const u16) -> *mut c_void;
         fn WaitForSingleObject(handle: *mut c_void, ms: u32) -> u32;
         fn CancelIoEx(handle: *mut c_void, ov: *mut Overlapped) -> i32;
+        fn CancelSynchronousIo(thread: *mut c_void) -> i32;
         fn FlushFileBuffers(handle: *mut c_void) -> i32;
         fn DisconnectNamedPipe(pipe: *mut c_void) -> i32;
         fn CloseHandle(handle: *mut c_void) -> i32;
@@ -216,20 +218,60 @@ mod transport {
     unsafe impl Send for OwnedPipe {}
     unsafe impl Sync for OwnedPipe {}
 
+    /// How long `OwnedPipe::drop` waits for the server pipe's final `FlushFileBuffers` before it
+    /// cancels the drain, and again for the close helper to finish afterwards. `FlushFileBuffers`
+    /// on the server end returns only once the client has read every pending byte, so an
+    /// unbounded wait pins the connection thread (and the daemon's `active_clients` count, which
+    /// gates idle shutdown) for as long as the client stays hung.
+    const SERVER_CLOSE_WAIT_MS: u32 = 1000;
+
+    /// Server-end teardown run by the close helper, which owns `handle` from call to `CloseHandle`.
+    /// Draining first keeps a client that is still reading from observing
+    /// `ERROR_PIPE_NOT_CONNECTED` instead of a clean EOF on its trailing response bytes.
+    unsafe fn close_server_pipe(handle: *mut c_void) {
+        let _ = FlushFileBuffers(handle);
+        let _ = CancelIoEx(handle, std::ptr::null_mut());
+        let _ = DisconnectNamedPipe(handle);
+        CloseHandle(handle);
+    }
+
+    /// Server-end teardown without the drain, used only when the helper thread cannot be spawned.
+    unsafe fn close_server_pipe_without_drain(handle: *mut c_void) {
+        let _ = CancelIoEx(handle, std::ptr::null_mut());
+        let _ = DisconnectNamedPipe(handle);
+        CloseHandle(handle);
+    }
+
     impl Drop for OwnedPipe {
         fn drop(&mut self) {
+            use std::os::windows::io::AsRawHandle;
             unsafe {
                 if self.is_server {
-                    // Wait until the client drains any unread response bytes in the kernel pipe
-                    // buffer before calling DisconnectNamedPipe (which otherwise discards them
-                    // and returns ERROR_PIPE_NOT_CONNECTED / 233 to the client).
-                    let _ = FlushFileBuffers(self.handle);
-                    let _ = CancelIoEx(self.handle, std::ptr::null_mut());
-                    let _ = DisconnectNamedPipe(self.handle);
+                    // The drain blocks on the client, so it runs on a helper that owns the handle
+                    // from here to `CloseHandle`. The raw handle crosses threads as a `usize`
+                    // because pointers are `!Send`.
+                    let handle = self.handle as usize;
+                    match std::thread::Builder::new()
+                        .name("enpin-pipe-close".into())
+                        .spawn(move || close_server_pipe(handle as *mut c_void))
+                    {
+                        Ok(helper) => {
+                            let thread = helper.as_raw_handle();
+                            if WaitForSingleObject(thread, SERVER_CLOSE_WAIT_MS) == WAIT_TIMEOUT {
+                                // The client is not draining: abort the flush (it fails with
+                                // ERROR_OPERATION_ABORTED) so the helper disconnects and closes now.
+                                // If the cancellation is not honoured the helper still finishes by
+                                // itself once the client disconnects or the daemon exits.
+                                CancelSynchronousIo(thread);
+                                let _ = WaitForSingleObject(thread, SERVER_CLOSE_WAIT_MS);
+                            }
+                        }
+                        Err(_) => close_server_pipe_without_drain(handle as *mut c_void),
+                    }
                 } else {
                     let _ = CancelIoEx(self.handle, std::ptr::null_mut());
+                    CloseHandle(self.handle);
                 }
-                CloseHandle(self.handle);
             }
         }
     }
@@ -425,20 +467,66 @@ mod transport {
 #[cfg(unix)]
 mod transport {
     use std::io;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::os::unix::net::{UnixListener, UnixStream};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
 
     pub type PipeReader = UnixStream;
     pub type PipeWriter = UnixStream;
 
+    /// Upper bound on waiting for a concurrent starter to finish its probe/remove/bind section.
+    const BIND_LOCK_WAIT: Duration = Duration::from_secs(5);
+
+    fn bind_lock_path(endpoint: &str) -> PathBuf {
+        PathBuf::from(format!("{endpoint}.lock"))
+    }
+
+    /// Opens the sibling lock file and takes an exclusive advisory lock with a bounded wait.
+    /// The lock lives on the open file description only: the kernel drops it when the owner exits,
+    /// so a leftover `.lock` file never blocks a later start and must not be unlinked (unlinking
+    /// would let two starters lock different inodes at once).
+    fn acquire_bind_lock(lock_path: &Path) -> io::Result<std::fs::File> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(lock_path)?;
+        let deadline = Instant::now() + BIND_LOCK_WAIT;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(file),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if Instant::now() >= deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "Daemon socket bind lock is held by another starter",
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(std::fs::TryLockError::Error(e)) => return Err(e),
+            }
+        }
+    }
+
     pub fn bind_listener(endpoint: &str) -> io::Result<UnixListener> {
         let p = Path::new(endpoint);
-        if p.exists() {
-            if UnixStream::connect(p).is_ok() {
-                return Err(io::Error::new(io::ErrorKind::AddrInUse, "Daemon socket already active"));
+        // Hold the sibling lock across probe + remove + bind so two starters cannot both judge
+        // the socket stale and unlink a daemon the other one has just brought up.
+        let _bind_lock = acquire_bind_lock(&bind_lock_path(endpoint))?;
+        // `symlink_metadata` also catches dangling symlinks and non-socket files at the path.
+        match std::fs::symlink_metadata(p) {
+            Ok(_) => {
+                if UnixStream::connect(p).is_ok() {
+                    return Err(io::Error::new(io::ErrorKind::AddrInUse, "Daemon socket already active"));
+                }
+                let _ = std::fs::remove_file(p);
             }
-            let _ = std::fs::remove_file(p);
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
         let listener = UnixListener::bind(p)?;
         let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600));
@@ -588,8 +676,13 @@ fn spawn_detached_daemon(endpoint: &str) -> io::Result<()> {
         }
         Ok(())
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
+        use std::os::unix::process::CommandExt;
+        extern "C" {
+            fn setsid() -> i32;
+        }
+
         let mut cmd = std::process::Command::new(exe);
         cmd.arg("--daemon")
             .arg("--daemon-endpoint")
@@ -597,7 +690,26 @@ fn spawn_detached_daemon(endpoint: &str) -> io::Result<()> {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
-        let _child = cmd.spawn()?;
+        // A fresh session and process group before exec keeps group-targeted signals (Ctrl-C,
+        // `kill -- -PGID` from an IDE tearing the client down) from reaching the daemon. A forked
+        // child is never a process-group leader, so `setsid` cannot fail with EPERM here.
+        unsafe {
+            cmd.pre_exec(|| {
+                if setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn()?;
+        // `Child` is not reaped on drop, so an idle or `--daemon-stop` exit would leave the daemon
+        // as `<defunct>` under this client for the rest of its lifetime. The reaper thread owns the
+        // handle and blocks in `waitpid` until then; it dies with this process otherwise.
+        let _ = std::thread::Builder::new()
+            .name("enpin-daemon-reaper".into())
+            .spawn(move || {
+                let _ = child.wait();
+            });
         Ok(())
     }
 }
@@ -907,5 +1019,146 @@ pub fn run_daemon_server(total_threads: usize, endpoint_override: Option<&str>) 
         }
         let _ = std::fs::remove_file(&endpoint);
         Ok(())
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_pipe_tests {
+    use super::transport;
+    use super::*;
+    use std::io::{Read, Write};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    /// Bound the regression tests themselves: `OwnedPipe::drop` must return well before this.
+    const DROP_MUST_RETURN_WITHIN: Duration = Duration::from_secs(10);
+
+    /// Unique across tests that start in the same millisecond: a per-process counter plus a
+    /// nanosecond timestamp, so parallel tests never collide on `FILE_FLAG_FIRST_PIPE_INSTANCE`.
+    static ENDPOINT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn unique_endpoint() -> String {
+        let seq = ENDPOINT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        format!(r"\\.\pipe\enpin-daemon-test-{seq}-{nanos}")
+    }
+
+    /// Server thread: accept one client, buffer `payload` bytes (fits the 64 KiB kernel buffer, so
+    /// the write itself never blocks), then drop both ends and report how long the drop took.
+    /// The listening instance is created on the caller's thread so a client can connect at once.
+    fn spawn_dropping_server(endpoint: &str, payload: usize) -> mpsc::Receiver<Duration> {
+        let server = transport::create_server_instance(endpoint, true).expect("first pipe instance");
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            transport::wait_for_client(&server).expect("client connects");
+            let (reader, mut writer) = transport::split_server(server);
+            writer.write_all(&vec![b'x'; payload]).expect("buffered write");
+            let started = Instant::now();
+            drop(writer);
+            drop(reader);
+            tx.send(started.elapsed()).expect("report drop duration");
+        });
+        rx
+    }
+
+    #[test]
+    fn server_pipe_drop_does_not_block_on_a_client_that_stops_reading() {
+        let endpoint = unique_endpoint();
+        let drop_elapsed = spawn_dropping_server(&endpoint, 4096);
+        // Connect but never read: emulates an MCP host that stopped draining client stdout.
+        let (_hung_reader, _hung_writer) = transport::connect_client(&endpoint, 5_000).expect("connect as hung client");
+        let elapsed = drop_elapsed.recv_timeout(DROP_MUST_RETURN_WITHIN)
+            .expect("OwnedPipe::drop returned within the bound");
+        assert!(elapsed < DROP_MUST_RETURN_WITHIN, "drop blocked for {elapsed:?}");
+    }
+
+    #[test]
+    fn server_pipe_drop_waits_for_a_draining_client_and_returns_promptly() {
+        let endpoint = unique_endpoint();
+        let drop_elapsed = spawn_dropping_server(&endpoint, 4096);
+        let (mut reader, writer) = transport::connect_client(&endpoint, 5_000).expect("connect as reading client");
+        let mut buf = [0u8; 4096];
+        let mut got = 0usize;
+        while got < buf.len() {
+            let n = reader.read(&mut buf).expect("server must not discard undrained response bytes");
+            assert!(n > 0, "server disconnected before the client drained the response");
+            got += n;
+        }
+        let elapsed = drop_elapsed.recv_timeout(DROP_MUST_RETURN_WITHIN).expect("drop returned");
+        // A client that has drained everything completes the flush immediately; `drop` must not
+        // sit out its full wait bound on the clean path.
+        assert!(elapsed < Duration::from_millis(900), "clean drop took {elapsed:?}");
+        drop(writer);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod unix_bind_tests {
+    use super::transport;
+    use super::*;
+    use std::os::unix::net::UnixStream;
+    use std::path::{Path, PathBuf};
+
+    fn temp_endpoint(tag: &str) -> (PathBuf, String) {
+        let dir = std::env::temp_dir().join(format!("enpin-daemon-{tag}-{}-{}", std::process::id(), now_ms()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let endpoint = dir.join("daemon.sock").to_str().expect("utf-8 temp path").to_string();
+        (dir, endpoint)
+    }
+
+    #[test]
+    fn bind_listener_replaces_stale_entries_and_never_touches_a_live_socket() {
+        let (dir, endpoint) = temp_endpoint("stale");
+        // A stale regular file at the socket path is removed and replaced by a live socket.
+        std::fs::write(&endpoint, b"stale").expect("seed stale file");
+        let listener = transport::bind_listener(&endpoint).expect("bind over stale file");
+
+        // A live socket is reported as in use and left in place for its owner.
+        let err = transport::bind_listener(&endpoint).expect_err("second starter must lose");
+        assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+        assert!(Path::new(&endpoint).exists(), "live socket was unlinked by a concurrent starter");
+        let _probe = UnixStream::connect(&endpoint).expect("original listener still accepts clients");
+
+        // The dead listener leaves a stale socket behind, which the next starter replaces.
+        drop(listener);
+        let rebound = transport::bind_listener(&endpoint).expect("bind over stale socket");
+        let _probe = UnixStream::connect(&endpoint).expect("rebound listener accepts clients");
+        drop(rebound);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_starters_elect_exactly_one_listener_per_round() {
+        let (dir, endpoint) = temp_endpoint("race");
+        const STARTERS: usize = 4;
+        const ROUNDS: usize = 25;
+        for round in 0..ROUNDS {
+            // The previous round's dead listener (or nothing in round 0) is the stale input, and
+            // the leftover `.lock` file from earlier rounds must never block a new start.
+            let barrier = Arc::new(std::sync::Barrier::new(STARTERS));
+            let starters: Vec<_> = (0..STARTERS)
+                .map(|_| {
+                    let barrier = Arc::clone(&barrier);
+                    let endpoint = endpoint.clone();
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        transport::bind_listener(&endpoint)
+                    })
+                })
+                .collect();
+            let mut winners = Vec::new();
+            for starter in starters {
+                match starter.join().expect("starter thread") {
+                    Ok(listener) => winners.push(listener),
+                    Err(e) => assert_eq!(e.kind(), io::ErrorKind::AddrInUse, "round {round}: {e}"),
+                }
+            }
+            assert_eq!(winners.len(), 1, "round {round}: exactly one starter must own the endpoint");
+            // The winner's socket is still reachable, so no loser unlinked it on the way past.
+            let _probe = UnixStream::connect(&endpoint)
+                .unwrap_or_else(|e| panic!("round {round}: live socket was unlinked: {e}"));
+            drop(winners);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
