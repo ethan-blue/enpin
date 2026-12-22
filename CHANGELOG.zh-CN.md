@@ -9,6 +9,11 @@
 ## [Unreleased]
 
 - **移除旧版别名（`package.json`、`src/index.ts`）**：移除 npm `"bin"` 中的旧 `pi-charset` / `pi-charset-mcp` 命令 shim，并停止在 Pi 扩展中为 `/enpin*` 双注册 `/charset*` 斜杠命令别名。
+- **Rust 搜索与三元组索引性能优化（`rust/crates/enpin-core/src/search.rs`）**：新增 UTF-16 原始字节预筛、基于 `GetFileAttributesExW` 的并发候选新鲜度校验、按高字节分片的 `TrigramIndex` 并行归并、快速哈希三元组去重、单遍 UTF-16 解码与预分配读取、零额外分配原地命中行格式化及单分支候选求交（冷建索引 **1.96×**，热字面量/正则/`filesOnly`/大批量格式化 **3.2×–6.6×**）。
+- **Rust 编码分类与编解码热路径优化（`rust/crates/enpin-core/src/{encoding,fast_codec,common_scripts}.rs`）**：优化 ASCII/NUL/UTF-16 SWAR 扫描、`decide_family` 缓冲复用、`exact_round_trip` 快路径与查表循环（`classify_bytes` 中位数 **2.29×**、`classify_bytes_policy` **1.67×**、`encode_text` **1.59×**、`exact_round_trip` **2.07×**）。
+- **Rust 存储、提交与锁路径优化（`rust/crates/enpin-core/src/{store,lock}.rs`）**：预计算兄弟推断小写排序键（400 文件目录热推断 **-24%**），热读延迟调用 `FSCTL_READ_FILE_USN_DATA` 并在写后首次 USN 升级时复用派生字段（热读 **-5%～-13%**），撤销日志跳过冗余规范化（撤销 **-8%**），非固定路径写入复用快速句柄规范化、改用查表十六进制编码，并用单次 `GetFileAttributesW` 复核普通锁根目录。
+- **Rust 编辑计划、Hashline 与 Read-View 优化（`rust/crates/enpin-core/src/{edit,hashline,read_view}.rs`）**：为多语言扫描器加入字节表快跳、等价手写/预筛声明匹配、前缀行切分、缓冲追加式 ASCII FNV-1a 哈希、`memchr::memmem` 精确编辑查找、借用行表 Hashline/补丁规划与单流 `memchr_iter` 差异窗口（`outline`/`symbol` **1.8×–2.4×**，编辑/补丁规划 **2.0×–3.7×**，`slice_lines_bounded` Hashline 最高 **9.1×**）。
+- **MCP 分帧、守护进程 IPC、N-API 与 TS/CLI 热路径优化（`rust/crates/enpin-mcp/src/{main,daemon}.rs`、`rust/crates/enpin-napi/src/lib.rs`、`src/encoding/classify.ts`、`src/edit/hashline.ts`、`src/{config,grep-core,read-view,shell-guard}.ts`、`src/edit/patch.ts`、`src/mcp/validate.ts`、`tools/enpin-cli.mjs`）**：复用分帧缓冲与 Windows 重叠 I/O 事件并采用 `Cow` 零拷贝 N-API 反序列化（流水线 MCP/守护进程 **-11%～-18%**、1 MiB N-API `pi_read` p50 **-13%**）；加速 TS `classifyBuffer`（**-21%～-78%**）与 `formatHashlines`（**-35%**）；缓存 `micromatch` 覆盖规则与单次搜索分类结果；`evaluateShellGuard` 对安全命令零配置 I/O 直接放行；`validate.ts` 改为写时复制与惰性错误路径；`enpin check --staged` 改用 `git cat-file --batch` 批量取 blob（**39×**）并按目录缓存工作区策略（**-36%**）。
 
 ## [0.3.4] - 2026-12-22
 

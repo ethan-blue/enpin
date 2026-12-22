@@ -1,7 +1,7 @@
 // Shell bypass guard (`tool_call` hook for bash/powershell):
 // Prevents LLM agents from accidentally corrupting GBK/CJK/UTF-16/CRLF files by sneaking around
 // enpin's read/edit/apply_patch/write gates via python -c, iconv, sed -i, Set-Content, or shell redirects.
-import { closeSync, existsSync, openSync, readSync, statSync } from "node:fs";
+import { closeSync, openSync, readSync, statSync } from "node:fs";
 import * as path from "node:path";
 import { findNearestConfig, inferAdaptiveRuleAsync, resolveFileRule, type FoundConfig, type ShellGuardMode } from "./config";
 import { resolveEditPath } from "./edit/tool";
@@ -1070,9 +1070,8 @@ export function detectShellEncodingHazard(command: string, cwd: string | null = 
 
 function isLegacyEncodedFile(absPath: string): boolean {
   try {
-    if (!existsSync(absPath)) return false;
-    const st = statSync(absPath);
-    if (!st.isFile() || st.size === 0 || st.size > 4 * 1024 * 1024) return false;
+    const st = statSync(absPath, { throwIfNoEntry: false });
+    if (!st || !st.isFile() || st.size === 0 || st.size > 4 * 1024 * 1024) return false;
     const v = classifyFileCached(absPath, null, { exhaustive: false });
     return v.kind === "cjk" || v.kind === "utf16le" || v.kind === "utf16be" || v.kind === "utf8-bom" || v.kind === "unknown";
   } catch {
@@ -1084,11 +1083,10 @@ function isLegacyEncodedFile(absPath: string): boolean {
 function hasCrlfLineEndings(absPath: string): boolean {
   let fd: number | null = null;
   try {
-    if (!existsSync(absPath)) return false;
-    const st = statSync(absPath);
-    if (!st.isFile() || st.size < 2) return false;
+    const st = statSync(absPath, { throwIfNoEntry: false });
+    if (!st || !st.isFile() || st.size < 2) return false;
     fd = openSync(absPath, "r");
-    const buf = Buffer.alloc(64 * 1024);
+    const buf = Buffer.allocUnsafe(Math.min(st.size, 64 * 1024));
     const n = readSync(fd, buf, 0, buf.length, 0);
     return buf.subarray(0, n).includes("\r\n");
   } catch {
@@ -1142,11 +1140,12 @@ async function everyTargetPlainUtf8(resolvedTargets: readonly string[], literals
  *   while staying transparent in pure UTF-8 workspaces.
  */
 export async function evaluateShellGuard(command: string, cwd: string): Promise<ShellGuardVerdict> {
-  const found = await findNearestConfig(cwd);
-  if (found && found.config.shellGuard === "off") return { action: "allow" };
-
+  // Fast path: safe commands short-circuit in memory without walking the filesystem for `.enpin.json`.
   const hazard = detectShellEncodingHazard(command, cwd);
   if (!hazard) return { action: "allow" };
+
+  const found = await findNearestConfig(cwd);
+  if (found && found.config.shellGuard === "off") return { action: "allow" };
 
   let mode: ShellGuardMode | null = null;
   // Targets of a `cd legacy && ...` command resolve inside the folded directory, not the tool's cwd.

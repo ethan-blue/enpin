@@ -112,6 +112,14 @@ fn normalize_lf(s: &str) -> Cow<'_, str> {
     restore_line_endings_cow(s, LineEndingKind::LF)
 }
 
+/// Byte offset of the first occurrence of `needle` in `text`. Both are valid UTF-8 and `needle` is a
+/// whole string, so a byte-level match always lies on a character boundary exactly like `str::find`;
+/// `memchr::memmem` searches with SIMD, which matters for the two full-file passes per edit below.
+#[inline]
+fn find_substring(text: &str, needle: &str) -> Option<usize> {
+    memchr::memmem::find(text.as_bytes(), needle.as_bytes())
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PiDiffWindow {
@@ -290,6 +298,76 @@ fn count_lf(bytes: &[u8]) -> usize {
     memchr::memchr_iter(b'\n', bytes).count()
 }
 
+/// Fixed-capacity ring of the most recent line starts (a window's leading context lines).
+struct RecentStarts {
+    buf: Vec<usize>,
+    head: usize,
+    len: usize,
+}
+
+impl RecentStarts {
+    fn new(cap: usize) -> Self {
+        RecentStarts { buf: vec![0; cap.max(1)], head: 0, len: 0 }
+    }
+
+    fn push(&mut self, v: usize) {
+        let cap = self.buf.len();
+        if self.len < cap {
+            self.buf[(self.head + self.len) % cap] = v;
+            self.len += 1;
+        } else {
+            self.buf[self.head] = v;
+            self.head = (self.head + 1) % cap;
+        }
+    }
+
+    fn front(&self) -> Option<usize> {
+        (self.len > 0).then(|| self.buf[self.head])
+    }
+}
+
+/// Consume every newline positioned before `target`; afterwards `line_start` is the start of the line
+/// holding `target` and `cur_line` its 1-based number.
+fn advance_to_newline_before(
+    target: usize,
+    newlines: &mut std::iter::Peekable<memchr::Memchr<'_>>,
+    line_start: &mut usize,
+    cur_line: &mut usize,
+    recent: &mut RecentStarts,
+) {
+    while let Some(&pos) = newlines.peek() {
+        if pos >= target {
+            break;
+        }
+        newlines.next();
+        *line_start = pos + 1;
+        *cur_line += 1;
+        recent.push(pos + 1);
+    }
+}
+
+/// End offset and line number after `count` further newlines plus one more (or EOF), without
+/// consuming from `newlines`.
+fn lookahead_lines(
+    from_line: usize,
+    count: usize,
+    newlines: &mut std::iter::Peekable<memchr::Memchr<'_>>,
+    len: usize,
+) -> (usize, usize, bool) {
+    let mut look = newlines.clone();
+    let mut l = from_line;
+    for _ in 0..count {
+        if look.next().is_none() {
+            return (len, l, true);
+        }
+        l += 1;
+    }
+    match look.next() {
+        Some(p) => (p + 1, l, p + 1 == len),
+        None => (len, l, true),
+    }
+}
+
 /// Extract compact +/-`pad`-line windows around sorted non-overlapping byte ranges inside `lf_before`
 /// so host UIs can render exact diffs in O(changed) time without transferring megabyte files across FFI.
 fn build_pi_diff_windows(
@@ -302,49 +380,13 @@ fn build_pi_diff_windows(
     }
     let bytes = lf_before.as_bytes();
     let len = bytes.len();
-    let mut recent_starts: std::collections::VecDeque<usize> = std::collections::VecDeque::with_capacity(pad + 2);
-    recent_starts.push_back(0);
+    // One SIMD pass over the newlines drives every line-number computation (the previous walk issued
+    // one `memchr` per line); `recent` keeps the last `pad + 1` line starts for the leading context.
+    let mut newlines = memchr::memchr_iter(b'\n', bytes).peekable();
+    let mut recent_starts = RecentStarts::new(pad + 1);
+    recent_starts.push(0);
     let mut cur_line: usize = 1;
     let mut line_start: usize = 0;
-
-    let advance_to = |target: usize,
-                      line_start: &mut usize,
-                      cur_line: &mut usize,
-                      recent: &mut std::collections::VecDeque<usize>| {
-        while *line_start <= target {
-            match memchr::memchr(b'\n', &bytes[*line_start..target]) {
-                None => break,
-                Some(rel) => {
-                    *line_start += rel + 1;
-                    *cur_line += 1;
-                    recent.push_back(*line_start);
-                    if recent.len() > pad + 1 {
-                        recent.pop_front();
-                    }
-                }
-            }
-        }
-    };
-
-    let advance_lines = |from: usize, from_line: usize, count: usize| -> (usize, usize, bool) {
-        let mut rem = count;
-        let mut p = from;
-        let mut l = from_line;
-        loop {
-            match memchr::memchr(b'\n', &bytes[p..len]) {
-                None => return (len, l, true),
-                Some(rel) => {
-                    let end = p + rel + 1;
-                    if rem == 0 {
-                        return (end, l, end == len);
-                    }
-                    p = end;
-                    l += 1;
-                    rem -= 1;
-                }
-            }
-        }
-    };
 
     struct RawWin<'a> {
         old_start_line: usize,
@@ -362,16 +404,16 @@ fn build_pi_diff_windows(
     let mut exceeded_display = false;
 
     for (s, e, repl) in ranges {
-        advance_to(*s, &mut line_start, &mut cur_line, &mut recent_starts);
+        advance_to_newline_before(*s, &mut newlines, &mut line_start, &mut cur_line, &mut recent_starts);
         if first_line_hint.is_none() {
             first_line_hint = Some(cur_line);
         }
-        let back_steps = recent_starts.len().saturating_sub(1);
+        let back_steps = recent_starts.len.saturating_sub(1);
         let w_start_line = cur_line.saturating_sub(back_steps);
-        let w_char_start = *recent_starts.front().unwrap_or(&0);
+        let w_char_start = recent_starts.front().unwrap_or(0);
 
-        advance_to(*e, &mut line_start, &mut cur_line, &mut recent_starts);
-        let (w_char_end, w_end_line, eof) = advance_lines(line_start, cur_line, pad);
+        advance_to_newline_before(*e, &mut newlines, &mut line_start, &mut cur_line, &mut recent_starts);
+        let (w_char_end, w_end_line, eof) = lookahead_lines(cur_line, pad, &mut newlines, len);
 
         if w_char_end.saturating_sub(w_char_start) > MAX_DIFF_WINDOW_BYTES
             || repl.len() > MAX_DIFF_WINDOW_BYTES
@@ -404,7 +446,8 @@ fn build_pi_diff_windows(
         });
     }
 
-    let total_before_lines = cur_line + count_lf(&bytes[line_start..len]);
+    // `newlines` sits exactly at `line_start`, so what is left is the tail line count.
+    let total_before_lines = cur_line + newlines.count();
     if exceeded_display {
         return (Vec::new(), total_before_lines, first_line_hint);
     }
@@ -454,11 +497,11 @@ pub fn plan_exact_edits_with_windows(
         }
         let needle = normalize_lf(&ed.old_text);
         let repl = normalize_lf(&ed.new_text);
-        let first = lf.find(needle.as_ref()).ok_or_else(|| {
+        let first = find_substring(&lf, &needle).ok_or_else(|| {
             format!("[NO_MATCH; not_applied] edits[{idx}].oldText not found in file.")
         })?;
         let step = needle.chars().next().map(|c| c.len_utf8()).unwrap_or(1);
-        if lf[first + step..].contains(needle.as_ref()) {
+        if find_substring(&lf[first + step..], &needle).is_some() {
             return Err(format!(
                 "[AMBIGUOUS_MATCH; not_applied] edits[{idx}].oldText matched multiple locations; include more surrounding context."
             ));
@@ -1021,11 +1064,11 @@ pub fn plan_exact_edits(before: &str, edits: &[ExactEdit]) -> Result<String, Str
         }
         let needle = normalize_lf(&ed.old_text);
         let repl = normalize_lf(&ed.new_text);
-        let first = lf.find(needle.as_ref()).ok_or_else(|| {
+        let first = find_substring(&lf, &needle).ok_or_else(|| {
             format!("[NO_MATCH; not_applied] edits[{idx}].oldText not found in file.")
         })?;
         let step = needle.chars().next().map(|c| c.len_utf8()).unwrap_or(1);
-        if lf[first + step..].contains(needle.as_ref()) {
+        if find_substring(&lf[first + step..], &needle).is_some() {
             return Err(format!(
                 "[AMBIGUOUS_MATCH; not_applied] edits[{idx}].oldText matched multiple locations; include more surrounding context."
             ));
@@ -1066,15 +1109,24 @@ pub fn plan_hashline_edits(before: &str, ops: &[HashlineEditOp]) -> Result<Strin
     }
     let lf = normalize_lf(before);
     let had_trailing_nl = lf.ends_with('\n');
-    let mut lines: Vec<String> = if lf.is_empty() {
-        Vec::new()
-    } else {
-        let mut v: Vec<String> = lf.split('\n').map(|s| s.to_string()).collect();
-        if had_trailing_nl && v.last().map(String::is_empty).unwrap_or(false) {
-            v.pop();
+    // Line table borrowed from `lf`: each entry is (start offset, text without its `\n`). Untouched spans
+    // are then copied out of `lf` as one slice each, so no per-line allocation happens on large files.
+    let mut line_starts: Vec<usize> = Vec::new();
+    let mut lines: Vec<&str> = Vec::new();
+    {
+        let bytes = lf.as_bytes();
+        let mut start = 0usize;
+        for pos in memchr::memchr_iter(b'\n', bytes) {
+            line_starts.push(start);
+            lines.push(&lf[start..pos]);
+            start = pos + 1;
         }
-        v
-    };
+        // The remainder after the last newline is a line unless it is the empty tail of a trailing newline.
+        if start < bytes.len() {
+            line_starts.push(start);
+            lines.push(&lf[start..]);
+        }
+    }
 
     let verify_anchor = |a: &str| -> Result<usize, String> {
         let (ln, expected_hex) = parse_anchor(a)?;
@@ -1084,11 +1136,11 @@ pub fn plan_hashline_edits(before: &str, ops: &[HashlineEditOp]) -> Result<Strin
                 lines.len()
             ));
         }
-        let actual = line_hash(&lines[ln - 1]);
+        let actual = line_hash(lines[ln - 1]);
         if actual != expected_hex {
             return Err(format!(
                 "[HASH_MISMATCH; not_applied] Line {ln} changed: expected {ln}:{expected_hex}, actual {ln}:{actual}|{}",
-                line_excerpt(&lines[ln - 1], 120)
+                line_excerpt(lines[ln - 1], 120)
             ));
         }
         Ok(ln)
@@ -1097,29 +1149,35 @@ pub fn plan_hashline_edits(before: &str, ops: &[HashlineEditOp]) -> Result<Strin
     // Validated line-index operations. Slot keys match TS hashline.ts exactly: replace/delete of lines s..e
     // occupy [2s, 2e], insert_after(k) is 2k+1 and insert_before(k) is 2k-1, so the same line replaced twice,
     // nested ranges, or two inserts at one boundary share a slot and are rejected before anything is mutated.
-    enum LinePatch {
-        Replace(usize, usize, Vec<String>), // 0-based inclusive..exclusive
-        InsertAt(usize, Vec<String>),
-    }
-    struct Planned {
+    //
+    // `content` is the replacement text with one trailing `\n` removed (so its lines are joined by `\n`),
+    // held as a `Cow` so LF-normal input is borrowed rather than copied.
+    struct Planned<'a> {
         slot: (usize, usize),
         index: usize,
-        patch: LinePatch,
+        /// 0-based line index the patch starts at (insertion point or first replaced line).
+        pos: usize,
+        /// Number of lines removed at `pos` (zero for insertions).
+        remove: usize,
+        content: Option<Cow<'a, str>>,
     }
 
     let mut patches: Vec<Planned> = Vec::with_capacity(ops.len());
+    let mut content_bytes = 0usize;
     for (index, op) in ops.iter().enumerate() {
-        let new_lines: Vec<String> = op
-            .content
-            .as_deref()
-            .map(|c| {
-                let c_lf = normalize_lf(c);
-                let trimmed = c_lf.strip_suffix('\n').unwrap_or(&c_lf);
-                trimmed.split('\n').map(|s| s.to_string()).collect()
-            })
-            .unwrap_or_default();
+        let new_lines: Option<Cow<'_, str>> = op.content.as_deref().map(|c| {
+            let c_lf = normalize_lf(c);
+            let trimmed = match c_lf {
+                // Borrowed data outlives this scope (it is `op.content` itself); owned data is re-trimmed into
+                // an owned string so nothing references the dropped `c_lf`.
+                Cow::Borrowed(b) => Cow::Borrowed(b.strip_suffix('\n').unwrap_or(b)),
+                Cow::Owned(o) => Cow::Owned(o.strip_suffix('\n').unwrap_or(&o).to_string()),
+            };
+            content_bytes += trimmed.len();
+            trimmed
+        });
 
-        let (slot, patch) = if op.op == "replace" || op.op == "delete" {
+        let (slot, pos, remove, content) = if op.op == "replace" || op.op == "delete" {
             let s_str = op.start.as_deref().or(op.anchor.as_deref())
                 .ok_or_else(|| format!("[INVALID_INPUT; not_applied] {} requires start anchor.", op.op))?;
             let s_ln = verify_anchor(s_str)?;
@@ -1131,22 +1189,22 @@ pub fn plan_hashline_edits(before: &str, ops: &[HashlineEditOp]) -> Result<Strin
             if e_ln < s_ln {
                 return Err("[INVALID_INPUT; not_applied] end anchor must be >= start anchor.".into());
             }
-            let repl = if op.op == "replace" { new_lines } else { Vec::new() };
-            ((s_ln * 2, e_ln * 2), LinePatch::Replace(s_ln - 1, e_ln, repl))
+            let repl = if op.op == "replace" { new_lines } else { None };
+            ((s_ln * 2, e_ln * 2), s_ln - 1, e_ln - s_ln + 1, repl)
         } else if op.op == "insert_after" {
             let a_str = op.anchor.as_deref().or(op.start.as_deref())
                 .ok_or_else(|| "[INVALID_INPUT; not_applied] insert_after requires anchor.".to_string())?;
             let ln = verify_anchor(a_str)?;
-            ((ln * 2 + 1, ln * 2 + 1), LinePatch::InsertAt(ln, new_lines))
+            ((ln * 2 + 1, ln * 2 + 1), ln, 0, new_lines)
         } else if op.op == "insert_before" {
             let a_str = op.anchor.as_deref().or(op.start.as_deref())
                 .ok_or_else(|| "[INVALID_INPUT; not_applied] insert_before requires anchor.".to_string())?;
             let ln = verify_anchor(a_str)?;
-            ((ln * 2 - 1, ln * 2 - 1), LinePatch::InsertAt(ln - 1, new_lines))
+            ((ln * 2 - 1, ln * 2 - 1), ln - 1, 0, new_lines)
         } else {
             return Err(format!("[INVALID_INPUT; not_applied] Unknown hashline op \"{}\".", op.op));
         };
-        patches.push(Planned { slot, index, patch });
+        patches.push(Planned { slot, index, pos, remove, content });
     }
 
     patches.sort_by(|a, b| a.slot.cmp(&b.slot).then(a.index.cmp(&b.index)));
@@ -1159,20 +1217,38 @@ pub fn plan_hashline_edits(before: &str, ops: &[HashlineEditOp]) -> Result<Strin
         }
     }
 
-    // Apply bottom-up so earlier line indices stay valid.
-    for Planned { patch, .. } in patches.into_iter().rev() {
-        match patch {
-            LinePatch::Replace(s, e, repl) => {
-                lines.splice(s..e, repl);
+    // Slots are now strictly increasing, which orders the patches by line position: an insertion at a
+    // boundary always precedes a replacement starting on that line (insert_before(k) < replace(k..),
+    // insert_after(k) < replace(k+1..)) and a replacement precedes an insertion after its last line.
+    // That is exactly the line order the previous bottom-up splice produced, so the result is assembled
+    // in one forward pass: untouched spans are copied as single slices and replacement text is written
+    // verbatim (its lines are already `\n`-joined).
+    let mut out = String::with_capacity(lf.len() + content_bytes + 16);
+    let mut cursor = 0usize;
+    let mut emitted = false;
+    let emit_untouched = |out: &mut String, from: usize, to: usize, emitted: &mut bool| {
+        if to > from {
+            if *emitted {
+                out.push('\n');
             }
-            LinePatch::InsertAt(pos, ins) => {
-                lines.splice(pos..pos, ins);
-            }
+            let end = line_starts[to - 1] + lines[to - 1].len();
+            out.push_str(&lf[line_starts[from]..end]);
+            *emitted = true;
         }
+    };
+    for Planned { pos, remove, content, .. } in &patches {
+        emit_untouched(&mut out, cursor, *pos, &mut emitted);
+        if let Some(text) = content {
+            if emitted {
+                out.push('\n');
+            }
+            out.push_str(text);
+            emitted = true;
+        }
+        cursor = pos + remove;
     }
-
-    let mut out = lines.join("\n");
-    if had_trailing_nl && !lines.is_empty() {
+    emit_untouched(&mut out, cursor, lines.len(), &mut emitted);
+    if had_trailing_nl && emitted {
         out.push('\n');
     }
     Ok(out)
@@ -1723,26 +1799,29 @@ fn try_indexed_line_hunks(before: &str, hunks: &[Vec<String>]) -> Option<Result<
     Some(Ok(result))
 }
 
-fn lines_match_at(lines: &[String], at: usize, expected: &[String]) -> bool {
+fn lines_match_at<T: AsRef<str>>(lines: &[T], at: usize, expected: &[String]) -> bool {
     at.checked_add(expected.len())
-        .is_some_and(|end| end <= lines.len() && lines[at..end] == *expected)
+        .is_some_and(|end| end <= lines.len() && lines[at..end].iter().zip(expected).all(|(a, b)| a.as_ref() == b.as_str()))
 }
 
-fn find_whole_line_matches(lines: &[String], pattern: &[String]) -> Vec<usize> {
+/// Positions where `pattern` matches whole lines. The first line's bytes reject almost every position
+/// before the full slice comparison runs.
+fn find_whole_line_matches<T: AsRef<str>>(lines: &[T], pattern: &[String]) -> Vec<usize> {
     if pattern.is_empty() || pattern.len() > lines.len() {
         return Vec::new();
     }
     let mut hits = Vec::new();
     let max_start = lines.len() - pattern.len();
+    let first = pattern[0].as_str();
     for pos in 0..=max_start {
-        if lines[pos..pos + pattern.len()] == *pattern {
+        if lines[pos].as_ref() == first && lines_match_at(lines, pos, pattern) {
             hits.push(pos);
         }
     }
     hits
 }
 
-fn find_unique_header_line(lines: &[String], header: &str) -> Option<usize> {
+fn find_unique_header_line(lines: &[&str], header: &str) -> Option<usize> {
     let mut found = None;
     for (pos, line) in lines.iter().enumerate() {
         if !line.contains(header) {
@@ -1879,11 +1958,8 @@ fn dispatch_parsed_hunks(before: &str, hunks: &[ParsedHunk]) -> Result<String, S
 
 fn apply_parsed_hunks_to_text(before: &str, hunks: &[ParsedHunk]) -> Result<String, String> {
     let norm = normalize_lf(before);
-    let mut lines: Vec<String> = if norm.is_empty() {
-        Vec::new()
-    } else {
-        norm.split_terminator('\n').map(str::to_string).collect()
-    };
+    // Lines borrow `norm`; inserted lines borrow the hunk, which outlives this call. No per-line copy.
+    let mut lines: Vec<&str> = if norm.is_empty() { Vec::new() } else { norm.split_terminator('\n').collect() };
     let mut has_trailing_nl = norm.ends_with('\n');
     let mut line_delta: isize = 0;
 
@@ -1914,7 +1990,7 @@ fn apply_parsed_hunks_to_text(before: &str, hunks: &[ParsedHunk]) -> Result<Stri
             if at_eof && h.new_no_newline_at_eof {
                 has_trailing_nl = false;
             }
-            lines.splice(insert_at..insert_at, h.new_lines.iter().cloned());
+            lines.splice(insert_at..insert_at, h.new_lines.iter().map(String::as_str));
             line_delta += h.new_lines.len() as isize;
             continue;
         }
@@ -1984,7 +2060,7 @@ fn apply_parsed_hunks_to_text(before: &str, hunks: &[ParsedHunk]) -> Result<Stri
         if h.new_lines.is_empty() {
             lines.splice(at..at + old_len, std::iter::empty());
         } else {
-            lines.splice(at..at + old_len, h.new_lines.iter().cloned());
+            lines.splice(at..at + old_len, h.new_lines.iter().map(String::as_str));
             if touches_eof {
                 if h.new_no_newline_at_eof {
                     has_trailing_nl = false;
@@ -3448,6 +3524,377 @@ mod patch_receipt_tests {
         assert_eq!(fs::read(&file).unwrap(), b"int speed = 17;\n");
         assert_eq!(fs::read(&stream).unwrap(), b"ZoneId=3");
         assert_eq!(list_dir_names(dir.path()), vec!["ads_spec.c"]);
+    }
+}
+
+#[cfg(test)]
+mod planner_fast_path_parity_tests {
+    use super::*;
+    use crate::hashline::line_hash;
+
+    /// Deterministic LCG so the random corpora are reproducible without dependencies.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0 >> 11
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    fn random_file(rng: &mut Rng) -> String {
+        let alphabet: Vec<char> = "abz_09 \t{}();/*\"'`#$@é中".chars().collect();
+        let line_count = 1 + rng.below(40);
+        let mut text = String::new();
+        for _ in 0..line_count {
+            for _ in 0..rng.below(30) {
+                text.push(alphabet[rng.below(alphabet.len())]);
+            }
+            text.push('\n');
+        }
+        match rng.below(4) {
+            0 => {
+                text.pop();
+            }
+            1 => {
+                text = text.replace('\n', "\r\n");
+            }
+            _ => {}
+        }
+        text
+    }
+
+    /// Lines of `text` as the planner sees them (LF-normalized, no trailing empty line).
+    fn file_lines(text: &str) -> Vec<String> {
+        let lf = normalize_lf(text);
+        let mut lines: Vec<String> = lf.split('\n').map(str::to_owned).collect();
+        if lf.ends_with('\n') && lines.last().map(String::is_empty).unwrap_or(false) {
+            lines.pop();
+        }
+        lines
+    }
+
+    fn anchor(lines: &[String], ln: usize) -> String {
+        format!("{ln}:{}", line_hash(&lines[ln - 1]))
+    }
+
+    fn random_ops(rng: &mut Rng, text: &str) -> Vec<HashlineEditOp> {
+        let lines = file_lines(text);
+        let n = lines.len();
+        let contents = [None, Some(""), Some("x"), Some("a\nb"), Some("a\nb\n"), Some("\n"), Some("p\n\nq\n"), Some("ü\n"), Some("r\ns\r\n")];
+        let mut ops = Vec::new();
+        for _ in 0..1 + rng.below(6) {
+            // Mostly in-range anchors, occasionally out of range, with a wrong hash, or reversed, so the
+            // error paths are compared too.
+            let in_range = rng.below(8) != 0;
+            let ln = if in_range { 1 + rng.below(n) } else { n + 1 + rng.below(2) };
+            let a = if in_range { anchor(&lines, ln) } else { format!("{ln}:00") };
+            let content = contents[rng.below(contents.len())].map(str::to_owned);
+            let op = match rng.below(4) {
+                0 | 3 => {
+                    // End anchors: none, a valid later line, a reversed earlier line, or a wrong hash.
+                    let end = match rng.below(4) {
+                        0 | 1 | 2 if !in_range => None,
+                        0 => None,
+                        1 => Some(anchor(&lines, ln + rng.below(n - ln + 1))),
+                        2 => Some(anchor(&lines, ln.saturating_sub(1).max(1))),
+                        _ => Some(format!("{}:00", ln.max(1))),
+                    };
+                    let kind = if rng.below(4) == 0 { "delete" } else { "replace" };
+                    HashlineEditOp { op: kind.into(), start: Some(a), end, anchor: None, content }
+                }
+                1 => HashlineEditOp { op: "insert_after".into(), start: None, end: None, anchor: Some(a), content },
+                _ => HashlineEditOp { op: "insert_before".into(), start: Some(a), end: None, anchor: None, content },
+            };
+            ops.push(op);
+        }
+        ops
+    }
+
+    /// Verbatim copy of the previous splice-based Hashline planner: the parity oracle for the
+    /// borrowed-line forward merge now used by `plan_hashline_edits`.
+    fn plan_hashline_reference(before: &str, ops: &[HashlineEditOp]) -> Result<String, String> {
+        if ops.is_empty() {
+            return Err("[INVALID_INPUT; not_applied] hashlines[] must be non-empty.".into());
+        }
+        let lf = normalize_lf(before);
+        let had_trailing_nl = lf.ends_with('\n');
+        let mut lines: Vec<String> = if lf.is_empty() {
+            Vec::new()
+        } else {
+            let mut v: Vec<String> = lf.split('\n').map(|s| s.to_string()).collect();
+            if had_trailing_nl && v.last().map(String::is_empty).unwrap_or(false) {
+                v.pop();
+            }
+            v
+        };
+
+        let verify_anchor = |a: &str| -> Result<usize, String> {
+            let (ln, expected_hex) = parse_anchor(a)?;
+            if ln > lines.len() {
+                return Err(format!(
+                    "[HASH_MISMATCH; not_applied] Anchor {a} is out of range (file has {} lines).",
+                    lines.len()
+                ));
+            }
+            let actual = line_hash(&lines[ln - 1]);
+            if actual != expected_hex {
+                return Err(format!(
+                    "[HASH_MISMATCH; not_applied] Line {ln} changed: expected {ln}:{expected_hex}, actual {ln}:{actual}|{}",
+                    line_excerpt(&lines[ln - 1], 120)
+                ));
+            }
+            Ok(ln)
+        };
+
+        enum LinePatch {
+            Replace(usize, usize, Vec<String>),
+            InsertAt(usize, Vec<String>),
+        }
+        struct Planned {
+            slot: (usize, usize),
+            index: usize,
+            patch: LinePatch,
+        }
+
+        let mut patches: Vec<Planned> = Vec::with_capacity(ops.len());
+        for (index, op) in ops.iter().enumerate() {
+            let new_lines: Vec<String> = op
+                .content
+                .as_deref()
+                .map(|c| {
+                    let c_lf = normalize_lf(c);
+                    let trimmed = c_lf.strip_suffix('\n').unwrap_or(&c_lf);
+                    trimmed.split('\n').map(|s| s.to_string()).collect()
+                })
+                .unwrap_or_default();
+
+            let (slot, patch) = if op.op == "replace" || op.op == "delete" {
+                let s_str = op.start.as_deref().or(op.anchor.as_deref())
+                    .ok_or_else(|| format!("[INVALID_INPUT; not_applied] {} requires start anchor.", op.op))?;
+                let s_ln = verify_anchor(s_str)?;
+                let e_ln = if let Some(e_str) = op.end.as_deref() {
+                    verify_anchor(e_str)?
+                } else {
+                    s_ln
+                };
+                if e_ln < s_ln {
+                    return Err("[INVALID_INPUT; not_applied] end anchor must be >= start anchor.".into());
+                }
+                let repl = if op.op == "replace" { new_lines } else { Vec::new() };
+                ((s_ln * 2, e_ln * 2), LinePatch::Replace(s_ln - 1, e_ln, repl))
+            } else if op.op == "insert_after" {
+                let a_str = op.anchor.as_deref().or(op.start.as_deref())
+                    .ok_or_else(|| "[INVALID_INPUT; not_applied] insert_after requires anchor.".to_string())?;
+                let ln = verify_anchor(a_str)?;
+                ((ln * 2 + 1, ln * 2 + 1), LinePatch::InsertAt(ln, new_lines))
+            } else if op.op == "insert_before" {
+                let a_str = op.anchor.as_deref().or(op.start.as_deref())
+                    .ok_or_else(|| "[INVALID_INPUT; not_applied] insert_before requires anchor.".to_string())?;
+                let ln = verify_anchor(a_str)?;
+                ((ln * 2 - 1, ln * 2 - 1), LinePatch::InsertAt(ln - 1, new_lines))
+            } else {
+                return Err(format!("[INVALID_INPUT; not_applied] Unknown hashline op \"{}\".", op.op));
+            };
+            patches.push(Planned { slot, index, patch });
+        }
+
+        patches.sort_by(|a, b| a.slot.cmp(&b.slot).then(a.index.cmp(&b.index)));
+        for pair in patches.windows(2) {
+            if pair[0].slot.1 >= pair[1].slot.0 {
+                return Err(format!(
+                    "[OVERLAPPING_EDITS; not_applied] hashlines[{}] and hashlines[{}] overlap or target the same anchor point.",
+                    pair[0].index, pair[1].index
+                ));
+            }
+        }
+
+        for Planned { patch, .. } in patches.into_iter().rev() {
+            match patch {
+                LinePatch::Replace(s, e, repl) => {
+                    lines.splice(s..e, repl);
+                }
+                LinePatch::InsertAt(pos, ins) => {
+                    lines.splice(pos..pos, ins);
+                }
+            }
+        }
+
+        let mut out = lines.join("\n");
+        if had_trailing_nl && !lines.is_empty() {
+            out.push('\n');
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn hashline_forward_merge_matches_splice_reference() {
+        let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+        let mut planned_multi = 0usize;
+        let mut planned_single = 0usize;
+        let mut rejected = 0usize;
+        for _ in 0..4000 {
+            let text = random_file(&mut rng);
+            let ops = random_ops(&mut rng, &text);
+            let got = plan_hashline_edits(&text, &ops);
+            let want = plan_hashline_reference(&text, &ops);
+            assert_eq!(got, want, "text {text:?} ops {ops:?}");
+            match (&got, ops.len()) {
+                (Ok(_), 1) => planned_single += 1,
+                (Ok(_), _) => planned_multi += 1,
+                (Err(_), _) => rejected += 1,
+            }
+        }
+        // Accepted single- and multi-patch merges and the rejected paths were all exercised.
+        assert!(planned_single > 300 && planned_multi > 300 && rejected > 500, "single {planned_single} multi {planned_multi} rejected {rejected}");
+    }
+
+    /// Verbatim copy of the previous per-line `memchr` walk at the top of `build_pi_diff_windows`.
+    fn window_walk_reference(
+        lf_before: &str,
+        ranges: &[(usize, usize, Cow<'_, str>)],
+        pad: usize,
+    ) -> (usize, Option<usize>, Vec<(usize, usize, usize, usize, bool)>) {
+        use std::collections::VecDeque;
+        let bytes = lf_before.as_bytes();
+        let len = bytes.len();
+        let mut recent_starts: VecDeque<usize> = VecDeque::with_capacity(pad + 2);
+        recent_starts.push_back(0);
+        let mut cur_line: usize = 1;
+        let mut line_start: usize = 0;
+
+        let advance_to = |target: usize, line_start: &mut usize, cur_line: &mut usize, recent: &mut VecDeque<usize>| {
+            while *line_start <= target {
+                match memchr::memchr(b'\n', &bytes[*line_start..target]) {
+                    None => break,
+                    Some(rel) => {
+                        *line_start += rel + 1;
+                        *cur_line += 1;
+                        recent.push_back(*line_start);
+                        if recent.len() > pad + 1 {
+                            recent.pop_front();
+                        }
+                    }
+                }
+            }
+        };
+
+        let advance_lines = |from: usize, from_line: usize, count: usize| -> (usize, usize, bool) {
+            let mut rem = count;
+            let mut p = from;
+            let mut l = from_line;
+            loop {
+                match memchr::memchr(b'\n', &bytes[p..len]) {
+                    None => return (len, l, true),
+                    Some(rel) => {
+                        let end = p + rel + 1;
+                        if rem == 0 {
+                            return (end, l, end == len);
+                        }
+                        p = end;
+                        l += 1;
+                        rem -= 1;
+                    }
+                }
+            }
+        };
+
+        let mut raw = Vec::new();
+        let mut first_line_hint = None;
+        for (s, e, _) in ranges {
+            advance_to(*s, &mut line_start, &mut cur_line, &mut recent_starts);
+            if first_line_hint.is_none() {
+                first_line_hint = Some(cur_line);
+            }
+            let back_steps = recent_starts.len().saturating_sub(1);
+            let w_start_line = cur_line.saturating_sub(back_steps);
+            let w_char_start = *recent_starts.front().unwrap_or(&0);
+            advance_to(*e, &mut line_start, &mut cur_line, &mut recent_starts);
+            let (w_char_end, w_end_line, eof) = advance_lines(line_start, cur_line, pad);
+            raw.push((w_start_line, w_char_start, w_char_end, w_end_line, eof));
+        }
+        let total_before_lines = cur_line + count_lf(&bytes[line_start..len]);
+        (total_before_lines, first_line_hint, raw)
+    }
+
+    #[test]
+    fn newline_stream_walk_matches_per_line_reference() {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let mut single = 0usize;
+        let mut multi = 0usize;
+        for _ in 0..4000 {
+            let text = random_file(&mut rng);
+            let lf = normalize_lf(&text);
+            // Real ranges come from `find_substring`, so they always sit on character boundaries.
+            let boundaries: Vec<usize> = lf.char_indices().map(|(i, _)| i).chain(std::iter::once(lf.len())).collect();
+            let range_count = rng.below(4);
+            // Sorted, non-overlapping `(start, end)` spans on character boundaries, like planned edits
+            // (`OVERLAPPING_EDITS` rejects anything else before the window walk sees it).
+            let mut ranges: Vec<(usize, usize, Cow<'_, str>)> = Vec::new();
+            let mut cursor = 0usize;
+            for _ in 0..range_count {
+                let first = boundaries.partition_point(|&b| b < cursor);
+                let s = boundaries[first + rng.below(boundaries.len() - first)];
+                let last = boundaries.partition_point(|&b| b <= s + 40) - 1;
+                let si = boundaries.partition_point(|&b| b < s);
+                let e = boundaries[si + rng.below(last - si + 1)];
+                ranges.push((s, e, Cow::Owned(rng.below(3).to_string())));
+                cursor = e;
+            }
+            let pad = rng.below(5);
+            let (windows, max_lines, first_line) = build_pi_diff_windows(&lf, &ranges, pad);
+            let (ref_total, ref_first, ref_raw) = window_walk_reference(&lf, &ranges, pad);
+            assert_eq!(max_lines, ref_total, "text {text:?} ranges {ranges:?} pad {pad}");
+            assert_eq!(first_line, ref_first, "text {text:?} ranges {ranges:?} pad {pad}");
+            // Adjacent raw windows merge in the unchanged tail of the builder, so exact per-window values
+            // are compared for a single range; multi-range runs pin the totals and the window count bound.
+            if ranges.len() == 1 {
+                single += 1;
+                let (start_line, char_start, char_end, _end_line, eof) = ref_raw[0];
+                assert_eq!(windows.len(), 1, "text {text:?} ranges {ranges:?} pad {pad}");
+                let w = &windows[0];
+                assert_eq!(w.old_start_line, start_line, "text {text:?} ranges {ranges:?} pad {pad}");
+                assert_eq!(w.reaches_eof, eof, "text {text:?} ranges {ranges:?} pad {pad}");
+                assert_eq!(w.old_text.len(), char_end - char_start, "text {text:?} ranges {ranges:?} pad {pad}");
+                assert!(w.old_text == lf[char_start..char_end], "text {text:?} ranges {ranges:?} pad {pad}");
+            } else {
+                multi += 1;
+                assert!(windows.len() <= ref_raw.len(), "text {text:?} ranges {ranges:?} pad {pad}");
+                if let (Some(first), Some(r)) = (windows.first(), ref_raw.first()) {
+                    assert_eq!(first.old_start_line, r.0, "text {text:?} ranges {ranges:?} pad {pad}");
+                }
+                if let (Some(last), Some(r)) = (windows.last(), ref_raw.last()) {
+                    assert!(last.reaches_eof || !r.4, "text {text:?} ranges {ranges:?} pad {pad}");
+                }
+            }
+        }
+        assert!(single > 500 && multi > 500, "single {single} multi {multi}");
+    }
+
+    #[test]
+    fn whole_line_matcher_and_substring_search_match_naive_references() {
+        let mut rng = Rng(0xDEAD_BEEF_CAFE_F00D);
+        let alphabet: Vec<char> = "ab()\"'`{};\n".chars().collect();
+        for _ in 0..3000 {
+            let mut s = String::new();
+            for _ in 0..rng.below(60) {
+                s.push(alphabet[rng.below(alphabet.len())]);
+            }
+            let lines: Vec<String> = s.split('\n').map(str::to_owned).collect();
+            let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+            let pat_len = 1 + rng.below(3);
+            let pattern: Vec<String> = (0..pat_len).map(|_| lines[rng.below(lines.len())].clone()).collect();
+            let naive: Vec<usize> = (0..lines.len().saturating_sub(pat_len - 1))
+                .filter(|&p| lines[p..p + pat_len] == pattern)
+                .collect();
+            assert_eq!(find_whole_line_matches(&refs, &pattern), naive, "lines {lines:?} pattern {pattern:?}");
+            let needle: String = (0..rng.below(5)).map(|_| alphabet[rng.below(alphabet.len())]).collect();
+            assert_eq!(find_substring(&s, &needle), s.find(&needle), "hay {s:?} needle {needle:?}");
+        }
     }
 }
 

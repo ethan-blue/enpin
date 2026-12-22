@@ -22,8 +22,11 @@ export const CONFIG_FILENAME = ".enpin.json";
 function resolveConfigPathSync(dir: string): { path: string; stamp: FileStamp } | null {
   for (const name of [CONFIG_FILENAME, ".pi-charset.json"]) {
     const p = path.join(dir, name);
-    try { return { path: p, stamp: stampFromStat(statSync(p, { bigint: true })) }; }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") return null; }
+    try {
+      // `throwIfNoEntry: false` reports a missing file as undefined instead of building an Error for every probe.
+      const st = statSync(p, { bigint: true, throwIfNoEntry: false });
+      if (st) return { path: p, stamp: stampFromStat(st) };
+    } catch { return null; }
   }
   return null;
 }
@@ -504,8 +507,8 @@ export function detectProjectHints(dir: string): ProjectHint[] {
   const key = normalizePathKey(absDir);
   const stamps: (FileStamp | null)[] = HINT_FILES.map((name) => {
     try {
-      const st = statSync(path.join(absDir, name), { bigint: true });
-      return st.isFile() && st.size <= 256n * 1024n ? stampFromStat(st) : null;
+      const st = statSync(path.join(absDir, name), { bigint: true, throwIfNoEntry: false });
+      return st && st.isFile() && st.size <= 256n * 1024n ? stampFromStat(st) : null;
     } catch {
       return null;
     }
@@ -670,8 +673,8 @@ function inferFromSiblings(dir: string, targetExt: string, excludeBase: string):
       for (const f of selectSiblingEntries(entries, targetExt, excl)) {
         const abs = path.join(cur, f.name);
         try {
-          const st = statSync(abs, { bigint: true });
-          if (st.size > 0n && st.size <= 256n * 1024n) selected.push({ name: f.name, abs, stamp: stampFromStat(st) });
+          const st = statSync(abs, { bigint: true, throwIfNoEntry: false });
+          if (st && st.size > 0n && st.size <= 256n * 1024n) selected.push({ name: f.name, abs, stamp: stampFromStat(st) });
         } catch { /* unreadable sibling */ }
       }
       if (selected.length > 0) {
@@ -853,43 +856,46 @@ export function findNearestConfigSync(startDir: string): FoundConfig | null {
  * Also drops a single leading UTF-8 BOM (Node keeps it when decoding; JSON.parse rejects it). */
 export function stripJsonComments(src: string, strict = false): string {
   if (src.charCodeAt(0) === 0xfeff) src = src.slice(1);
+  const len = src.length;
+  // Literal runs between comments are copied with slice(); only string bodies and comment delimiters are walked.
   let out = "";
-  let inStr = false;
-  let quote = "";
-  for (let i = 0; i < src.length; i++) {
-    const c = src[i];
-    const n = src[i + 1];
-    if (inStr) {
-      out += c;
-      if (c === "\\") {
-        out += n ?? "";
+  let chunkStart = 0;
+  let i = 0;
+  while (i < len) {
+    const c = src.charCodeAt(i);
+    if (c === 34 || c === 39) { // " or '
+      // The literal stays inside the current chunk; a backslash always consumes the following code unit.
+      i++;
+      while (i < len) {
+        const sc = src.charCodeAt(i);
         i++;
+        if (sc === 92) i++;
+        else if (sc === c) break;
+      }
+      continue;
+    }
+    if (c === 47) { // /
+      const n = i + 1 < len ? src.charCodeAt(i + 1) : 0;
+      if (n === 47) { // //
+        out += src.slice(chunkStart, i);
+        const nl = src.indexOf("\n", i);
+        i = nl === -1 ? len : nl + 1;
+        out += "\n";
+        chunkStart = i;
         continue;
       }
-      if (c === quote) inStr = false;
-      continue;
+      if (n === 42) { // /*
+        out += src.slice(chunkStart, i);
+        const close = src.indexOf("*/", i + 2);
+        i = close === -1 ? len : close + 2;
+        if (close === -1 && strict) throw new SyntaxError("Unterminated JSON block comment");
+        chunkStart = i;
+        continue;
+      }
     }
-    if (c === '"' || c === "'") {
-      inStr = true;
-      quote = c;
-      out += c;
-      continue;
-    }
-    if (c === "/" && n === "/") {
-      while (i < src.length && src[i] !== "\n") i++;
-      out += "\n";
-      continue;
-    }
-    if (c === "/" && n === "*") {
-      i += 2;
-      while (i < src.length && !(src[i] === "*" && src[i + 1] === "/")) i++;
-      if (strict && i === src.length) throw new SyntaxError("Unterminated JSON block comment");
-      i++;
-      continue;
-    }
-    out += c;
+    i++;
   }
-  return out;
+  return out + src.slice(chunkStart);
 }
 
 export function normalizeBashMode(raw: unknown, where: string, warnings: string[]): BashTranscodeMode {
@@ -1117,21 +1123,41 @@ function scoreSpecificity(pattern: string): number {
   return score;
 }
 
-function ruleMatches(rel: string, pattern: string): boolean {
-  if (!pattern) return false;
-  const isBare = !pattern.includes("/");
-  return micromatch.isMatch(rel, pattern, isBare ? { matchBase: true } : undefined);
+interface CompiledOverride {
+  readonly rule: OverrideRule;
+  readonly score: number;
+  readonly index: number;
+  readonly match: (rel: string) => boolean;
+}
+
+// picomatch compiles a fresh RegExp for every `micromatch.isMatch` call, so matchers are compiled once per
+// config snapshot. `validateConfig` builds a fresh `overrides` array whenever the file is reloaded, which
+// retires the previous entries without any explicit invalidation.
+const compiledOverrides = new WeakMap<readonly OverrideRule[], readonly CompiledOverride[]>();
+
+function compiledOverrideMatchers(overrides: readonly OverrideRule[]): readonly CompiledOverride[] {
+  let compiled = compiledOverrides.get(overrides);
+  if (!compiled) {
+    compiled = overrides.map((rule, index) => {
+      // Identical construction to `micromatch.isMatch`: one matcher closed over the same options object.
+      const match = micromatch.matcher(rule.pattern, rule.pattern.includes("/") ? undefined : { matchBase: true });
+      return { rule, score: scoreSpecificity(rule.pattern), index, match };
+    });
+    compiledOverrides.set(overrides, compiled);
+  }
+  return compiled;
 }
 
 function pickOverride(absFilePath: string, found: FoundConfig): { rule: OverrideRule | null; score: number } {
   const { config, configDir } = found;
-  if (!config.overrides?.length) return { rule: null, score: 0 };
+  const overrides = config.overrides;
+  if (!overrides?.length) return { rule: null, score: 0 };
   const rel = path.relative(configDir, absFilePath).replace(/\\/g, "/");
-  const matched = config.overrides
-    .map((rule, index) => ({ rule, score: scoreSpecificity(rule.pattern), index }))
-    .filter((it) => ruleMatches(rel, it.rule.pattern))
-    .sort((a, b) => b.score - a.score || a.index - b.index);
-  const best = matched[0];
+  // Highest specificity wins; ties go to the earliest declared rule (same order as the former sort).
+  let best: CompiledOverride | undefined;
+  for (const it of compiledOverrideMatchers(overrides)) {
+    if (it.match(rel) && (!best || it.score > best.score)) best = it;
+  }
   return best ? { rule: best.rule, score: best.score } : { rule: null, score: 0 };
 }
 
@@ -1159,7 +1185,7 @@ export function resolveFileRule(absFilePath: string, found: FoundConfig): Resolv
     warnings.push(`${configDir}: override "${rule.pattern}" 仅设置了 writeEncoding，读编码沿用 ${sourceEncoding}`);
   }
   const force = rule?.force ?? false;
-  const writeIntent = normalizeEncoding(writeEncoding) !== normalizeEncoding(sourceEncoding) ? writeEncoding : null;
+  const writeIntent = cachedNormalizeEncoding(writeEncoding) !== cachedNormalizeEncoding(sourceEncoding) ? writeEncoding : null;
   if (isGBEncoding(writeEncoding) && isGBEncoding(sourceEncoding) && writeEncoding !== sourceEncoding) {
     if (writeEncoding.toUpperCase() === "GBK" && sourceEncoding.toUpperCase() === "GB18030") {
       warnings.push(
@@ -1193,10 +1219,22 @@ export function resolveFileRule(absFilePath: string, found: FoundConfig): Resolv
 
 function safeNormalize(label: string): string | null {
   try {
-    return normalizeEncoding(label);
+    return cachedNormalizeEncoding(label);
   } catch {
     return null;
   }
+}
+
+// `normalizeEncoding` is a pure function of its label, yet resolving one file rule consults it several times.
+const normalizedLabels = new Map<string, string>();
+function cachedNormalizeEncoding(label: string): string {
+  let normalized = normalizedLabels.get(label);
+  if (normalized === undefined) {
+    normalized = normalizeEncoding(label);
+    if (normalizedLabels.size >= 1024) normalizedLabels.clear();
+    normalizedLabels.set(label, normalized);
+  }
+  return normalized;
 }
 
 function normalizeRuleLabel(label: string | undefined): string | null {

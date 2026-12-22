@@ -561,22 +561,102 @@ function linesMatchAt(spans: SourceLines, at: number, expected: readonly string[
     expected.every((line, k) => spans.body(at + k) === line);
 }
 
-/** KMP on complete line bodies, including overlapping matches. */
-function* matchingLines(spans: SourceLines, pattern: readonly string[]): Generator<number> {
-  const prefix = new Uint32Array(pattern.length);
-  for (let i = 1, k = 0; i < pattern.length; i++) {
-    while (k && pattern[i] !== pattern[k]) k = prefix[k - 1];
-    if (pattern[i] === pattern[k]) k++;
-    prefix[i] = k;
+/** Exclusive body end of the line starting at `start`: before `\n`/`\r\n`, or the end of `text` (mirrors SourceLines). */
+function lineBodyEnd(text: string, start: number): number {
+  const nl = text.indexOf("\n", start);
+  if (nl === -1) return text.length;
+  return nl > start && text.charCodeAt(nl - 1) === 13 ? nl - 1 : nl;
+}
+
+/** True when the line starting at `start` consists of exactly the body `expected` (no slicing involved). */
+function lineEqualsAt(text: string, start: number, expected: string): boolean {
+  return lineBodyEnd(text, start) - start === expected.length && text.startsWith(expected, start);
+}
+
+/** Start offset of every line of `text` (no phantom line after a trailing newline, matching SourceLines). */
+function lineStartOffsets(text: string): Int32Array {
+  const starts: number[] = [];
+  const len = text.length;
+  for (let pos = 0; pos < len; ) {
+    starts.push(pos);
+    const nl = text.indexOf("\n", pos);
+    if (nl === -1) break;
+    pos = nl + 1;
   }
-  for (let i = 0, k = 0; i < spans.length; i++) {
-    const line = spans.body(i);
-    while (k && line !== pattern[k]) k = prefix[k - 1];
-    if (line === pattern[k]) k++;
-    if (k === pattern.length) {
-      yield i + 1 - k;
-      k = prefix[k - 1];
+  return Int32Array.from(starts);
+}
+
+/** 0-based index of the line starting exactly at `offset`, which must be a real line start. */
+function indexOfLineStart(starts: Int32Array, offset: number): number {
+  let lo = 0;
+  let hi = starts.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (starts[mid] < offset) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+/** 0-based index of the line containing `offset`. */
+function lineContaining(starts: Int32Array, offset: number): number {
+  let lo = 0;
+  let hi = starts.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (starts[mid] <= offset) lo = mid + 1;
+    else hi = mid;
+  }
+  // `lo` is the first line starting after `offset`; the containing line precedes it (or is the last line).
+  return starts[lo] <= offset ? lo : lo - 1;
+}
+
+/**
+ * All 0-based line indexes where `pattern` occurs as complete consecutive lines, overlapping matches included.
+ * The longest pattern line anchors a native `indexOf` scan; each candidate is then verified against its
+ * neighbouring lines in place, so a hunk costs one substring scan instead of one slice-and-compare per file line.
+ */
+function* matchingLines(before: string, starts: Int32Array, pattern: readonly string[]): Generator<number> {
+  const count = pattern.length;
+  const len = before.length;
+  let anchor = 0;
+  for (let k = 1; k < count; k++) if (pattern[k].length > pattern[anchor].length) anchor = k;
+  const needle = pattern[anchor];
+  for (let from = 0; from <= len; ) {
+    let at: number;
+    if (needle.length > 0) {
+      at = before.indexOf(needle, from);
+      if (at === -1) break;
+    } else if (from === 0) {
+      at = 0;
+    } else {
+      // Only line starts can carry an empty anchor line.
+      const nl = before.indexOf("\n", from - 1);
+      if (nl === -1) break;
+      at = nl + 1;
     }
+    from = at + 1;
+    // No line starts at or after the end of the text.
+    if (at >= len) break;
+    if (at > 0 && before.charCodeAt(at - 1) !== 10) continue;
+    if (!lineEqualsAt(before, at, needle)) continue;
+    let ok = true;
+    // Lines before the anchor: `start` is the start of line k + 1 and its preceding `\n` sits at start - 1.
+    let start = at;
+    for (let k = anchor - 1; k >= 0; k--) {
+      if (start === 0) { ok = false; break; }
+      start = start > 1 ? before.lastIndexOf("\n", start - 2) + 1 : 0;
+      if (!lineEqualsAt(before, start, pattern[k])) { ok = false; break; }
+    }
+    // Lines after the anchor.
+    let next = at;
+    for (let k = anchor + 1; ok && k < count; k++) {
+      const nl = before.indexOf("\n", next);
+      next = nl === -1 ? -1 : nl + 1;
+      if (next < 0 || next >= len) { ok = false; break; }
+      if (!lineEqualsAt(before, next, pattern[k])) ok = false;
+    }
+    if (ok) yield indexOfLineStart(starts, at) - anchor;
   }
 }
 
@@ -596,6 +676,9 @@ export function planHunks(before: string, hunks: readonly PatchHunk[]): PlannedT
   }
 
   const matched: MatchedHunk[] = [];
+  // Built on first use: only hunks that miss their line anchor need the whole-file search.
+  let lineStarts: Int32Array | null = null;
+  const lineStartIndex = (): Int32Array => (lineStarts ??= lineStartOffsets(before));
 
   for (let hi = 0; hi < hunks.length; hi++) {
     const h = hunks[hi];
@@ -642,10 +725,16 @@ export function planHunks(before: string, hunks: readonly PatchHunk[]): PlannedT
     // 3. Scope-narrowed or whole-file exact unique search (handles Codex `@@` and shifted unified hunks).
     let headerLine = -1;
     if (h.header) {
-      for (let pos = 0; pos < spans.length; pos++) {
-        if (!spans.body(pos).includes(h.header)) continue;
-        if (headerLine !== -1) { headerLine = -1; break; }
-        headerLine = pos;
+      // The unique line containing the header text narrows the scope; native indexOf finds candidates without
+      // slicing every line. A second distinct containing line disables the scope, exactly as before.
+      const starts = lineStartIndex();
+      let pos = before.indexOf(h.header);
+      if (pos !== -1) {
+        let containing = lineContaining(starts, pos);
+        for (pos = before.indexOf(h.header, pos + 1); pos !== -1; pos = before.indexOf(h.header, pos + 1)) {
+          if (lineContaining(starts, pos) !== containing) { containing = -1; break; }
+        }
+        headerLine = containing;
       }
     }
     let count = 0;
@@ -653,7 +742,7 @@ export function planHunks(before: string, hunks: readonly PatchHunk[]): PlannedT
     let afterCount = 0;
     let after = -1;
     let immediate = -1;
-    for (const pos of matchingLines(spans, h.oldLines)) {
+    for (const pos of matchingLines(before, lineStartIndex(), h.oldLines)) {
       count++;
       if (firstHits.length < 6) firstHits.push(pos);
       if (headerLine >= 0 && pos >= headerLine) {

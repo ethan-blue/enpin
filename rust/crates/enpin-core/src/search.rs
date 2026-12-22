@@ -11,7 +11,7 @@
 //!   overflows into a bounded dirty overlay, while large files (> 2 MiB) stay tracked on a sidecar list
 //!   so they are never silently omitted.
 
-use crate::encoding::{decode_strict, is_image_header, FileKind};
+use crate::encoding::{decode_strict, decode_utf16_strict, is_image_header, normalize_encoding, FileKind};
 use crate::hashline::line_hash;
 use crate::lock::{canonical_lock_path, normalize_path_key};
 use crate::read_view::{extract_all_symbols, SymbolEntry};
@@ -25,7 +25,9 @@ use rayon::prelude::*;
 use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as _;
 use std::fs::{self, File};
+use std::hash::BuildHasherDefault;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -38,6 +40,10 @@ const MAX_GREP_LINE_LEN: usize = 500;
 const MAX_INDEX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const DEFAULT_MAX_INDEX_MEM_BYTES: usize = 64 * 1024 * 1024;
 const MAX_INDEX_ROOTS: usize = 4;
+/// Upper bound on the read buffer reserved from a walked file size before the read proves it.
+const MAX_PRESIZE_BYTES: u64 = 256 * 1024 * 1024;
+/// Below this many candidates, per-file `stat` validation stays serial (cheaper than a rayon fork/join).
+const PARALLEL_STAT_THRESHOLD: usize = 32;
 
 #[derive(Debug, Clone, Default)]
 pub struct SearchQuery {
@@ -94,12 +100,73 @@ pub struct SearchOutput {
     pub stats: SearchStats,
 }
 
+/// One byte-level matcher: a single needle (`memchr::memmem`) or a needle set (`aho-corasick`).
+/// Both answer exact byte-substring containment, so they never produce false negatives.
+enum ByteMatcher {
+    Single(Box<memmem::Finder<'static>>),
+    Multi(AhoCorasick),
+}
+
+impl ByteMatcher {
+    /// `needles` must be non-empty. `ignore_case` requires ASCII-only needles (callers guarantee it);
+    /// `aho-corasick` folds ASCII letters byte-wise, which is also correct inside UTF-16LE/BE units.
+    /// `None` when the automaton exceeds its size limits; callers then skip prefiltering entirely.
+    fn build(mut needles: Vec<Vec<u8>>, ignore_case: bool) -> Option<Self> {
+        if needles.len() == 1 && !ignore_case {
+            return Some(Self::Single(Box::new(memmem::Finder::new(&needles.pop().unwrap()).into_owned())));
+        }
+        AhoCorasickBuilder::new()
+            .ascii_case_insensitive(ignore_case)
+            .build(&needles)
+            .ok()
+            .map(Self::Multi)
+    }
+
+    #[inline]
+    fn is_match(&self, raw: &[u8]) -> bool {
+        match self {
+            Self::Single(f) => f.find(raw).is_some(),
+            Self::Multi(ac) => ac.is_match(raw),
+        }
+    }
+}
+
+/// UTF-16 endianness declared by a BOM. `FF FE 00 00` is the UTF-32LE signature, not UTF-16.
+fn utf16_bom_endian(raw: &[u8]) -> Option<bool> {
+    if raw.len() >= 4 && raw[0] == 0xFF && raw[1] == 0xFE && raw[2] == 0 && raw[3] == 0 {
+        return None;
+    }
+    if raw.starts_with(&[0xFF, 0xFE]) {
+        Some(true)
+    } else if raw.starts_with(&[0xFE, 0xFF]) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// UTF-16 endianness a decode policy forces onto BOM-less files (`force: true` + UTF-16 source).
+fn forced_utf16_endian(policy: &DecodePolicy) -> Option<bool> {
+    if !policy.force {
+        return None;
+    }
+    match policy.source.as_deref().and_then(|s| normalize_encoding(s).ok()) {
+        Some("UTF-16LE") => Some(true),
+        Some("UTF-16BE") => Some(false),
+        _ => None,
+    }
+}
+
 /// Multi-encoding SIMD raw-byte prefilter: rejects non-matching files BEFORE decoding or allocating UTF-8 Strings.
-/// Never produces false negatives for UTF-8, ASCII, GBK, GB18030, Big5, Shift_JIS, EUC-KR, or EUC-JP;
-/// files with UTF-16 BOM bypass the prefilter and decode directly.
-enum RawBytePrefilter {
-    SingleMemmem(memmem::Finder<'static>),
-    MultiAho(AhoCorasick),
+/// Never produces false negatives for UTF-8, ASCII, GBK, GB18030, Big5, Shift_JIS, EUC-KR, or EUC-JP.
+/// UTF-16 files (by BOM, or under a forced UTF-16 policy) are matched against the UTF-16LE/BE code-unit
+/// spelling of the same needles, so they are also rejected without decoding; an odd-offset byte match can
+/// only be a false positive, which the decoded matcher then discards.
+struct RawBytePrefilter {
+    /// UTF-8 + CJK double-byte spellings, applied to every file that is not UTF-16.
+    utf8_dbcs: ByteMatcher,
+    utf16_le: ByteMatcher,
+    utf16_be: ByteMatcher,
 }
 
 impl RawBytePrefilter {
@@ -146,27 +213,45 @@ impl RawBytePrefilter {
         if needles.is_empty() {
             return None;
         }
-        if needles.len() == 1 && !ignore_case {
-            let owned = needles.remove(0);
-            return Some(Self::SingleMemmem(memmem::Finder::new(&owned).into_owned()));
-        }
-        AhoCorasickBuilder::new()
-            .ascii_case_insensitive(ignore_case)
-            .build(&needles)
-            .ok()
-            .map(Self::MultiAho)
+        let utf16_needles = |little_endian: bool| -> Vec<Vec<u8>> {
+            let mut out: Vec<Vec<u8>> = Vec::new();
+            let mut seen = HashSet::new();
+            for br in branches {
+                let mut bytes = Vec::with_capacity(br.len() * 2);
+                for unit in br.encode_utf16() {
+                    bytes.extend_from_slice(&if little_endian { unit.to_le_bytes() } else { unit.to_be_bytes() });
+                }
+                if !bytes.is_empty() && seen.insert(bytes.clone()) {
+                    out.push(bytes);
+                }
+            }
+            out
+        };
+        Some(Self {
+            utf8_dbcs: ByteMatcher::build(needles, ignore_case)?,
+            utf16_le: ByteMatcher::build(utf16_needles(true), ignore_case)?,
+            utf16_be: ByteMatcher::build(utf16_needles(false), ignore_case)?,
+        })
     }
 
     #[inline]
+    fn utf16_matcher(&self, little_endian: bool) -> &ByteMatcher {
+        if little_endian { &self.utf16_le } else { &self.utf16_be }
+    }
+
+    /// BOM-aware, policy-free check: UTF-16 files use their UTF-16 code-unit spelling of the needles.
+    #[inline]
     fn may_match(&self, raw: &[u8]) -> bool {
-        // UTF-16 BOM files have 2-byte code units and bypass byte-level single/DBCS prefiltering.
-        if raw.len() >= 2 && ((raw[0] == 0xFF && raw[1] == 0xFE) || (raw[0] == 0xFE && raw[1] == 0xFF)) {
-            return true;
+        match utf16_bom_endian(raw) {
+            Some(little_endian) => self.utf16_matcher(little_endian).is_match(raw),
+            None => self.utf8_dbcs.is_match(raw),
         }
-        match self {
-            Self::SingleMemmem(f) => f.find(raw).is_some(),
-            Self::MultiAho(ac) => ac.is_match(raw),
-        }
+    }
+
+    /// Last word after `may_match` rejected: a policy forcing UTF-16 decodes BOM-less files as UTF-16,
+    /// so the file is kept only if its UTF-16 spelling matches.
+    fn may_match_forced_utf16(&self, raw: &[u8], policy: &DecodePolicy) -> bool {
+        forced_utf16_endian(policy).is_some_and(|little_endian| self.utf16_matcher(little_endian).is_match(raw))
     }
 }
 
@@ -205,11 +290,22 @@ impl IndexedDoc {
         if raw.is_empty() || is_image_header(raw) {
             return None;
         }
-        let v = policy.classify(raw);
-        if v.kind == FileKind::Binary || v.kind == FileKind::Unknown {
-            return None;
-        }
-        let text = decode_strict(raw, &v.encoding)?;
+        // A UTF-16 BOM decides the codec outright (it stands even under a forced policy), so decode once
+        // instead of validating the whole body inside `classify` and decoding it again. The outcome is
+        // identical: a malformed body is `Unknown` for the classifier and `None` here.
+        let (text, encoding) = match utf16_bom_endian(raw) {
+            Some(little_endian) => (
+                decode_utf16_strict(raw, little_endian)?,
+                if little_endian { "UTF-16LE" } else { "UTF-16BE" }.to_string(),
+            ),
+            None => {
+                let v = policy.classify(raw);
+                if v.kind == FileKind::Binary || v.kind == FileKind::Unknown {
+                    return None;
+                }
+                (decode_strict(raw, &v.encoding)?, v.encoding)
+            }
+        };
         let line_starts = compute_line_starts(&text);
         let symbols = if extract_syms {
             extract_all_symbols(&text, &abs_path).1
@@ -226,7 +322,7 @@ impl IndexedDoc {
             abs_path,
             rel_path,
             stamp,
-            _encoding: v.encoding,
+            _encoding: encoding,
             text: Arc::new(text),
             line_starts,
             symbols,
@@ -251,7 +347,7 @@ impl IndexedDoc {
             }
         }
         let stamp = FileStamp::from_meta(&meta);
-        let raw = fs::read(&abs_path).ok()?;
+        let raw = read_file_sized(&abs_path, Some(meta.len()))?;
         Self::from_raw_bytes(root, abs_path, stamp, &raw, policy, extract_syms)
     }
 
@@ -265,7 +361,7 @@ impl IndexedDoc {
         if stamp.size == 0 {
             return None;
         }
-        let raw = fs::read(&abs_path).ok()?;
+        let raw = read_file_sized(&abs_path, Some(stamp.size))?;
         Self::from_raw_bytes(root, abs_path, stamp, &raw, policy, extract_syms)
     }
 
@@ -310,28 +406,114 @@ fn compute_line_starts(text: &str) -> Vec<usize> {
     starts
 }
 
+/// Read a whole file into a fresh buffer pre-sized from `size_hint` (the walked or queried size), so
+/// multi-MiB files never pay the doubling-growth reallocation chain of a blind `read_to_end`.
+fn read_file_sized(path: &Path, size_hint: Option<u64>) -> Option<Vec<u8>> {
+    let mut f = File::open(path).ok()?;
+    let mut buf = Vec::new();
+    if let Some(size) = size_hint {
+        // Cap the reservation so a stale hint cannot trigger a huge allocation before the read proves it.
+        buf.try_reserve(size.min(MAX_PRESIZE_BYTES) as usize).ok()?;
+    }
+    f.read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
+/// Live `FileStamp` of a path for freshness validation. On Windows this is one
+/// `GetFileAttributesExW` query instead of `fs::metadata`, which opens the file first (the same
+/// cheap probe `store::matches_live_fast_metadata` relies on); any failure falls back to `fs::metadata`
+/// so long paths and exotic reparse points keep the exact `fs::metadata` semantics.
+fn live_file_stamp(path: &Path) -> Option<FileStamp> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileAttributesExW, GetFileExInfoStandard, WIN32_FILE_ATTRIBUTE_DATA,
+        };
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut data: WIN32_FILE_ATTRIBUTE_DATA = unsafe { std::mem::zeroed() };
+        let ok = unsafe {
+            GetFileAttributesExW(wide.as_ptr(), GetFileExInfoStandard, (&mut data as *mut WIN32_FILE_ATTRIBUTE_DATA).cast())
+        };
+        if ok != 0 {
+            // Field-for-field identical to the Windows branch of `FileStamp::from_meta`.
+            return Some(FileStamp {
+                size: ((data.nFileSizeHigh as u64) << 32) | data.nFileSizeLow as u64,
+                mtime_ns: (((data.ftLastWriteTime.dwHighDateTime as u64) << 32)
+                    | data.ftLastWriteTime.dwLowDateTime as u64) as u128,
+                dev: data.dwFileAttributes as u64,
+                ino: ((data.ftCreationTime.dwHighDateTime as u64) << 32) | data.ftCreationTime.dwLowDateTime as u64,
+            });
+        }
+    }
+    fs::metadata(path).ok().map(|m| FileStamp::from_meta(&m))
+}
+
+/// Whether an indexed document still matches its on-disk stamp (dirty flag, then one live `stat`).
+fn doc_is_current(doc: &IndexedDoc) -> bool {
+    !doc.dirty && live_file_stamp(&doc.abs_path).is_some_and(|live| live == doc.stamp)
+}
+
+/// Validate many documents concurrently. Each candidate still gets its own live `stat`; only the
+/// waiting is parallel, so the freshness contract is unchanged.
+fn docs_are_current(docs: &[Arc<IndexedDoc>]) -> Vec<bool> {
+    if docs.len() < PARALLEL_STAT_THRESHOLD {
+        return docs.iter().map(|doc| doc_is_current(doc)).collect();
+    }
+    docs.par_iter().map(|doc| doc_is_current(doc)).collect()
+}
+
 #[inline]
 fn pack_trigram(a: u8, b: u8, c: u8) -> u32 {
     ((a as u32) << 16) | ((b as u32) << 8) | (c as u32)
 }
 
-/// Extract deduplicated lowercase UTF-8 byte trigrams for fast candidate filtering.
+/// Fx-style hash for `u32` trigram keys: SipHash costs more than the probe it protects, and the key is
+/// already a compact 24-bit value. Rotating the product feeds the high bits into hashbrown's bucket
+/// index (bits 7 and up) so all three bytes influence bucket placement.
+#[derive(Default, Clone, Copy)]
+struct TriHasher(u64);
+
+impl std::hash::Hasher for TriHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        // `Hash for u32` only calls `write_u32`; keep the trait total with FNV-1a for any other key width.
+        for &b in bytes {
+            self.0 = (self.0 ^ b as u64).wrapping_mul(0x0100_0193);
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (i as u64).wrapping_mul(0x517C_C1B7_2722_0A95).rotate_left(26);
+    }
+}
+
+type TriMap = HashMap<u32, Vec<u32>, BuildHasherDefault<TriHasher>>;
+
+/// Extract deduplicated sorted lowercase UTF-8 byte trigrams for candidate filtering. Raw trigrams
+/// repeat ~6x inside source text, so a fast-hashed set drops duplicates before the sort and only the
+/// unique keys are ordered.
 fn extract_doc_trigrams(text: &str) -> Vec<u32> {
     let bytes = text.as_bytes();
     if bytes.len() < 3 {
         return Vec::new();
     }
-    let mut tris = Vec::with_capacity(bytes.len().min(65536));
+    let mut set: HashSet<u32, BuildHasherDefault<TriHasher>> = HashSet::default();
     let mut a = bytes[0].to_ascii_lowercase();
     let mut b = bytes[1].to_ascii_lowercase();
     for &raw_c in &bytes[2..] {
         let c = raw_c.to_ascii_lowercase();
-        tris.push(pack_trigram(a, b, c));
+        set.insert(pack_trigram(a, b, c));
         a = b;
         b = c;
     }
+    let mut tris: Vec<u32> = set.into_iter().collect();
     tris.sort_unstable();
-    tris.dedup();
     tris
 }
 
@@ -622,8 +804,10 @@ fn icase_branch_variants(branches: &[String], ignore_case: bool) -> Option<Vec<S
     Some(out)
 }
 
-fn intersect_sorted(a: &[u32], b: &[u32]) -> Vec<u32> {
-    let mut out = Vec::with_capacity(a.len().min(b.len()));
+/// Two-pointer intersection of two ascending lists into `out` (cleared first).
+fn intersect_sorted_into(a: &[u32], b: &[u32], out: &mut Vec<u32>) {
+    out.clear();
+    out.reserve(a.len().min(b.len()));
     let (mut i, mut j) = (0, 0);
     while i < a.len() && j < b.len() {
         if a[i] == b[j] {
@@ -636,7 +820,71 @@ fn intersect_sorted(a: &[u32], b: &[u32]) -> Vec<u32> {
             j += 1;
         }
     }
-    out
+}
+
+/// Postings map sharded by the high byte of the trigram key (its first lowercased byte). Sharding lets
+/// the initial merge over every document run one shard per rayon task with no serial rehash, while
+/// lookups and incremental updates touch exactly one shard. Posting lists are ascending by `doc_id`.
+struct TrigramIndex {
+    shards: Box<[TriMap]>,
+}
+
+impl TrigramIndex {
+    /// Build from path-ordered documents; a document's `doc_id` is its index, so every posting list
+    /// comes out ascending. Each document list is already sorted, so a shard takes one binary-searched range.
+    fn build(parsed: &[(IndexedDoc, Vec<u32>)]) -> Self {
+        let shards = (0..256u32)
+            .into_par_iter()
+            .map(|high| {
+                let (lo, hi) = (high << 16, (high + 1) << 16);
+                let mut map = TriMap::default();
+                for (doc_id, (_, tris)) in parsed.iter().enumerate() {
+                    let a = tris.partition_point(|t| *t < lo);
+                    let b = tris.partition_point(|t| *t < hi);
+                    for tri in &tris[a..b] {
+                        map.entry(*tri).or_default().push(doc_id as u32);
+                    }
+                }
+                map
+            })
+            .collect();
+        Self { shards }
+    }
+
+    #[inline]
+    fn shard(&self, tri: u32) -> &TriMap {
+        &self.shards[(tri >> 16) as usize]
+    }
+
+    #[inline]
+    fn shard_mut(&mut self, tri: u32) -> &mut TriMap {
+        &mut self.shards[(tri >> 16) as usize]
+    }
+
+    #[inline]
+    fn get(&self, tri: u32) -> Option<&[u32]> {
+        self.shard(tri).get(&tri).map(Vec::as_slice)
+    }
+
+    /// Insert `doc_id` keeping its posting list ascending.
+    fn add(&mut self, tri: u32, doc_id: u32) {
+        let list = self.shard_mut(tri).entry(tri).or_default();
+        let pos = list.partition_point(|id| *id < doc_id);
+        list.insert(pos, doc_id);
+    }
+
+    /// Remove `doc_id`; a posting list emptied here drops its key.
+    fn remove(&mut self, tri: u32, doc_id: u32) {
+        let shard = self.shard_mut(tri);
+        if let Some(list) = shard.get_mut(&tri) {
+            if let Ok(pos) = list.binary_search(&doc_id) {
+                list.remove(pos);
+            }
+            if list.is_empty() {
+                shard.remove(&tri);
+            }
+        }
+    }
 }
 
 /// Expand single-level brace globs (`*.{c,h}` -> `["*.c", "*.h"]`) so brace filters match ripgrep behavior.
@@ -764,9 +1012,7 @@ struct LiveWatcher {
 }
 
 fn policy_file_stamp(path: &Path) -> Option<(u64, u128)> {
-    fs::metadata(path)
-        .ok()
-        .map(|m| (m.len(), FileStamp::from_meta(&m).mtime_ns))
+    live_file_stamp(path).map(|stamp| (stamp.size, stamp.mtime_ns))
 }
 
 impl LiveWatcher {
@@ -899,7 +1145,7 @@ struct RootIndex {
     path_to_id: HashMap<String, u32>,
     /// Files > MAX_INDEX_FILE_BYTES tracked separately so they are NEVER excluded from search!
     large_files: HashMap<String, PathBuf>,
-    trigrams: HashMap<u32, Vec<u32>>,
+    trigrams: TrigramIndex,
     symbols: HashMap<String, Vec<(u32, usize, usize)>>,
     dirty_ids: HashSet<u32>,
     reachable_scopes: Mutex<HashMap<PathBuf, bool>>,
@@ -1013,23 +1259,20 @@ impl RootIndex {
             })
             .collect();
 
+        // One shard per rayon task merges every posting in parallel; documents are path-ordered, so each
+        // posting list is ascending by `doc_id`.
+        let trigrams = TrigramIndex::build(&parsed);
+
         let mut docs: Vec<Option<Arc<IndexedDoc>>> = Vec::with_capacity(parsed.len());
         let mut path_to_id: HashMap<String, u32> = HashMap::with_capacity(parsed.len());
-        let mut trigrams: HashMap<u32, Vec<u32>> = HashMap::new();
         let symbols: HashMap<String, Vec<(u32, usize, usize)>> = HashMap::new();
         let mut mem_bytes: usize = 0;
         let budget_exceeded = exceeded.load(Ordering::Acquire);
 
         for (doc, tris) in parsed {
             check_cancel(cancel)?;
-            let est_doc_mem = doc.text.len() + doc.line_starts.len() * 8 + tris.len() * 4;
-            let doc_id = docs.len() as u32;
-            let key = normalize_path_key(&doc.abs_path);
-            path_to_id.insert(key, doc_id);
-            for tri in tris {
-                trigrams.entry(tri).or_default().push(doc_id);
-            }
-            mem_bytes += est_doc_mem;
+            path_to_id.insert(normalize_path_key(&doc.abs_path), docs.len() as u32);
+            mem_bytes += doc.text.len() + doc.line_starts.len() * 8 + tris.len() * 4;
             docs.push(Some(Arc::new(doc)));
         }
 
@@ -1085,14 +1328,7 @@ impl RootIndex {
         let est_old = old.text.len() + old.line_starts.len() * 8 + old_tris.len() * 4;
         self.mem_bytes = self.mem_bytes.saturating_sub(est_old);
         for tri in old_tris {
-            if let Some(list) = self.trigrams.get_mut(&tri) {
-                if let Ok(pos) = list.binary_search(&doc_id) {
-                    list.remove(pos);
-                }
-                if list.is_empty() {
-                    self.trigrams.remove(&tri);
-                }
-            }
+            self.trigrams.remove(tri, doc_id);
         }
         if !old.symbols.is_empty() {
             for sym in &old.symbols {
@@ -1181,9 +1417,7 @@ impl RootIndex {
                             id
                         });
                         for tri in tris {
-                            let list = self.trigrams.entry(tri).or_default();
-                            let pos = list.partition_point(|id| *id < doc_id);
-                            list.insert(pos, doc_id);
+                            self.trigrams.add(tri, doc_id);
                         }
                         for sym in &fresh.symbols {
                             self.symbols.entry(sym.name.clone()).or_default().push((doc_id, sym.start_line, sym.end_line));
@@ -1289,15 +1523,14 @@ impl RootIndex {
                 let p = entry.into_path();
                 let key = normalize_path_key(&p);
                 live_keys.insert(key.clone());
-                let Ok(meta) = fs::metadata(&p) else { continue };
-                if meta.len() > MAX_INDEX_FILE_BYTES {
+                let Some(stamp) = live_file_stamp(&p) else { continue };
+                if stamp.size > MAX_INDEX_FILE_BYTES {
                     if let Some(&id) = self.path_to_id.get(&key) {
                         self.tombstone_doc(id);
                     }
                     new_large.insert(key, p);
                     continue;
                 }
-                let stamp = FileStamp::for_path(&p, &meta);
                 // A changed .enpin.json in any ancestor alters the decode hint: such files re-decode
                 // even though their bytes and mtime did not change.
                 let cur_hint = store.map(|s| s.config_hint_for_file(&p)).unwrap_or_default();
@@ -1377,19 +1610,7 @@ impl RootIndex {
 
     fn ensure_fresh(&mut self, doc_id: u32, store: Option<&CharsetStore>) -> Option<&Arc<IndexedDoc>> {
         let idx = doc_id as usize;
-        let need_reload = match self.docs.get(idx)?.as_ref() {
-            None => return None,
-            Some(doc) => {
-                if doc.dirty {
-                    true
-                } else {
-                    match fs::metadata(&doc.abs_path) {
-                        Ok(m) => FileStamp::for_path(&doc.abs_path, &m) != doc.stamp,
-                        Err(_) => true,
-                    }
-                }
-            }
-        };
+        let need_reload = !doc_is_current(self.docs.get(idx)?.as_ref()?);
         if need_reload {
             let abs = self.docs[idx].as_ref()?.abs_path.clone();
             self.upsert_or_remove_path(&abs, store);
@@ -1397,35 +1618,43 @@ impl RootIndex {
         self.docs[idx].as_ref()
     }
 
+    /// Sorted document IDs that may contain any of the literal `branches` (conservative; the real matcher
+    /// runs on every candidate). `None` when a branch is too short to filter (< 3 bytes).
     fn candidate_ids_for_branches(&self, branches: &[String]) -> Option<Vec<u32>> {
-        let mut union_set: HashSet<u32> = HashSet::new();
-        for b in branches {
+        // Intersect one branch's posting lists smallest-first; `None` marks an unfilterable branch.
+        let branch_ids = |b: &str, scratch: &mut Vec<u32>| -> Option<Vec<u32>> {
             let tris = query_trigrams(b);
             if tris.is_empty() {
                 return None;
             }
             let mut lists: Vec<&[u32]> = Vec::with_capacity(tris.len());
             for tri in tris {
-                match self.trigrams.get(&tri) {
-                    Some(list) if !list.is_empty() => lists.push(list.as_slice()),
-                    _ => {
-                        lists.clear();
-                        break;
-                    }
+                match self.trigrams.get(tri) {
+                    Some(list) if !list.is_empty() => lists.push(list),
+                    // A trigram absent from the index cannot occur in any indexed document.
+                    _ => return Some(Vec::new()),
                 }
-            }
-            if lists.is_empty() {
-                continue;
             }
             lists.sort_by_key(|l| l.len());
             let mut cur = lists[0].to_vec();
             for next in &lists[1..] {
-                cur = intersect_sorted(&cur, next);
+                intersect_sorted_into(&cur, next, scratch);
+                std::mem::swap(&mut cur, scratch);
                 if cur.is_empty() {
                     break;
                 }
             }
-            union_set.extend(cur);
+            Some(cur)
+        };
+        let mut scratch: Vec<u32> = Vec::new();
+        let first = branch_ids(&branches[0], &mut scratch)?;
+        if branches.len() == 1 {
+            // A single intersection is already sorted; skip the union set and the re-sort.
+            return Some(first);
+        }
+        let mut union_set: HashSet<u32> = first.into_iter().collect();
+        for b in &branches[1..] {
+            union_set.extend(branch_ids(b, &mut scratch)?);
         }
         let mut out: Vec<u32> = union_set.into_iter().collect();
         out.sort_unstable();
@@ -1790,9 +2019,11 @@ impl SearchEngine {
                         let mem_bytes = idx_ro.mem_bytes;
                         let large_rels: Vec<String> =
                             large_paths.iter().map(|lp| root_relative_path(lp, &workspace)).collect();
-                        // Validate and snapshot every indexed candidate under the read lock, then release it
-                        // before any file I/O so scanning > 2 MiB files never blocks writers on this root.
+                        // Snapshot every indexed candidate under the read lock, then validate them with one live
+                        // stat each (concurrently for wide candidate sets) and release the lock before any file
+                        // I/O so scanning > 2 MiB files never blocks writers on this root.
                         let mut ordered: Vec<ScanCandidate> = Vec::with_capacity(cand_ids.len() + large_paths.len());
+                        let mut snapshots: Vec<Arc<IndexedDoc>> = Vec::with_capacity(cand_ids.len());
                         let mut saw_stale = false;
                         for doc_id in cand_ids {
                             let Some(doc) = idx_ro.docs.get(doc_id as usize).and_then(|d| d.as_ref()) else {
@@ -1805,17 +2036,14 @@ impl SearchEngine {
                                 saw_stale = true;
                                 break;
                             }
-                            match fs::metadata(&doc.abs_path) {
-                                Ok(m) if FileStamp::from_meta(&m) == doc.stamp => {}
-                                _ => {
-                                    saw_stale = true;
-                                    break;
-                                }
-                            }
-                            ordered.push(ScanCandidate::Indexed(Arc::clone(doc)));
+                            snapshots.push(Arc::clone(doc));
+                        }
+                        if !saw_stale {
+                            saw_stale = docs_are_current(&snapshots).into_iter().any(|fresh| !fresh);
                         }
                         if !saw_stale {
                             // Merge large files into path order so `limit` truncation matches a bypass scan.
+                            ordered.extend(snapshots.into_iter().map(ScanCandidate::Indexed));
                             ordered.extend((0..large_paths.len()).map(ScanCandidate::Large));
                             order_candidates(&mut ordered, &large_rels);
                         }
@@ -1960,12 +2188,17 @@ impl SearchEngine {
                 .enumerate()
                 .filter_map(|(i, d)| d.as_ref().filter(|doc| doc.abs_path.starts_with(&target)).map(|_| i as u32))
                 .collect();
-            let mut docs_snapshot: Vec<(Arc<IndexedDoc>, Option<String>)> = Vec::with_capacity(live_ids.len());
-            for doc_id in live_ids {
+            // Validate every live document with one concurrent stat pass, then reload only the stale ones
+            // under the write lock: the same per-document freshness check without serializing the syscalls.
+            let live: Vec<Arc<IndexedDoc>> = live_ids.iter().filter_map(|&id| idx.docs[id as usize].clone()).collect();
+            let fresh = docs_are_current(&live);
+            let mut docs_snapshot: Vec<(Arc<IndexedDoc>, Option<String>)> = Vec::with_capacity(live.len());
+            for ((doc_id, doc), is_fresh) in live_ids.into_iter().zip(live).zip(fresh) {
                 if cancelled(&query.cancel) {
                     return Err("[CANCELLED; not_applied] Search cancelled.".to_string());
                 }
-                if let Some(doc) = idx.ensure_fresh(doc_id, store).cloned() {
+                let doc = if is_fresh { Some(doc) } else { idx.ensure_fresh(doc_id, store).cloned() };
+                if let Some(doc) = doc {
                     if let Some(relative) = doc.relative_to(&target, &workspace) {
                         let scoped = match relative {
                             std::borrow::Cow::Borrowed(_) => None,
@@ -2017,6 +2250,7 @@ impl SearchEngine {
                         &target,
                         lp,
                         &mut buf,
+                        true,
                         prefilter.as_ref(),
                         finder.as_ref(),
                         regex.as_ref(),
@@ -2180,7 +2414,7 @@ impl SearchEngine {
                                 }
                             }
                             checked += 1;
-                            let Some(doc) = load_search_doc(&scope, lp, &mut buf, prefilter, store) else {
+                            let Some(doc) = load_search_doc(&scope, lp, &mut buf, true, prefilter, store) else {
                                 continue;
                             };
                             push_paged_doc_hits(
@@ -2279,7 +2513,7 @@ impl SearchEngine {
                     }
                 }
                 checked += 1;
-                let Some(doc) = load_search_doc(&scope, lp, &mut buf, prefilter, store) else {
+                let Some(doc) = load_search_doc(&scope, lp, &mut buf, true, prefilter, store) else {
                     continue;
                 };
                 push_paged_doc_hits(
@@ -2394,6 +2628,7 @@ impl SearchEngine {
                     root,
                     p,
                     &mut buf,
+                    false,
                     prefilter,
                     finder,
                     regex,
@@ -2516,6 +2751,7 @@ impl SearchEngine {
                     root,
                     p,
                     &mut local_buf,
+                    false,
                     prefilter,
                     finder,
                     regex,
@@ -2579,13 +2815,14 @@ fn scan_single_disk_file(
     root: &Path,
     abs_path: PathBuf,
     buf: &mut Vec<u8>,
+    presize_from_handle: bool,
     prefilter: Option<&RawBytePrefilter>,
     finder: Option<&memmem::Finder<'_>>,
     regex: Option<&regex::Regex>,
     store: Option<&CharsetStore>,
     max_hits: Option<usize>,
 ) -> Option<(IndexedDoc, Vec<usize>, bool)> {
-    let doc = load_search_doc(root, abs_path, buf, prefilter, store)?;
+    let doc = load_search_doc(root, abs_path, buf, presize_from_handle, prefilter, store)?;
     let (lines, more) = collect_search_preview(&doc, finder, regex, max_hits);
     if lines.is_empty() {
         None
@@ -2694,6 +2931,7 @@ impl OrderedScan {
                     target,
                     lp.clone(),
                     &mut self.buf,
+                    true,
                     prefilter,
                     finder,
                     regex,
@@ -2737,24 +2975,45 @@ impl OrderedScan {
     }
 }
 
+/// Read a single file into reusable `buf`, run SIMD raw-byte prefilter, and decode/match ONLY if it may match!
+/// `presize_from_handle` reserves the file's size first (one cheap handle query), which tracked > 2 MiB
+/// files need because `buf` starts empty per query and would otherwise grow through a doubling chain.
+#[allow(clippy::too_many_arguments)]
 fn load_search_doc(
-    root: &Path, abs_path: PathBuf, buf: &mut Vec<u8>, prefilter: Option<&RawBytePrefilter>,
+    root: &Path,
+    abs_path: PathBuf,
+    buf: &mut Vec<u8>,
+    presize_from_handle: bool,
+    prefilter: Option<&RawBytePrefilter>,
     store: Option<&CharsetStore>,
 ) -> Option<IndexedDoc> {
     let mut f = File::open(&abs_path).ok()?;
     buf.clear();
+    if presize_from_handle {
+        if let Ok(meta) = f.metadata() {
+            buf.reserve(meta.len().min(MAX_PRESIZE_BYTES) as usize);
+        }
+    }
     f.read_to_end(buf).ok()?;
     if buf.is_empty() || is_image_header(buf) {
         return None;
     }
-    // SIMD raw-byte prefilter rejects ~99% of files in ~2 microseconds without decoding, stat'ing, or allocating String!
+    let mut pref: Option<DecodePolicy> = None;
     if let Some(pf) = prefilter {
+        // SIMD raw-byte prefilter rejects ~99% of files in ~2 microseconds without decoding, stat'ing, or
+        // allocating String! UTF-16 files are checked against their UTF-16 byte spelling instead of decoded.
         if !pf.may_match(buf) {
-            return None;
+            // Only a forced UTF-16 policy can still decode these bytes as UTF-16 (BOM-less), so that is the
+            // one case where the per-file policy is worth consulting before rejecting.
+            let p = store.map(|s| s.config_hint_for_file(&abs_path)).unwrap_or_default();
+            if !pf.may_match_forced_utf16(buf, &p) {
+                return None;
+            }
+            pref = Some(p);
         }
     }
+    let pref = pref.unwrap_or_else(|| store.map(|s| s.config_hint_for_file(&abs_path)).unwrap_or_default());
     let stamp = FileStamp { size: buf.len() as u64, mtime_ns: 0, dev: 0, ino: 0 };
-    let pref = store.map(|s| s.config_hint_for_file(&abs_path)).unwrap_or_default();
     IndexedDoc::from_raw_bytes(root, abs_path, stamp, buf, pref, false)
 }
 
@@ -2800,12 +3059,13 @@ fn push_paged_doc_hits(
         }
         let text = &raw[..end];
         let suffix = if end < raw.len() { "…" } else { "" };
-        let anchor = if hashlines {
-            format!("{}| ", line_hash(raw))
+        let mut row = String::with_capacity(display.len() + 12 + text.len() + 3);
+        if hashlines {
+            let _ = write!(row, "{display}:{line}:{}| {text}{suffix}", line_hash(raw));
         } else {
-            " ".to_string()
-        };
-        hits.insert((rel.to_string(), line), format!("{display}:{line}:{anchor}{text}{suffix}"));
+            let _ = write!(row, "{display}:{line}: {text}{suffix}");
+        }
+        hits.insert((rel.to_string(), line), row);
         if hits.len() > limit + 1 {
             hits.pop_last();
         }
@@ -2891,7 +3151,7 @@ fn search_page(
             let rel = file.strip_prefix(root).unwrap_or(&file).to_string_lossy().replace('\\', "/");
             if glob.is_some_and(|g| !g.is_match(&rel)) { continue; }
             checked += 1;
-            let Some(doc) = load_search_doc(root, file, &mut buf, prefilter, store) else { continue };
+            let Some(doc) = load_search_doc(root, file, &mut buf, true, prefilter, store) else { continue };
             push_paged_doc_hits(&rel, &doc, cursor, finder, regex, query.hashlines, limit, &query.cancel, &mut hits)?;
         }
     } else {
@@ -2940,7 +3200,7 @@ fn search_page(
                     if rel.as_str() < after { return WalkState::Continue; }
                 }
                 flusher.checked += 1;
-                let Some(doc) = load_search_doc(root, file, &mut local_buf, prefilter, store) else { return WalkState::Continue };
+                let Some(doc) = load_search_doc(root, file, &mut local_buf, false, prefilter, store) else { return WalkState::Continue };
                 let push_err = push_paged_doc_hits(&rel, &doc, cursor, finder, regex, query.hashlines, limit, &query.cancel, &mut flusher.hits);
                 if push_err.is_err() { return WalkState::Quit; }
                 WalkState::Continue
@@ -3066,15 +3326,15 @@ fn render_search_output(
         } else {
             0
         };
-        let row = format!("{relative} ({count})");
-        if text.len() + row.len() + 1 > MAX_GREP_BYTES {
+        // Row is `relative (count)`: known length before formatting, so `text` is written in place.
+        if text.len() + relative.len() + decimal_len(count) + 3 + 1 > MAX_GREP_BYTES {
             bytes_limit_reached = true;
             break;
         }
         if !text.is_empty() {
             text.push('\n');
         }
-        text.push_str(&row);
+        let _ = write!(text, "{relative} ({count})");
         match_count += 1;
     }
     check_cancel(&query.cancel)?;
@@ -3119,6 +3379,54 @@ fn count_matching_lines(
     Ok(count)
 }
 
+/// Number of decimal digits of `n` (at least one).
+fn decimal_len(mut n: usize) -> usize {
+    let mut digits = 1;
+    while n >= 10 {
+        n /= 10;
+        digits += 1;
+    }
+    digits
+}
+
+/// Body of one grep row: the line truncated on a char boundary to `MAX_GREP_LINE_LEN` bytes.
+/// The flag tells whether the `…` truncation marker must follow.
+fn grep_body(raw_line: &str) -> (&str, bool) {
+    if raw_line.len() <= MAX_GREP_LINE_LEN {
+        return (raw_line, false);
+    }
+    let mut end = MAX_GREP_LINE_LEN;
+    while !raw_line.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&raw_line[..end], true)
+}
+
+/// Append one row directly into `out`: `path:line: body`, `path-line- body` for context lines, or
+/// `path:line:ab| body` (context: `ab-`) when `hashlines` is set.
+#[allow(clippy::too_many_arguments)]
+fn push_grep_row(
+    out: &mut String,
+    rel_path: &str,
+    line: usize,
+    sep: char,
+    body: &str,
+    truncated: bool,
+    hashlines: bool,
+    raw_line: &str,
+) {
+    if hashlines {
+        let link = if sep == ':' { '|' } else { '-' };
+        let _ = write!(out, "{rel_path}:{line}:{}{link} ", line_hash(raw_line));
+    } else {
+        let _ = write!(out, "{rel_path}{sep}{line}{sep} ");
+    }
+    out.push_str(body);
+    if truncated {
+        out.push('…');
+    }
+}
+
 fn format_search_output(
     docs: &[(&IndexedDoc, &str, &[usize])],
     query: &SearchQuery,
@@ -3139,6 +3447,7 @@ fn format_search_output(
     }
 
     let mut out = String::new();
+    let mut scratch = String::new();
     let mut match_count = 0usize;
     let mut match_limit_reached = truncated_upstream;
     let mut bytes_limit_reached = false;
@@ -3154,28 +3463,28 @@ fn format_search_output(
             let ctx_end = (ln + query.context).min(total_l);
             for cur_ln in ctx_start..=ctx_end {
                 let Some(raw_line) = doc.line_text(cur_ln) else { continue };
-                let body = if raw_line.len() > MAX_GREP_LINE_LEN {
-                    let mut end = MAX_GREP_LINE_LEN;
-                    while end > 0 && !raw_line.is_char_boundary(end) { end -= 1; }
-                    format!("{}…", &raw_line[..end])
-                } else {
-                    raw_line.to_string()
-                };
+                let (body, truncated) = grep_body(raw_line);
                 let sep = if cur_ln == ln { ':' } else { '-' };
-                let hsep = if cur_ln == ln { '|' } else { '-' };
-                let row = if query.hashlines {
-                    format!("{rel_path}:{cur_ln}:{}{hsep} {body}", line_hash(raw_line))
+                // Upper bound on the row: path, separators, at most 20 line-number digits, 2 hash chars.
+                let row_bound = rel_path.len() + 20 + 6 + body.len() + 3;
+                if out.len() + row_bound + 1 > MAX_GREP_BYTES {
+                    // Near the byte cap: format into `scratch` to measure the exact row before committing.
+                    scratch.clear();
+                    push_grep_row(&mut scratch, rel_path, cur_ln, sep, body, truncated, query.hashlines, raw_line);
+                    if out.len() + scratch.len() + 1 > MAX_GREP_BYTES {
+                        bytes_limit_reached = true;
+                        break 'outer;
+                    }
+                    if !out.is_empty() {
+                        out.push('\n');
+                    }
+                    out.push_str(&scratch);
                 } else {
-                    format!("{rel_path}{sep}{cur_ln}{sep} {body}")
-                };
-                if out.len() + row.len() + 1 > MAX_GREP_BYTES {
-                    bytes_limit_reached = true;
-                    break 'outer;
+                    if !out.is_empty() {
+                        out.push('\n');
+                    }
+                    push_grep_row(&mut out, rel_path, cur_ln, sep, body, truncated, query.hashlines, raw_line);
                 }
-                if !out.is_empty() {
-                    out.push('\n');
-                }
-                out.push_str(&row);
             }
             match_count += 1;
         }
@@ -3513,6 +3822,265 @@ mod tests {
             let lines_byp = engine.search(dir.path(), &q_lines_byp).unwrap();
             assert_eq!(lines_idx.match_count, lines_byp.match_count, "line count mismatch for pattern={pat}");
             assert_eq!(lines_idx.text, lines_byp.text, "line output mismatch for pattern={pat}");
+        }
+    }
+
+    /// Reference trigram extraction (sort every raw trigram, then dedup) for equivalence checks.
+    fn reference_trigrams(text: &str) -> Vec<u32> {
+        let bytes = text.as_bytes();
+        if bytes.len() < 3 {
+            return Vec::new();
+        }
+        let mut tris: Vec<u32> = bytes
+            .windows(3)
+            .map(|w| pack_trigram(w[0].to_ascii_lowercase(), w[1].to_ascii_lowercase(), w[2].to_ascii_lowercase()))
+            .collect();
+        tris.sort_unstable();
+        tris.dedup();
+        tris
+    }
+
+    #[test]
+    fn extract_doc_trigrams_matches_reference_and_keeps_postings_sorted() {
+        let samples = [
+            "",
+            "ab",
+            "abc",
+            "ABC abc AbC aBc",
+            "int target_speed = 42; // 电机控制\r\nint other = 7;\r\n",
+            "aaaabbbbccccaaaa\\\0\\\0\"'`~",
+        ];
+        for text in samples {
+            assert_eq!(extract_doc_trigrams(text), reference_trigrams(text), "text={text:?}");
+        }
+
+        // Document 0 and 2 share "neenee"; document 1 only has "zzz". Lists stay ascending through
+        // the parallel build, `add`, and `remove`, and an emptied posting drops its key.
+        let mk = |rel: &str, tris: Vec<u32>| {
+            (
+                IndexedDoc {
+                    abs_path: PathBuf::from(rel),
+                    rel_path: rel.to_string(),
+                    stamp: FileStamp { size: 1, mtime_ns: 0, dev: 0, ino: 0 },
+                    _encoding: String::new(),
+                    text: Arc::new(String::new()),
+                    line_starts: Vec::new(),
+                    symbols: Vec::new(),
+                    dirty: false,
+                    enc_hint: DecodePolicy::default(),
+                },
+                tris,
+            )
+        };
+        let mut doc0 = reference_trigrams("neenee");
+        doc0.extend(reference_trigrams("mmmm"));
+        doc0.sort_unstable();
+        doc0.dedup();
+        let parsed = vec![mk("b.txt", doc0), mk("a.txt", reference_trigrams("zzz")), mk("c.txt", reference_trigrams("neenee"))];
+        let mut index = TrigramIndex::build(&parsed);
+        let nee = pack_trigram(b'n', b'e', b'e');
+        let zzz = pack_trigram(b'z', b'z', b'z');
+        assert_eq!(index.get(nee), Some(&[0u32, 2][..]));
+        assert_eq!(index.get(zzz), Some(&[1u32][..]));
+        assert_eq!(index.get(pack_trigram(b'q', b'q', b'q')), None);
+
+        index.add(nee, 3);
+        index.add(zzz, 0);
+        assert_eq!(index.get(nee), Some(&[0u32, 2, 3][..]));
+        assert_eq!(index.get(zzz), Some(&[0u32, 1][..]));
+        index.remove(nee, 2);
+        index.remove(zzz, 1);
+        index.remove(zzz, 0);
+        assert_eq!(index.get(nee), Some(&[0u32, 3][..]));
+        assert_eq!(index.get(zzz), None, "an emptied posting list drops its key");
+    }
+
+    #[test]
+    fn candidate_ids_single_branch_is_sorted_and_absent_trigrams_yield_no_candidates() {
+        let dir = tempdir().unwrap();
+        for (name, body) in [("a.c", "needle_one\nnoise\n"), ("b.c", "nothing here\n"), ("c.c", "needle_two and needle_one\n")] {
+            fs::write(dir.path().join(name), body).unwrap();
+        }
+        let idx = RootIndex::build(dir.path(), 16 * 1024 * 1024, None, &None, None).unwrap();
+        let single = idx.candidate_ids_for_branches(&["needle_one".to_string()]).unwrap();
+        assert!(single.windows(2).all(|w| w[0] < w[1]), "single-branch candidates must stay sorted: {single:?}");
+        let names: Vec<&str> = single.iter().map(|&id| idx.docs[id as usize].as_ref().unwrap().rel_path.as_str()).collect();
+        assert_eq!(names, vec!["a.c", "c.c"]);
+
+        let both = idx.candidate_ids_for_branches(&["needle_one".to_string(), "needle_two".to_string()]).unwrap();
+        assert_eq!(both, vec![0, 2], "a.c, c.c");
+        assert_eq!(idx.candidate_ids_for_branches(&["absentneedle".to_string()]), Some(Vec::new()));
+        assert_eq!(idx.candidate_ids_for_branches(&["ab".to_string()]), None, "< 3 bytes cannot be filtered");
+        assert_eq!(idx.candidate_ids_for_branches(&["needle_one".to_string(), "xy".to_string()]), None);
+    }
+
+    /// The formatter as implemented before rows were written in place (kept verbatim as the oracle).
+    fn reference_format(
+        docs: &[(&IndexedDoc, &str, &[usize])],
+        query: &SearchQuery,
+        limit: usize,
+        truncated_upstream: bool,
+    ) -> (String, usize, bool, bool) {
+        let mut out = String::new();
+        let mut match_count = 0usize;
+        let mut match_limit_reached = truncated_upstream;
+        let mut bytes_limit_reached = false;
+        'outer: for (doc, rel_path, lines) in docs {
+            let total_l = doc.line_count();
+            for &ln in *lines {
+                if match_count >= limit {
+                    match_limit_reached = true;
+                    break 'outer;
+                }
+                let ctx_start = ln.saturating_sub(query.context).max(1);
+                let ctx_end = (ln + query.context).min(total_l);
+                for cur_ln in ctx_start..=ctx_end {
+                    let Some(raw_line) = doc.line_text(cur_ln) else { continue };
+                    let body = if raw_line.len() > MAX_GREP_LINE_LEN {
+                        let mut end = MAX_GREP_LINE_LEN;
+                        while end > 0 && !raw_line.is_char_boundary(end) { end -= 1; }
+                        format!("{}…", &raw_line[..end])
+                    } else {
+                        raw_line.to_string()
+                    };
+                    let sep = if cur_ln == ln { ':' } else { '-' };
+                    let hsep = if cur_ln == ln { '|' } else { '-' };
+                    let row = if query.hashlines {
+                        format!("{rel_path}:{cur_ln}:{}{hsep} {body}", line_hash(raw_line))
+                    } else {
+                        format!("{rel_path}{sep}{cur_ln}{sep} {body}")
+                    };
+                    if out.len() + row.len() + 1 > MAX_GREP_BYTES {
+                        bytes_limit_reached = true;
+                        break 'outer;
+                    }
+                    if !out.is_empty() {
+                        out.push('\n');
+                    }
+                    out.push_str(&row);
+                }
+                match_count += 1;
+            }
+        }
+        if match_limit_reached && bytes_limit_reached {
+            out.push_str(&format!("\n\n[{limit} matches limit reached; 50KB output limit reached]"));
+        } else if match_limit_reached {
+            out.push_str(&format!("\n\n[{limit} matches limit reached]"));
+        } else if bytes_limit_reached {
+            out.push_str("\n\n[50KB output limit reached]");
+        }
+        (out, match_count, match_limit_reached, bytes_limit_reached)
+    }
+
+    #[test]
+    fn in_place_row_formatting_is_byte_identical_to_the_reference() {
+        let dir = tempdir().unwrap();
+        // Multibyte characters straddle the 500-byte truncation point; lines mix widths (2, 3 and 4 bytes).
+        let wide = "电机控制".repeat(40);
+        let mut docs: Vec<IndexedDoc> = Vec::new();
+        for i in 0..6 {
+            let path = dir.path().join(format!("src/dir_{i}/file_{i}.ts"));
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let mut body = String::new();
+            for ln in 0..90 {
+                body.push_str(&format!("{ln}: prefix é {} 🚀 needle_{i} tail {}\r\n", "x".repeat((ln * 7 + i) % 40), wide));
+            }
+            fs::write(&path, body).unwrap();
+            docs.push(IndexedDoc::from_disk(dir.path(), path, DecodePolicy::default(), None, false).unwrap());
+        }
+        let hits: Vec<Vec<usize>> = docs.iter().map(|d| (1..=d.line_count()).step_by(7).collect()).collect();
+        let refs: Vec<(&IndexedDoc, &str, &[usize])> = hits.iter().enumerate().map(|(i, h)| (&docs[i], docs[i].rel_path.as_str(), h.as_slice())).collect();
+        for context in [0usize, 1, 2] {
+            for hashlines in [false, true] {
+                for (limit, truncated_upstream) in [(usize::MAX, false), (20, false), (5, true)] {
+                    let query = SearchQuery { context, hashlines, ..q_lit("needle") };
+                    let out = format_search_output(&refs, &query, limit, truncated_upstream, SearchStats {
+                        mode: "test".into(), indexed_files: 0, candidates_checked: 0, total_matches: 0, elapsed_us: 0, index_mem_bytes: 0,
+                    });
+                    let (text, count, match_limit, bytes_limit) = reference_format(&refs, &query, limit, truncated_upstream);
+                    assert_eq!(out.text, text, "context={context} hashlines={hashlines} limit={limit}");
+                    assert_eq!((out.match_count, out.match_limit_reached, out.bytes_limit_reached), (count, match_limit, bytes_limit));
+                    assert_eq!(out.stats.total_matches, count);
+                }
+            }
+        }
+        // The no-match early return is preserved as well.
+        let empty = format_search_output(&[], &q_lit("needle"), 10, false, SearchStats {
+            mode: "test".into(), indexed_files: 0, candidates_checked: 0, total_matches: 0, elapsed_us: 0, index_mem_bytes: 0,
+        });
+        assert_eq!(empty.text, "No matches found");
+        assert!(!empty.truncated);
+    }
+
+    #[test]
+    fn live_stamp_matches_fs_metadata_and_detects_external_changes() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("stamp.txt");
+        fs::write(&path, "line one\n").unwrap();
+        let via_fs = fs::metadata(&path).map(|m| FileStamp::from_meta(&m)).unwrap();
+        assert_eq!(live_file_stamp(&path), Some(via_fs));
+        let doc = Arc::new(IndexedDoc::from_disk(dir.path(), path.clone(), DecodePolicy::default(), None, false).unwrap());
+        assert_eq!(docs_are_current(&[Arc::clone(&doc)]), vec![true]);
+        // A different size and mtime without touching the indexed snapshot is an external change.
+        std::thread::sleep(Duration::from_millis(30));
+        fs::write(&path, "line one\nline two appended\n").unwrap();
+        assert_eq!(docs_are_current(&[Arc::clone(&doc)]), vec![false]);
+        assert_eq!(live_file_stamp(&path), fs::metadata(&path).ok().map(|m| FileStamp::from_meta(&m)));
+        assert_eq!(live_file_stamp(&dir.path().join("missing")), None);
+    }
+
+    fn utf16_body(little_endian: bool, text: &str) -> Vec<u8> {
+        let mut out = Vec::with_capacity(text.len() * 2);
+        for unit in text.encode_utf16() {
+            out.extend_from_slice(&if little_endian { unit.to_le_bytes() } else { unit.to_be_bytes() });
+        }
+        out
+    }
+
+    #[test]
+    fn utf16_prefilter_finds_bom_files_in_bypass_and_large_file_scans() {
+        let dir = tempdir().unwrap();
+        let utf16 = |little: bool, text: &str| -> Vec<u8> {
+            let mut out = if little { vec![0xFF, 0xFE] } else { vec![0xFE, 0xFF] };
+            out.extend_from_slice(&utf16_body(little, text));
+            out
+        };
+        fs::write(dir.path().join("le_hit.txt"), utf16(true, "plain\n// 电机控制 needle_le\r\nend")).unwrap();
+        fs::write(dir.path().join("be_hit.txt"), utf16(false, "plain\n// 驱动目标 needle_be\r\nend")).unwrap();
+        fs::write(dir.path().join("le_miss.txt"), utf16(true, "plain\n// nothing relevant here at all\r\nend")).unwrap();
+        // > 2 MiB UTF-16 large file: only scanned live, so it exercises the prefilter on big inputs.
+        let mut big = utf16(true, &"filler line with no keywords at all\n".repeat(60_000));
+        big.extend_from_slice(&utf16_body(true, "// 电机控制 in a large file\n"));
+        big.extend_from_slice(&utf16_body(true, &"trailing filler line\n".repeat(20_000)));
+        assert!(big.len() as u64 > MAX_INDEX_FILE_BYTES);
+        fs::write(dir.path().join("big_le.txt"), &big).unwrap();
+        fs::write(dir.path().join("ascii_miss.txt"), "just ascii noise\n").unwrap();
+
+        let engine = SearchEngine::default();
+        for (pattern, ignore_case, expected) in [
+            ("电机控制", false, vec!["big_le.txt:60001: // 电机控制 in a large file", "le_hit.txt:2: // 电机控制 needle_le"]),
+            ("驱动目标", false, vec!["be_hit.txt:2: // 驱动目标 needle_be"]),
+            ("NEEDLE_LE", true, vec!["le_hit.txt:2: // 电机控制 needle_le"]),
+            ("needle_be", false, vec!["be_hit.txt:2: // 驱动目标 needle_be"]),
+            ("absentneedle", false, vec![]),
+        ] {
+            let mut indexed = q_lit(pattern);
+            indexed.ignore_case = ignore_case;
+            let mut bypass = indexed.clone();
+            bypass.bypass_index = true;
+            let a = engine.search(dir.path(), &indexed).unwrap();
+            let b = engine.search(dir.path(), &bypass).unwrap();
+            assert_eq!(a.stats.mode, "trigram_index");
+            let rows = |t: &str| -> Vec<String> {
+                if t == "No matches found" {
+                    return Vec::new();
+                }
+                t.lines().filter(|l| !l.starts_with('[')).map(str::to_string).collect()
+            };
+            assert_eq!(rows(&a.text), expected, "pattern={pattern}");
+            // Indexed and bypass output stay byte-identical, including the > 2 MiB UTF-16 row.
+            assert_eq!(a.text, b.text, "pattern={pattern}");
+            assert_eq!(a.match_count, b.match_count);
         }
     }
 }

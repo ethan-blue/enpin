@@ -14,6 +14,7 @@ use encoding_rs::{
     BIG5, DecoderResult, EUC_JP, EUC_KR, EncoderResult, Encoding, GB18030, GBK, SHIFT_JIS, WINDOWS_1252,
 };
 use serde::{Deserialize, Serialize};
+use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -103,8 +104,39 @@ pub const NARROW_CJK_ORDER: &[&str] = &[
 
 pub fn normalize_encoding(raw: &str) -> Result<&'static str, EncodeError> {
     // Labels compare case-insensitively with `_` and inner whitespace removed, like `normalizeEncoding` in converter.ts.
-    let s = raw.trim().to_ascii_uppercase().replace('_', "-").replace(' ', "");
-    match s.as_str() {
+    // The common exact spellings skip normalization; the rest fold into a stack buffer (labels are short).
+    match raw.trim() {
+        "UTF-8" | "UTF8" | "UTF-8-BOM" => return Ok("UTF-8"),
+        "UTF-16LE" | "UTF16LE" => return Ok("UTF-16LE"),
+        "UTF-16BE" | "UTF16BE" => return Ok("UTF-16BE"),
+        "GBK" => return Ok("GBK"),
+        "GB18030" => return Ok("GB18030"),
+        "Big5" => return Ok("Big5"),
+        "Shift_JIS" => return Ok("Shift_JIS"),
+        "EUC-KR" => return Ok("EUC-KR"),
+        "EUC-JP" => return Ok("EUC-JP"),
+        "ASCII" | "US-ASCII" => return Ok("UTF-8"),
+        "ISO-8859-1" => return Ok("ISO-8859-1"),
+        "windows-1252" => return Ok("windows-1252"),
+        _ => {}
+    }
+    let mut buf = [0u8; 64];
+    let mut n = 0usize;
+    for &b in raw.trim().as_bytes() {
+        if b == b' ' {
+            continue;
+        }
+        // `_` folds to `-`; every other byte is uppercased as ASCII (non-ASCII labels never match).
+        let c = if b == b'_' { b'-' } else { b.to_ascii_uppercase() };
+        if n == buf.len() {
+            // Longer than any known label.
+            return Err(EncodeError::UnsupportedEncoding(raw.to_string()));
+        }
+        buf[n] = c;
+        n += 1;
+    }
+    let s = std::str::from_utf8(&buf[..n]).unwrap_or("");
+    match s {
         "UTF-8" | "UTF8" | "UTF-8-BOM" => Ok("UTF-8"),
         "UTF-16LE" | "UTF16LE" | "UCS-2" | "UCS2" => Ok("UTF-16LE"),
         "UTF-16BE" | "UTF16BE" => Ok("UTF-16BE"),
@@ -128,7 +160,15 @@ pub fn is_single_byte_encoding(norm: &str) -> bool {
 }
 
 /// The five windows-1252 bytes without a Unicode mapping; they decode to U+FFFD like iconv-lite and never round-trip.
-const WINDOWS_1252_UNDEFINED: [u8; 5] = [0x81, 0x8D, 0x8F, 0x90, 0x9D];
+#[inline]
+fn is_windows_1252_undefined(b: u8) -> bool {
+    matches!(b, 0x81 | 0x8D | 0x8F | 0x90 | 0x9D)
+}
+
+/// SIMD scan for the five undefined windows-1252 bytes.
+fn contains_windows_1252_undefined(raw: &[u8]) -> bool {
+    memchr::memchr3(0x81, 0x8D, 0x8F, raw).is_some() || memchr::memchr2(0x90, 0x9D, raw).is_some()
+}
 
 /// Decode under a single-byte codec. ISO-8859-1 maps 0x00..=0xFF onto U+0000..=U+00FF exactly like iconv-lite's
 /// `iso88591` table. windows-1252 follows the WHATWG table and surfaces its undefined bytes as U+FFFD the way
@@ -136,17 +176,47 @@ const WINDOWS_1252_UNDEFINED: [u8; 5] = [0x81, 0x8D, 0x8F, 0x90, 0x9D];
 /// still rejects them.
 fn decode_single_byte(raw: &[u8], norm: &str) -> String {
     if norm == "ISO-8859-1" {
-        return raw.iter().map(|&b| b as char).collect();
+        if raw.is_ascii() {
+            return String::from_utf8_lossy(raw).into_owned();
+        }
+        // Every byte becomes one scalar of at most two UTF-8 bytes, so the output never exceeds this capacity.
+        let mut out = String::with_capacity(raw.len() * 2);
+        let mut i = 0usize;
+        while i < raw.len() {
+            let run = crate::fast_codec::ascii_run_len(&raw[i..]);
+            // Long ASCII runs copy wholesale; short ones cost more to validate than to push one by one.
+            if run >= 32 {
+                if let Ok(s) = std::str::from_utf8(&raw[i..i + run]) {
+                    out.push_str(s);
+                    i += run;
+                    continue;
+                }
+            }
+            for &b in &raw[i..i + run] {
+                out.push(b as char);
+            }
+            i += run;
+            if i < raw.len() {
+                out.push(raw[i] as char);
+                i += 1;
+            }
+        }
+        return out;
     }
-    // Check undefined bytes first: WHATWG encoding_rs maps them to C1 controls rather than reporting malformed.
-    if !raw.iter().any(|&b| WINDOWS_1252_UNDEFINED.contains(&b)) {
-        if let Some(text) = WINDOWS_1252.decode_without_bom_handling_and_without_replacement(raw) {
-            return text.into_owned();
+    // encoding_rs maps the five undefined bytes to C1 controls; iconv-lite parity needs U+FFFD, so inputs
+    // carrying them take the per-byte path below.
+    if !contains_windows_1252_undefined(raw) {
+        let mut decoder = WINDOWS_1252.new_decoder_without_bom_handling();
+        if let Some(cap) = decoder.max_utf8_buffer_length_without_replacement(raw.len()) {
+            let mut out = String::with_capacity(cap);
+            if let DecoderResult::InputEmpty = decoder.decode_to_string_without_replacement(raw, &mut out, true).0 {
+                return out;
+            }
         }
     }
-    let mut out = String::with_capacity(raw.len());
+    let mut out = String::with_capacity(raw.len() * 2);
     for &b in raw {
-        if WINDOWS_1252_UNDEFINED.contains(&b) {
+        if is_windows_1252_undefined(b) {
             out.push('\u{FFFD}');
         } else {
             // Every defined byte maps to exactly one scalar.
@@ -231,28 +301,154 @@ pub fn contains_nul_in_probe(raw: &[u8]) -> bool {
     contains_nul(&raw[..raw.len().min(NUL_PROBE_LIMIT)])
 }
 
-/// Strict UTF-16LE or UTF-16BE decode (rejects odd byte length and unpaired surrogates).
-pub fn decode_utf16_strict(raw: &[u8], little_endian: bool) -> Option<String> {
-    let body = if little_endian && raw.starts_with(&[0xFF, 0xFE]) {
+fn utf16_body(raw: &[u8], little_endian: bool) -> &[u8] {
+    if little_endian && raw.starts_with(&[0xFF, 0xFE]) {
         &raw[2..]
     } else if !little_endian && raw.starts_with(&[0xFE, 0xFF]) {
         &raw[2..]
     } else {
         raw
-    };
+    }
+}
+
+#[inline]
+fn utf16_unit(chunk: &[u8], little_endian: bool) -> u16 {
+    let b: [u8; 2] = chunk.try_into().expect("2-byte unit");
+    if little_endian {
+        u16::from_le_bytes(b)
+    } else {
+        u16::from_be_bytes(b)
+    }
+}
+
+#[inline]
+fn utf16_word(chunk: &[u8], little_endian: bool) -> u64 {
+    let b: [u8; 8] = chunk.try_into().expect("8-byte chunk");
+    if little_endian {
+        u64::from_le_bytes(b)
+    } else {
+        u64::from_be_bytes(b)
+    }
+}
+
+/// Unit `k` (0..4) of a word loaded by `utf16_word`: lane `k` for little-endian input, lane `3 - k` for
+/// big-endian input, so callers always see the units in stream order.
+#[inline]
+fn utf16_lane(word: u64, k: usize, little_endian: bool) -> u16 {
+    let lane = if little_endian { k } else { 3 - k };
+    (word >> (16 * lane)) as u16
+}
+
+/// A 16-bit lane of `word` is a surrogate iff `(lane & 0xF800) == 0xD800`; the zero-lane test then flags
+/// the whole word. A borrow into a lane can only originate in a true zero lane, so the word verdict is exact.
+#[inline]
+fn utf16_word_has_surrogate(word: u64) -> bool {
+    let eq = (word & 0xF800_F800_F800_F800) ^ 0xD800_D800_D800_D800;
+    eq.wrapping_sub(0x0001_0001_0001_0001) & !eq & 0x8000_8000_8000_8000 != 0
+}
+
+/// Fold one unit into the pairing state; `false` reports an unpaired or doubled surrogate.
+#[inline]
+fn utf16_pairing_step(u: u16, pending_high: &mut Option<u32>) -> bool {
+    match u {
+        0xD800..=0xDBFF => {
+            if pending_high.replace((u - 0xD800) as u32).is_some() {
+                return false;
+            }
+        }
+        0xDC00..=0xDFFF => {
+            if pending_high.take().is_none() {
+                return false;
+            }
+        }
+        _ => {
+            if pending_high.take().is_some() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Strict UTF-16 body validation without materializing the text: an odd byte length or an unpaired
+/// surrogate fails. Words without surrogate lanes skip the per-unit pairing check.
+pub fn utf16_body_valid(raw: &[u8], little_endian: bool) -> bool {
+    let body = utf16_body(raw, little_endian);
+    if body.len() % 2 != 0 {
+        return false;
+    }
+    let mut pending_high: Option<u32> = None;
+    let mut chunks = body.chunks_exact(8);
+    for chunk in &mut chunks {
+        let word = utf16_word(chunk, little_endian);
+        if !utf16_word_has_surrogate(word) {
+            // A high surrogate waiting here for its low partner is unpaired.
+            if pending_high.is_some() {
+                return false;
+            }
+            continue;
+        }
+        for k in 0..4 {
+            if !utf16_pairing_step(utf16_lane(word, k, little_endian), &mut pending_high) {
+                return false;
+            }
+        }
+    }
+    for chunk in chunks.remainder().chunks_exact(2) {
+        if !utf16_pairing_step(utf16_unit(chunk, little_endian), &mut pending_high) {
+            return false;
+        }
+    }
+    pending_high.is_none()
+}
+
+/// Strict UTF-16LE or UTF-16BE decode (rejects odd byte length and unpaired surrogates). The text is
+/// written straight into a pre-sized `String` (no intermediate unit buffer); an ASCII-only body, the
+/// common UTF-16 source file, is gathered from its low bytes in one pass.
+pub fn decode_utf16_strict(raw: &[u8], little_endian: bool) -> Option<String> {
+    let body = utf16_body(raw, little_endian);
     if body.len() % 2 != 0 {
         return None;
     }
-    let mut units = Vec::with_capacity(body.len() / 2);
-    for chunk in body.chunks_exact(2) {
-        let u = if little_endian {
-            u16::from_le_bytes([chunk[0], chunk[1]])
+    let units = body.len() / 2;
+    let chunks = body.chunks_exact(8);
+    let ascii_only = chunks.clone().all(|chunk| utf16_word(chunk, little_endian) & 0xFF80_FF80_FF80_FF80 == 0)
+        && chunks.remainder().chunks_exact(2).all(|c| utf16_unit(c, little_endian) < 0x80);
+    if ascii_only {
+        let mut bytes = Vec::with_capacity(units);
+        if little_endian {
+            bytes.extend(body.chunks_exact(2).map(|c| c[0]));
         } else {
-            u16::from_be_bytes([chunk[0], chunk[1]])
-        };
-        units.push(u);
+            bytes.extend(body.chunks_exact(2).map(|c| c[1]));
+        }
+        // Pure ASCII is valid UTF-8 by construction; the check only guards the gather.
+        return String::from_utf8(bytes).ok();
     }
-    String::from_utf16(&units).ok()
+    // Three UTF-8 bytes per unit bound every BMP scalar; a surrogate pair uses four bytes for two units.
+    let mut out = String::with_capacity(units * 3);
+    let mut pending_high: Option<u32> = None;
+    for chunk in body.chunks_exact(2) {
+        let u = utf16_unit(chunk, little_endian);
+        match u {
+            0xD800..=0xDBFF => {
+                if pending_high.replace((u - 0xD800) as u32).is_some() {
+                    return None;
+                }
+            }
+            0xDC00..=0xDFFF => {
+                let high = pending_high.take()?;
+                out.push(char::from_u32(0x10000 + (high << 10) + (u - 0xDC00) as u32)?);
+            }
+            _ => {
+                if pending_high.take().is_some() {
+                    return None;
+                }
+                // Non-surrogate `u16` values are always valid scalars.
+                out.push(char::from_u32(u as u32)?);
+            }
+        }
+    }
+    pending_high.is_none().then_some(out)
 }
 
 /// Strict UTF-16LE or UTF-16BE encode (independent of encoding_rs, which lacks UTF-16 encoders).
@@ -281,6 +477,11 @@ pub fn decode_strict(raw: &[u8], norm: &str) -> Option<String> {
         "ISO-8859-1" | "windows-1252" => Some(decode_single_byte(raw, norm)),
         _ => {
             let enc = encoding_rs_for(norm)?;
+            // Every legacy codec maps ASCII onto itself, so pure-ASCII input is plain UTF-8: `is_ascii` runs at
+            // memory speed and spares the codec walk (the usual case for code files under a declared CJK codec).
+            if raw.is_ascii() {
+                return Some(String::from_utf8_lossy(raw).into_owned());
+            }
             let mut decoder = enc.new_decoder_without_bom_handling();
             let cap = decoder.max_utf8_buffer_length_without_replacement(raw.len())?;
             let mut out = String::with_capacity(cap);
@@ -321,33 +522,102 @@ pub fn encode_strict(text: &str, norm: &str, add_bom: bool) -> Result<Vec<u8>, E
     }
 }
 
-/// Strict single-byte encode (Gate 1): every character must exist in the codec table, otherwise the offending
-/// positions are reported like `encode_strict_slow` does. Single-byte codecs carry no BOM.
-fn encode_single_byte_strict(text: &str, norm: &str) -> Result<Vec<u8>, EncodeError> {
-    let mut out = Vec::with_capacity(text.len());
-    let mut unmappable: Vec<UnmappableChar> = Vec::new();
-    let mut encoder = WINDOWS_1252.new_encoder();
-    let mut buf = [0u8; 1];
-    let mut utf8_buf = [0u8; 4];
-    let mut line = 1usize;
-    let mut col = 1usize;
-    for ch in text.chars() {
-        let byte = if norm == "ISO-8859-1" {
-            u8::try_from(ch as u32).ok()
-        } else {
+/// Inverse of the WHATWG windows-1252 decode table for scalars below U+2200 (`0` = not encodable).
+/// Latin-1 bytes fill U+0080..=U+00FF and the punctuation block (U+20AC, curly quotes, dashes, U+2122 ...)
+/// lands in the same range. Every entry is verified against the `encoding_rs` encoder, so any disagreement
+/// disables the table instead of changing an encode result.
+fn windows_1252_encode_lut() -> Option<&'static [u8; 0x2200]> {
+    static LUT: OnceLock<Option<Box<[u8; 0x2200]>>> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut lut: Box<[u8; 0x2200]> = vec![0u8; 0x2200].into_boxed_slice().try_into().ok()?;
+        let mut encoder = WINDOWS_1252.new_encoder();
+        let mut buf = [0u8; 1];
+        let mut utf8_buf = [0u8; 4];
+        for b in 0x80u8..=0xFF {
+            let byte = [b];
+            let Some(s) = WINDOWS_1252.decode_without_bom_handling_and_without_replacement(&byte) else {
+                continue;
+            };
+            let mut it = s.chars();
+            let (Some(ch), None) = (it.next(), it.next()) else {
+                continue;
+            };
+            let cp = ch as u32;
+            if ch == '\u{FFFD}' || cp >= 0x2200 {
+                return None;
+            }
+            let (res, _, written) = encoder.encode_from_utf8_without_replacement(ch.encode_utf8(&mut utf8_buf), &mut buf, true);
+            if !matches!(res, EncoderResult::InputEmpty) || written != 1 || buf[0] != b {
+                return None;
+            }
+            lut[cp as usize] = b;
+        }
+        Some(lut)
+    })
+    .as_deref()
+}
+
+/// Encode one scalar under a single-byte codec; `None` reports Gate 1 failure.
+fn encode_single_byte_char(ch: char, norm: &str, lut: Option<&[u8; 0x2200]>) -> Option<u8> {
+    let cp = ch as u32;
+    if norm == "ISO-8859-1" {
+        return u8::try_from(cp).ok();
+    }
+    // ASCII is identity in windows-1252 (NUL was rejected by the caller).
+    if cp < 0x80 {
+        return Some(cp as u8);
+    }
+    match lut {
+        Some(lut) if cp < 0x2200 => {
+            let b = lut[cp as usize];
+            (b != 0).then_some(b)
+        }
+        Some(_) => None,
+        // Table unavailable: the reference encoder decides, one scalar at a time.
+        None => {
+            let mut encoder = WINDOWS_1252.new_encoder();
+            let mut buf = [0u8; 1];
+            let mut utf8_buf = [0u8; 4];
             let (res, _, written) = encoder.encode_from_utf8_without_replacement(ch.encode_utf8(&mut utf8_buf), &mut buf, true);
             match res {
                 EncoderResult::InputEmpty if written == 1 => Some(buf[0]),
                 _ => None,
             }
-        };
-        match byte {
+        }
+    }
+}
+
+/// Strict single-byte encode (Gate 1): every character must exist in the codec table, otherwise the offending
+/// positions are reported like `encode_strict_slow` does. Single-byte codecs carry no BOM.
+fn encode_single_byte_strict(text: &str, norm: &str) -> Result<Vec<u8>, EncodeError> {
+    // ASCII is identical in both single-byte codecs (NUL was rejected by the caller).
+    if text.is_ascii() {
+        return Ok(text.as_bytes().to_vec());
+    }
+    let lut = if norm == "windows-1252" { windows_1252_encode_lut() } else { None };
+    let mut out = Vec::with_capacity(text.len());
+    let mut failed = false;
+    for ch in text.chars() {
+        match encode_single_byte_char(ch, norm, lut) {
             Some(b) => out.push(b),
             None => {
-                unmappable.push(UnmappableChar { line, col, ch });
-                if unmappable.len() >= 12 {
-                    break;
-                }
+                failed = true;
+                break;
+            }
+        }
+    }
+    if !failed {
+        return Ok(out);
+    }
+    // Positions are only worth tracking once a character has failed.
+    let mut unmappable: Vec<UnmappableChar> = Vec::new();
+    let mut line = 1usize;
+    let mut col = 1usize;
+    for ch in text.chars() {
+        if encode_single_byte_char(ch, norm, lut).is_none() {
+            unmappable.push(UnmappableChar { line, col, ch });
+            if unmappable.len() >= 12 {
+                break;
             }
         }
         if ch == '\n' {
@@ -357,10 +627,7 @@ fn encode_single_byte_strict(text: &str, norm: &str) -> Result<Vec<u8>, EncodeEr
             col += 1;
         }
     }
-    if !unmappable.is_empty() {
-        return Err(EncodeError::Unmappable(unmappable));
-    }
-    Ok(out)
+    Err(EncodeError::Unmappable(unmappable))
 }
 
 pub(crate) fn encode_strict_slow(text: &str, norm: &str, _add_bom: bool) -> Result<Vec<u8>, EncodeError> {
@@ -430,9 +697,15 @@ pub(crate) fn encode_strict_slow(text: &str, norm: &str, _add_bom: bool) -> Resu
 
 /// Detect 4-byte GB18030 sequences (`[0x81..=0xFE][0x30..=0x39][0x81..=0xFE][0x30..=0x39]`)
 /// which are valid in GB18030 but invalid in strict 2-byte GBK (CP936).
-fn contains_gb18030_four_byte(bytes: &[u8]) -> bool {
+pub(crate) fn contains_gb18030_four_byte(bytes: &[u8]) -> bool {
     let mut i = 0;
     while i < bytes.len() {
+        if bytes[i] < 0x80 {
+            i = crate::fast_codec::skip_ascii_from(bytes, i);
+            if i >= bytes.len() {
+                break;
+            }
+        }
         let b = bytes[i];
         // 0x80 is single-byte EUR ('€') in GBK/CP936; only 0x81..=0xFE are 2-byte lead bytes.
         if b <= 0x80 {
@@ -517,17 +790,17 @@ fn single_byte_round_trip(raw: &[u8], norm: &str) -> Option<bool> {
     if !is_single_byte_encoding(norm) {
         return None;
     }
-    Some(norm == "ISO-8859-1" || !raw.iter().any(|&b| WINDOWS_1252_UNDEFINED.contains(&b)))
+    Some(norm == "ISO-8859-1" || !contains_windows_1252_undefined(raw))
 }
 
 /// Fast strict round-trip check backed by verified O(1) LUTs with slow reference fallback.
+/// Codecs without an `encoding_rs` encoder (UTF-8, UTF-16) never round-trip here, exactly as before.
 pub fn exact_round_trip(raw: &[u8], norm: &str) -> bool {
     if let Some(ok) = single_byte_round_trip(raw, norm) {
         return ok;
     }
-    if norm == "GBK" && contains_gb18030_four_byte(raw) {
-        return false;
-    }
+    // For GBK the LUT walk rejects every GB18030 4-byte form (digit trail bytes never enter `pair_rt`),
+    // so the dedicated pre-scan only runs on the reference path below.
     if let Some(ok) = crate::fast_codec::fast_exact_round_trip(raw, norm) {
         return ok;
     }
@@ -538,15 +811,15 @@ pub(crate) fn exact_round_trip_slow(raw: &[u8], norm: &str) -> bool {
     if let Some(ok) = single_byte_round_trip(raw, norm) {
         return ok;
     }
+    let Some(enc) = encoding_rs_for(norm) else {
+        return false;
+    };
     if norm == "GBK" && contains_gb18030_four_byte(raw) {
         return false;
     }
     let decoded = match decode_strict(raw, norm) {
         Some(s) => s,
         None => return false,
-    };
-    let Some(enc) = encoding_rs_for(norm) else {
-        return false;
     };
     let mut encoder = enc.new_encoder();
     let mut out = Vec::with_capacity(raw.len() + 16);
@@ -579,18 +852,18 @@ const FULL_KANA_DOMINANCE_BONUS: f64 = 3.0;
 const HALF_KANA_DOMINANCE_BONUS: f64 = 0.75;
 const HALF_KANA_MIN_EVIDENCE: usize = 6;
 
-fn family_representative(family: &str) -> Option<&'static encoding_rs::Encoding> {
+fn family_norm(family: &str) -> Option<&'static str> {
     match family {
-        "GB" => Some(encoding_rs::GB18030),
-        "BIG5" => Some(encoding_rs::BIG5),
-        "SJIS" => Some(encoding_rs::SHIFT_JIS),
-        "EUCKR" => Some(encoding_rs::EUC_KR),
-        "EUCJP" => Some(encoding_rs::EUC_JP),
+        "GB" => Some("GB18030"),
+        "BIG5" => Some("Big5"),
+        "SJIS" => Some("Shift_JIS"),
+        "EUCKR" => Some("EUC-KR"),
+        "EUCJP" => Some("EUC-JP"),
         _ => None,
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Debug, PartialEq, Eq)]
 struct ScriptProfile {
     han: usize,
     common: usize,
@@ -606,16 +879,71 @@ struct ScriptProfile {
     other: usize,
 }
 
-/// Decode the scoring sample under one codec. A sample cut at the byte budget may end inside a multi-byte
-/// character; the decoder is then told the chunk is not the last one, so a trailing partial sequence is held back
-/// instead of failing the decode and dropping the family. Invalid bytes in the interior still reject the codec.
-fn decode_sample(enc: &'static Encoding, slice: &[u8], truncated: bool) -> Option<String> {
+/// Fold per-class counts into the profile. Each non-ASCII scalar carries exactly one primary class plus
+/// its evidence bits, so the tests below mirror the per-character branches one for one.
+fn profile_from_histogram(hist: &crate::fast_codec::ClassHistogram) -> ScriptProfile {
+    use crate::common_scripts::*;
+    let mut p = ScriptProfile::default();
+    // Only a couple of dozen classes can occur; empty 16-slot blocks drop out with one vectorized compare.
+    for (block, chunk) in hist.chunks_exact(16).enumerate() {
+        if chunk.iter().all(|&count| count == 0) {
+            continue;
+        }
+        for (k, &count) in chunk.iter().enumerate() {
+            if count == 0 {
+                continue;
+            }
+            let n = count as usize;
+            let class = (block * 16 + k) as u16;
+            if class == 0 {
+                p.other += n;
+            } else if class & CLASS_FFFD != 0 {
+                p.fffd += n;
+                continue;
+            }
+            if class & CLASS_HAN != 0 {
+                p.han += n;
+                if class & CLASS_COMMON_HAN != 0 {
+                    p.common += n;
+                }
+                if class & CLASS_TOP_HAN != 0 {
+                    p.top += n;
+                }
+                if class & CLASS_JP_KANJI != 0 {
+                    p.jp_kanji += n;
+                }
+            }
+            if class & CLASS_KANA != 0 {
+                p.kana += n;
+            }
+            if class & CLASS_HALF_KANA != 0 {
+                p.half_kana += n;
+            }
+            if class & CLASS_HANGUL != 0 {
+                p.hangul += n;
+                if class & CLASS_COMMON_HANGUL != 0 {
+                    p.common_hangul += n;
+                }
+            }
+        }
+    }
+    p
+}
+
+/// Decode the scoring sample under one codec into a caller-owned buffer reused across codecs. A sample cut
+/// at the byte budget may end inside a multi-byte character; the decoder is then told the chunk is not the
+/// last one, so a trailing partial sequence is held back instead of failing the decode and dropping the
+/// family. Invalid bytes in the interior still reject the codec.
+fn decode_sample(enc: &'static Encoding, slice: &[u8], truncated: bool, scratch: &mut String) -> Option<()> {
     let mut decoder = enc.new_decoder_without_bom_handling();
     let cap = decoder.max_utf8_buffer_length_without_replacement(slice.len())?;
-    let mut out = String::with_capacity(cap);
-    let (res, _read) = decoder.decode_to_string_without_replacement(slice, &mut out, !truncated);
+    scratch.clear();
+    if scratch.capacity() < cap {
+        scratch.reserve(cap);
+    }
+    let (res, _read) = decoder.decode_to_string_without_replacement(slice, scratch, !truncated);
     match res {
-        DecoderResult::InputEmpty => Some(out),
+        DecoderResult::InputEmpty => Some(()),
         DecoderResult::Malformed(_, _) | DecoderResult::OutputFull => None,
     }
 }
@@ -623,59 +951,43 @@ fn decode_sample(enc: &'static Encoding, slice: &[u8], truncated: bool) -> Optio
 /// Score every candidate family by decoding a sample of the first non-ASCII bytes under each, exactly as
 /// src/encoding/classify.ts does: common and frequent Han characters for the Chinese families, kana plus
 /// common kanji for Japanese, frequency-skewed Hangul for Korean, with minimum evidence for script bonuses.
+/// The sample is normally scored straight from its bytes through the per-codec class tables in `fast_codec`;
+/// rare sequences those tables do not own fall back to the reference decoder and text-level classification.
 pub fn decide_family(sample: &[u8], families: &[&'static str]) -> (Option<&'static str>, bool) {
     use crate::common_scripts;
-    let mut start = 0usize;
-    while start < sample.len() && sample[start] < 0x80 {
-        start += 1;
-    }
+    use crate::fast_codec::FastScore;
+    let start = crate::fast_codec::ascii_run_len(sample);
     let end = sample.len().min(start + SCRIPT_SAMPLE_BYTES);
     let slice = &sample[start..end];
     let truncated = end < sample.len();
-    let lut = common_scripts::bmp_flags();
-    let mut scores: Vec<(&'static str, f64, bool)> = Vec::new();
+    let mut scratch = String::new();
+    // Best entry with its runner-up score, equivalent to a stable descending sort of all entries.
+    let mut best: Option<(&'static str, f64, bool)> = None;
+    let mut second = 0.0f64;
+    let mut count = 0usize;
     for &family in families {
-        let Some(enc) = family_representative(family) else { continue };
-        let Some(text) = decode_sample(enc, slice, truncated) else { continue };
-        let mut p = ScriptProfile::default();
-        for ch in text.chars() {
-            let c = ch as u32;
-            if c < 0x80 {
-                continue;
-            }
-            if (0x3040..=0x30FF).contains(&c) {
-                p.kana += 1;
-            } else if (0xFF66..=0xFF9F).contains(&c) {
-                p.half_kana += 1;
-            } else if (0xAC00..=0xD7A3).contains(&c) {
-                p.hangul += 1;
-                if (lut[c as usize] & common_scripts::BIT_COMMON_HANGUL) != 0 {
-                    p.common_hangul += 1;
+        let Some(norm) = family_norm(family) else { continue };
+        let Some(enc) = encoding_rs_for(norm) else { continue };
+        let p = match crate::fast_codec::fast_score_sample(slice, norm, truncated, crate::fast_codec::should_initialize(norm, sample.len())) {
+            Some(FastScore::Scored(hist)) => profile_from_histogram(&hist),
+            Some(FastScore::Malformed) => continue,
+            Some(FastScore::Fallback) | None => {
+                if decode_sample(enc, slice, truncated, &mut scratch).is_none() {
+                    continue;
                 }
-            } else if (0x3400..=0x4DBF).contains(&c) || (0x4E00..=0x9FFF).contains(&c) || (0x20000..=0x3134F).contains(&c) {
-                p.han += 1;
-                if c <= 0xFFFF {
-                    let b = lut[c as usize];
-                    if (b & common_scripts::BIT_COMMON_HAN) != 0 {
-                        p.common += 1;
-                    }
-                    if (b & common_scripts::BIT_TOP_HAN) != 0 {
-                        p.top += 1;
-                    }
-                    if (b & common_scripts::BIT_JP_KANJI) != 0 {
-                        p.jp_kanji += 1;
-                    }
+                let lut = common_scripts::bmp_flags();
+                let mut hist = [0u32; 512];
+                for ch in scratch.chars() {
+                    hist[common_scripts::classify_scalar(ch as u32, lut) as usize] += 1;
                 }
-            } else if c == 0xFFFD {
-                p.fffd += 1;
-            } else {
-                p.other += 1;
+                profile_from_histogram(&hist)
             }
-        }
+        };
         let kana_total = p.kana + p.half_kana;
         let non_ascii = (p.han + kana_total + p.hangul + p.fffd + p.other) as f64;
         if non_ascii == 0.0 {
-            scores.push((family, 0.0, false));
+            count += 1;
+            record_score(&mut best, &mut second, family, 0.0, false);
             continue;
         }
         let han = p.han.max(1) as f64;
@@ -710,14 +1022,12 @@ pub fn decide_family(sample: &[u8], families: &[&'static str]) -> (Option<&'stat
             has_script_evidence = true;
         }
         let enough_evidence = has_script_evidence || p.han >= 3;
-        scores.push((family, score, enough_evidence));
+        count += 1;
+        record_score(&mut best, &mut second, family, score, enough_evidence);
     }
-    scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-    let best = scores.first().copied();
-    let second = scores.get(1).map(|s| s.1).unwrap_or(0.0);
     match best {
         Some((family, score, enough))
-            if scores.len() > 1
+            if count > 1
                 && (enough || (score >= 2.5 && score - second >= 1.5))
                 && score >= CONFIDENT_SCORE
                 && score - second >= CONFIDENT_MARGIN =>
@@ -728,10 +1038,67 @@ pub fn decide_family(sample: &[u8], families: &[&'static str]) -> (Option<&'stat
     }
 }
 
-/// Reorder candidates so the chosen family comes first; stable, so narrowest-first order holds inside it.
-fn prefer_family(order: &mut Vec<&'static str>, family: &str) {
-    let (chosen, rest): (Vec<&'static str>, Vec<&'static str>) = order.iter().partition(|c| family_of(c) == family);
-    *order = chosen.into_iter().chain(rest).collect();
+/// Keep the best-scoring family and the highest score among the others. Ties keep the earlier family, which
+/// is what a stable descending sort of the entries would select.
+fn record_score(
+    best: &mut Option<(&'static str, f64, bool)>,
+    second: &mut f64,
+    family: &'static str,
+    score: f64,
+    enough: bool,
+) {
+    match *best {
+        Some((_, best_score, _)) if best_score >= score => *second = second.max(score),
+        Some((_, best_score, _)) => {
+            *second = second.max(best_score);
+            *best = Some((family, score, enough));
+        }
+        None => *best = Some((family, score, enough)),
+    }
+}
+
+/// Stack-allocated codec-name list: `NARROW_CJK_ORDER` plus at most one preferred encoding.
+struct CodecList {
+    items: [&'static str; NARROW_CJK_ORDER.len() + 1],
+    len: usize,
+}
+
+impl CodecList {
+    fn new() -> Self {
+        CodecList { items: [""; NARROW_CJK_ORDER.len() + 1], len: 0 }
+    }
+
+    fn as_slice(&self) -> &[&'static str] {
+        &self.items[..self.len]
+    }
+
+    fn contains(&self, c: &'static str) -> bool {
+        self.as_slice().contains(&c)
+    }
+
+    fn push(&mut self, c: &'static str) {
+        self.items[self.len] = c;
+        self.len += 1;
+    }
+
+    /// Reorder candidates so the chosen family comes first; stable, so narrowest-first order holds inside it.
+    fn prefer_family(&mut self, family: &str) {
+        let mut items = [""; NARROW_CJK_ORDER.len() + 1];
+        let mut len = 0;
+        for &c in self.as_slice() {
+            if family_of(c) == family {
+                items[len] = c;
+                len += 1;
+            }
+        }
+        for &c in self.as_slice() {
+            if family_of(c) != family {
+                items[len] = c;
+                len += 1;
+            }
+        }
+        self.items = items;
+    }
 }
 
 /// Verdict for bytes whose declared or forced `sourceEncoding` decides the codec without byte evidence
@@ -750,7 +1117,7 @@ fn config_verdict(norm: &str) -> Verdict {
 /// unpaired surrogate), never `Binary` — matching `quickKind` in classify.ts.
 fn utf16_bom_verdict(raw: &[u8], little_endian: bool) -> Verdict {
     let (kind, enc): (FileKind, &str) = if little_endian { (FileKind::Utf16le, "UTF-16LE") } else { (FileKind::Utf16be, "UTF-16BE") };
-    if decode_utf16_strict(raw, little_endian).is_some() {
+    if utf16_body_valid(raw, little_endian) {
         return Verdict { kind, encoding: enc.into(), bom: true, candidates: vec![enc.into()], cross_family_ambiguous: false };
     }
     Verdict { kind: FileKind::Unknown, encoding: "UNKNOWN".into(), bom: true, candidates: vec![], cross_family_ambiguous: false }
@@ -890,14 +1257,14 @@ pub fn classify_bytes_with_policy(
     }
 
     // 7. Legacy CJK candidate testing (narrowest-first, preferring configured legacy encoding if provided)
-    let mut order: Vec<&'static str> = Vec::with_capacity(NARROW_CJK_ORDER.len() + 1);
+    let mut order = CodecList::new();
     if let Some(pref) = pref_norm {
         if encoding_rs_for(pref).is_some() {
             order.push(pref);
         }
     }
     for &c in NARROW_CJK_ORDER {
-        if !order.contains(&c) {
+        if !order.contains(c) {
             order.push(c);
         }
     }
@@ -907,19 +1274,19 @@ pub fn classify_bytes_with_policy(
     let mut decided_family: Option<&'static str> = None;
     let mut thin_evidence = false;
     if pref_norm.is_none() {
-        let mut families: Vec<&'static str> = Vec::new();
-        for &c in &order {
+        let mut families = CodecList::new();
+        for &c in order.as_slice() {
             let fam = family_of(c);
-            if !families.contains(&fam) {
+            if !families.contains(fam) {
                 families.push(fam);
             }
         }
-        if families.len() > 1 {
-            let (family, confident) = decide_family(raw, &families);
+        if families.len > 1 {
+            let (family, confident) = decide_family(raw, families.as_slice());
             if confident {
                 if let Some(f) = family {
                     decided_family = Some(f);
-                    prefer_family(&mut order, f);
+                    order.prefer_family(f);
                 }
             } else {
                 thin_evidence = true;
@@ -932,7 +1299,7 @@ pub fn classify_bytes_with_policy(
     // Only scan all 6 codecs when evidence is thin; once a confident family passes full round-trip, stop in 1 pass!
     // If the chosen family fails full round-trip, automatically widen to `scan_all` for exact narrowed re-scoring.
     let mut scan_all = pref_norm.is_none() && thin_evidence;
-    for &cand in &order {
+    for &cand in order.as_slice() {
         if exact_round_trip(raw, cand) {
             let fam = family_of(cand);
             if !scan_all && pref_norm.is_none() && decided_family.is_some() && decided_family != Some(fam) {
@@ -1064,7 +1431,9 @@ pub fn restore_line_endings_cow(text: &str, style: LineEndingKind) -> std::borro
             if !bare_lf {
                 return Cow::Borrowed(text);
             }
-            let mut out = String::with_capacity(text.len() + 64);
+            // One extra byte per bare LF: a 1/8 headroom covers lines of eight bytes or longer without the
+            // mid-copy reallocation a tight `+64` caused; denser text still grows amortized like before.
+            let mut out = String::with_capacity(text.len() + text.len() / 8 + 64);
             let mut last = 0usize;
             for idx in memchr::memchr_iter(b'\n', bytes) {
                 if idx == 0 || bytes[idx - 1] != b'\r' {
@@ -1121,9 +1490,11 @@ pub fn dominant_line_ending(raw: &[u8], norm_enc: &str) -> LineEndingKind {
         let mut crlf = 0usize;
         let mut lf = 0usize;
         let b = text.as_bytes();
-        for (i, &c) in b.iter().enumerate() {
-            if c == b'\n' {
-                if i > 0 && b[i - 1] == b'\r' { crlf += 1; } else { lf += 1; }
+        for i in memchr::memchr_iter(b'\n', b) {
+            if i > 0 && b[i - 1] == b'\r' {
+                crlf += 1;
+            } else {
+                lf += 1;
             }
         }
         if crlf >= lf && crlf > 0 { LineEndingKind::CRLF } else { LineEndingKind::LF }
@@ -1395,5 +1766,549 @@ mod tests {
         assert_eq!(restore_line_endings("a\n", LineEndingKind::CRLF), "a\r\n");
         assert_eq!(restore_line_endings_cow("a\r\n", LineEndingKind::CRLF), Cow::Borrowed("a\r\n"));
         assert_eq!(restore_line_endings("a\r\r\nb\r\n", LineEndingKind::MIXED), "a\r\r\nb\r\n");
+    }
+
+    // -----------------------------------------------------------------------------------------------------------
+    // Differential tests for the optimized paths: each is compared against the straightforward reference
+    // implementation it replaced, over exhaustive small inputs and seeded random streams.
+    // -----------------------------------------------------------------------------------------------------------
+
+    struct Xorshift64(u64);
+
+    impl Xorshift64 {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+        fn chance(&mut self, p: f64) -> bool {
+            ((self.next() >> 11) as f64 / (1u64 << 53) as f64) < p
+        }
+    }
+
+    const FAMILY_CODECS: [&str; 6] = ["GBK", "GB18030", "Big5", "Shift_JIS", "EUC-KR", "EUC-JP"];
+
+    const SAMPLE_TEXTS: [(&str, &str); 6] = [
+        ("GBK", "// 电机位置环参数，用来验证编码判定是否正确\r\nint main(void) { return 0; }\r\n"),
+        ("GB18030", "// 测试 🚀 𠮷 与常用汉字\r\n"),
+        ("Big5", "// 這是一個測試程式，用來驗證編碼判定是否正確\r\nint a = 1;\r\n"),
+        ("Shift_JIS", "// テストｱｲｳｴｵ です カタカナ ひらがな\r\n"),
+        ("EUC-KR", "// 이것은 테스트 프로그램입니다\r\n"),
+        ("EUC-JP", "// テストです ①㈱\r\n"),
+    ];
+
+    fn random_streams(rng: &mut Xorshift64) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        for (enc, text) in SAMPLE_TEXTS {
+            let bytes = encode_strict(text, enc, false).unwrap();
+            let mut big = bytes.clone();
+            while big.len() < 9000 {
+                big.extend_from_slice(&bytes);
+            }
+            out.push(big.clone());
+            for _ in 0..150 {
+                let mut v = big[..rng.below(9000) + 1].to_vec();
+                for _ in 0..rng.below(6) {
+                    if !v.is_empty() {
+                        let pos = rng.below(v.len());
+                        v[pos] = (rng.next() >> 8) as u8;
+                    }
+                }
+                out.push(v);
+            }
+            for _ in 0..60 {
+                out.push(big[..rng.below(9000)].to_vec());
+            }
+        }
+        out
+    }
+
+    /// Per-character profile exactly as `decide_family` computed it before the byte-level class tables.
+    fn chars_profile_reference(text: &str) -> ScriptProfile {
+        use crate::common_scripts;
+        let lut = common_scripts::bmp_flags();
+        let mut p = ScriptProfile::default();
+        for ch in text.chars() {
+            let c = ch as u32;
+            if c < 0x80 {
+                continue;
+            }
+            if (0x3040..=0x30FF).contains(&c) {
+                p.kana += 1;
+            } else if (0xFF66..=0xFF9F).contains(&c) {
+                p.half_kana += 1;
+            } else if (0xAC00..=0xD7A3).contains(&c) {
+                p.hangul += 1;
+                if (lut[c as usize] & common_scripts::BIT_COMMON_HANGUL) != 0 {
+                    p.common_hangul += 1;
+                }
+            } else if (0x3400..=0x4DBF).contains(&c) || (0x4E00..=0x9FFF).contains(&c) || (0x20000..=0x3134F).contains(&c) {
+                p.han += 1;
+                if c <= 0xFFFF {
+                    let b = lut[c as usize];
+                    if (b & common_scripts::BIT_COMMON_HAN) != 0 {
+                        p.common += 1;
+                    }
+                    if (b & common_scripts::BIT_TOP_HAN) != 0 {
+                        p.top += 1;
+                    }
+                    if (b & common_scripts::BIT_JP_KANJI) != 0 {
+                        p.jp_kanji += 1;
+                    }
+                }
+            } else if c == 0xFFFD {
+                p.fffd += 1;
+            } else {
+                p.other += 1;
+            }
+        }
+        p
+    }
+
+    fn reference_decode_sample(enc: &'static Encoding, slice: &[u8], truncated: bool) -> Option<String> {
+        let mut decoder = enc.new_decoder_without_bom_handling();
+        let cap = decoder.max_utf8_buffer_length_without_replacement(slice.len())?;
+        let mut out = String::with_capacity(cap);
+        let (res, _) = decoder.decode_to_string_without_replacement(slice, &mut out, !truncated);
+        match res {
+            DecoderResult::InputEmpty => Some(out),
+            DecoderResult::Malformed(_, _) | DecoderResult::OutputFull => None,
+        }
+    }
+
+    #[test]
+    fn fast_sample_scoring_matches_the_per_character_profile() {
+        use crate::fast_codec::{fast_score_sample, FastScore};
+        let mut rng = Xorshift64(0x5eed_0001);
+        let mut compared = 0usize;
+        let mut fallbacks = 0usize;
+        for raw in random_streams(&mut rng) {
+            let start = crate::fast_codec::ascii_run_len(&raw);
+            let end = raw.len().min(start + SCRIPT_SAMPLE_BYTES);
+            let truncated = end < raw.len();
+            for &norm in &FAMILY_CODECS {
+                let enc = encoding_rs_for(norm).unwrap();
+                let expected = reference_decode_sample(enc, &raw[start..end], truncated);
+                match (fast_score_sample(&raw[start..end], norm, truncated, true), expected) {
+                    (Some(FastScore::Scored(hist)), Some(text)) => {
+                        assert_eq!(profile_from_histogram(&hist), chars_profile_reference(&text), "{norm} len {}", raw.len());
+                        compared += 1;
+                    }
+                    (Some(FastScore::Malformed), None) => {}
+                    (Some(FastScore::Fallback), _) => fallbacks += 1,
+                    (got, want) => panic!("{norm}: fast scoring said {got:?} but the reference decoded {}", want.map(|t| t.len()).unwrap_or(usize::MAX)),
+                }
+            }
+        }
+        assert!(compared > 1000, "expected thousands of compared samples, got {compared}");
+        assert!(fallbacks > 0, "the GB18030 4-byte and Big5 two-scalar samples must exercise the fallback");
+    }
+
+    #[test]
+    fn record_score_matches_a_stable_descending_sort() {
+        let mut rng = Xorshift64(0x5eed_0003);
+        for _ in 0..3000 {
+            let n = rng.below(6);
+            let entries: Vec<(&'static str, f64, bool)> = (0..n)
+                .map(|i| {
+                    let score = if rng.chance(0.2) {
+                        [0.0, 1.5, 2.5, 3.0][rng.below(4)]
+                    } else {
+                        (rng.next() >> 11) as f64 / (1u64 << 53) as f64 * 4.0
+                    };
+                    (["GB", "BIG5", "SJIS", "EUCKR", "EUCJP", "OTHER"][i], score, rng.chance(0.5))
+                })
+                .collect();
+            let mut sorted = entries.clone();
+            sorted.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            let best_ref = sorted.first().copied();
+            let second_ref = sorted.get(1).map(|s| s.1).unwrap_or(0.0);
+            let mut best = None;
+            let mut second = 0.0f64;
+            for &(f, s, e) in &entries {
+                record_score(&mut best, &mut second, f, s, e);
+            }
+            assert_eq!(best, best_ref, "entries {entries:?}");
+            assert_eq!(second, second_ref, "entries {entries:?}");
+        }
+    }
+
+    #[test]
+    fn surrogate_word_test_matches_scalar_check() {
+        let mut rng = Xorshift64(0x5eed_0004);
+        let biased: [u16; 10] = [0xD800, 0xDBFF, 0xDC00, 0xDFFF, 0x0000, 0x0001, 0x7FFF, 0x8000, 0x8001, 0xFFFF];
+        for _ in 0..300_000 {
+            let mut w = rng.next();
+            if rng.chance(0.7) {
+                for k in 0..4 {
+                    if rng.chance(0.5) {
+                        let lane = if rng.chance(0.5) { biased[rng.below(biased.len())] } else { rng.next() as u16 };
+                        w = (w & !(0xFFFFu64 << (16 * k))) | ((lane as u64) << (16 * k));
+                    }
+                }
+            }
+            let scalar = (0..4).any(|k| {
+                let u = (w >> (16 * k)) as u16;
+                (0xD800..=0xDFFF).contains(&u)
+            });
+            assert_eq!(utf16_word_has_surrogate(w), scalar, "word {w:016X}");
+        }
+    }
+
+    #[test]
+    fn utf16_decode_and_validation_match_string_from_utf16() {
+        fn reference(raw: &[u8], little_endian: bool) -> Option<String> {
+            let body = utf16_body(raw, little_endian);
+            if body.len() % 2 != 0 {
+                return None;
+            }
+            let units: Vec<u16> = body
+                .chunks_exact(2)
+                .map(|c| if little_endian { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) })
+                .collect();
+            String::from_utf16(&units).ok()
+        }
+        fn bytes_of(units: &[u16], little_endian: bool) -> Vec<u8> {
+            let mut v = Vec::new();
+            for &u in units {
+                v.extend_from_slice(&if little_endian { u.to_le_bytes() } else { u.to_be_bytes() });
+            }
+            v
+        }
+        let units = [0x0000u16, 0x0061, 0x0A0D, 0xD7FF, 0xD800, 0xD801, 0xDBFF, 0xDC00, 0xDFFF, 0xE000, 0xFFFF, 0x4E2D];
+        let mut cases: Vec<Vec<u8>> = vec![vec![], vec![0xFF], vec![0xFF, 0xFE], vec![0xFE, 0xFF], vec![0xFF, 0xFE, 0x61], vec![0x00, 0xD8], vec![0x00, 0xDC], vec![0x3D, 0xD8, 0x00, 0xDE]];
+        for &a in &units {
+            for &b in &units {
+                for &le in &[true, false] {
+                    cases.push(bytes_of(&[a, b], le));
+                    let mut with_bom = if le { vec![0xFF, 0xFE] } else { vec![0xFE, 0xFF] };
+                    with_bom.extend(bytes_of(&[a, b], le));
+                    cases.push(with_bom);
+                }
+            }
+        }
+        let mut rng = Xorshift64(0x5eed_0005);
+        for _ in 0..4000 {
+            let n = rng.below(48);
+            let mut v: Vec<u8> = (0..n).map(|_| (rng.next() >> 8) as u8).collect();
+            if rng.chance(0.6) {
+                // Bias whole units into the surrogate range.
+                let units_n = v.len() / 2;
+                for _ in 0..rng.below(units_n + 1) {
+                    let k = rng.below(units_n);
+                    let u = 0xD800 + (rng.next() % 0x800) as u16;
+                    let b = if rng.chance(0.5) { u.to_le_bytes() } else { u.to_be_bytes() };
+                    v[2 * k..2 * k + 2].copy_from_slice(&b);
+                }
+            }
+            cases.push(v);
+        }
+        let mut valid = 0usize;
+        for v in cases {
+            for &le in &[true, false] {
+                let expected = reference(&v, le);
+                assert_eq!(decode_utf16_strict(&v, le), expected, "decode {} {v:02X?}", if le { "LE" } else { "BE" });
+                assert_eq!(utf16_body_valid(&v, le), expected.is_some(), "validate {} {v:02X?}", if le { "LE" } else { "BE" });
+                valid += expected.is_some() as usize;
+            }
+        }
+        assert!(valid > 1000);
+    }
+
+    #[test]
+    fn single_byte_codec_paths_match_their_references() {
+        fn cp1252_decode_reference(raw: &[u8]) -> String {
+            if !raw.iter().any(|&b| matches!(b, 0x81 | 0x8D | 0x8F | 0x90 | 0x9D)) {
+                if let Some(text) = WINDOWS_1252.decode_without_bom_handling_and_without_replacement(raw) {
+                    return text.into_owned();
+                }
+            }
+            let mut out = String::with_capacity(raw.len());
+            for &b in raw {
+                if matches!(b, 0x81 | 0x8D | 0x8F | 0x90 | 0x9D) {
+                    out.push('\u{FFFD}');
+                } else {
+                    out.push_str(WINDOWS_1252.decode_without_bom_handling_and_without_replacement(&[b]).as_deref().unwrap_or("\u{FFFD}"));
+                }
+            }
+            out
+        }
+
+        fn encode_single_byte_reference(text: &str, norm: &str) -> Result<Vec<u8>, EncodeError> {
+            let mut out = Vec::with_capacity(text.len());
+            let mut unmappable: Vec<UnmappableChar> = Vec::new();
+            let mut encoder = WINDOWS_1252.new_encoder();
+            let mut buf = [0u8; 1];
+            let mut utf8_buf = [0u8; 4];
+            let mut line = 1usize;
+            let mut col = 1usize;
+            for ch in text.chars() {
+                let byte = if norm == "ISO-8859-1" {
+                    u8::try_from(ch as u32).ok()
+                } else {
+                    let (res, _, written) = encoder.encode_from_utf8_without_replacement(ch.encode_utf8(&mut utf8_buf), &mut buf, true);
+                    match res {
+                        EncoderResult::InputEmpty if written == 1 => Some(buf[0]),
+                        _ => None,
+                    }
+                };
+                match byte {
+                    Some(b) => out.push(b),
+                    None => {
+                        unmappable.push(UnmappableChar { line, col, ch });
+                        if unmappable.len() >= 12 {
+                            break;
+                        }
+                    }
+                }
+                if ch == '\n' {
+                    line += 1;
+                    col = 1;
+                } else if ch != '\r' {
+                    col += 1;
+                }
+            }
+            if !unmappable.is_empty() {
+                return Err(EncodeError::Unmappable(unmappable));
+            }
+            Ok(out)
+        }
+
+        let mut rng = Xorshift64(0x5eed_0006);
+        let mut inputs: Vec<Vec<u8>> = Vec::new();
+        for b in 0u8..=0xFF {
+            inputs.push(vec![b]);
+            inputs.push(vec![b, 0x93]);
+            inputs.push(vec![0x81, b, 0x9D]);
+        }
+        for _ in 0..3000 {
+            let n = rng.below(200);
+            let soup = rng.chance(0.4);
+            let v: Vec<u8> = (0..n)
+                .map(|_| {
+                    if soup {
+                        (rng.next() >> 8) as u8
+                    } else if rng.chance(0.12) {
+                        [0x80u8, 0xE9, 0xF6, 0xDF, 0x93, 0x94, 0x81, 0x8D, 0x9D, 0xA0][rng.below(10)]
+                    } else {
+                        b"abc XYZ 123\r\n/*}"[rng.below(16)]
+                    }
+                })
+                .collect();
+            inputs.push(v);
+        }
+        for v in inputs {
+            assert_eq!(decode_strict(&v, "windows-1252").unwrap(), cp1252_decode_reference(&v), "{v:02X?}");
+            assert_eq!(decode_strict(&v, "ISO-8859-1").unwrap(), v.iter().map(|&b| b as char).collect::<String>(), "{v:02X?}");
+        }
+
+        let mut char_buf = [0u8; 4];
+        for code in 0x0001u32..=0xFFFF {
+            if (0xD800..=0xDFFF).contains(&code) {
+                continue;
+            }
+            let s = char::from_u32(code).unwrap().encode_utf8(&mut char_buf);
+            assert_eq!(encode_strict(s, "windows-1252", false), encode_single_byte_reference(s, "windows-1252"), "U+{code:04X}");
+            assert_eq!(encode_strict(s, "ISO-8859-1", false), encode_single_byte_reference(s, "ISO-8859-1"), "U+{code:04X}");
+        }
+        let pool: Vec<char> = "ab AB 12\r\n/*}".chars().chain("öéß€“”–—™·Áñç".chars()).chain("\u{81}\u{9D}".chars()).chain("中日本語한글🚀".chars()).collect();
+        for _ in 0..1500 {
+            let n = rng.below(80);
+            let text: String = (0..n).map(|_| pool[rng.below(pool.len())]).collect();
+            for norm in ["windows-1252", "ISO-8859-1"] {
+                assert_eq!(encode_strict(&text, norm, false), encode_single_byte_reference(&text, norm), "{norm} {text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn normalize_encoding_matches_the_string_based_reference() {
+        fn reference(raw: &str) -> Result<&'static str, EncodeError> {
+            let s = raw.trim().to_ascii_uppercase().replace('_', "-").replace(' ', "");
+            match s.as_str() {
+                "UTF-8" | "UTF8" | "UTF-8-BOM" => Ok("UTF-8"),
+                "UTF-16LE" | "UTF16LE" | "UCS-2" | "UCS2" => Ok("UTF-16LE"),
+                "UTF-16BE" | "UTF16BE" => Ok("UTF-16BE"),
+                "GBK" | "CP936" | "MS936" | "WINDOWS-936" | "GB2312" => Ok("GBK"),
+                "GB18030" => Ok("GB18030"),
+                "BIG5" | "BIG5-HKSCS" | "CP950" => Ok("Big5"),
+                "SHIFT-JIS" | "SHIFTJIS" | "SJIS" | "CP932" | "MS932" | "WINDOWS-31J" => Ok("Shift_JIS"),
+                "EUC-KR" | "EUCKR" | "CP949" | "MS949" | "WINDOWS-949" | "KSC5601" => Ok("EUC-KR"),
+                "EUC-JP" | "EUCJP" => Ok("EUC-JP"),
+                "ASCII" | "US-ASCII" => Ok("UTF-8"),
+                "ISO-8859-1" | "ISO8859-1" | "ISO88591" | "LATIN1" | "LATIN-1" | "CP819" | "L1" => Ok("ISO-8859-1"),
+                "WINDOWS-1252" | "WINDOWS1252" | "WIN1252" | "CP1252" => Ok("windows-1252"),
+                _ => Err(EncodeError::UnsupportedEncoding(raw.to_string())),
+            }
+        }
+        let labels = [
+            "UTF-8", "utf8", "uTf_8", " utf-8 ", "UTF 8", "UTF-8-BOM", "utf_8_bom", "UTF-16LE", "utf16le", "utf-16-le", "ucs-2", "UCS2", "UTF-16BE", "GBK", "gbk",
+            "cp936", "ms936", "windows-936", "gb2312", "GB18030", "gb_18030", "Big5", "big5", "BIG5-HKSCS", "big5_hkscs", "cp950", "Shift_JIS", "shift-jis",
+            "SHIFTJIS", "sjis", "cp932", "ms932", "windows-31j", "shift jis", "EUC-KR", "euckr", "euc_kr", "cp949", "ms949", "windows-949", "ksc5601", "EUC-JP",
+            "eucjp", "euc jp", "ASCII", "us-ascii", "ISO-8859-1", "iso_8859_1", "Latin1", "latin-1", "cp819", "l1", "iso 8859 1", "WINDOWS-1252", "windows1252",
+            "win1252", "cp1252", "windows 1252", "ISO-8859-2", "utf-8x", "", "   ", "x", "GBK ", "\tGBK", "G B K", "u t f - 8", "日本語", "utf-8\u{feff}", "utf-8\u{a0}",
+        ];
+        for label in labels {
+            assert_eq!(normalize_encoding(label), reference(label), "{label:?}");
+        }
+        let long = "x".repeat(100);
+        assert_eq!(normalize_encoding(&long), reference(&long));
+        // Random case / separator mutations of every known label.
+        let known = ["UTF-8", "UTF-8-BOM", "UTF-16LE", "UTF16LE", "UCS-2", "UTF-16BE", "GBK", "CP936", "GB2312", "GB18030", "BIG5-HKSCS", "CP950", "SHIFT_JIS", "WINDOWS-31J", "EUC-KR", "KSC5601", "EUC-JP", "US-ASCII", "ISO-8859-1", "LATIN1", "ISO88591", "WINDOWS-1252", "WIN1252"];
+        let mut rng = Xorshift64(0x5eed_0007);
+        for _ in 0..20000 {
+            let base = known[rng.below(known.len())];
+            let mut s = String::new();
+            if rng.chance(0.3) {
+                s.push(' ');
+            }
+            for ch in base.chars() {
+                let c = if rng.chance(0.5) { ch.to_ascii_lowercase() } else { ch };
+                s.push(match c {
+                    '-' if rng.chance(0.3) => '_',
+                    '-' | '_' if rng.chance(0.15) => ' ',
+                    _ => c,
+                });
+                if rng.chance(0.05) {
+                    s.push(' ');
+                }
+            }
+            if rng.chance(0.3) {
+                s.push('\t');
+            }
+            assert_eq!(normalize_encoding(&s), reference(&s), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn line_ending_restore_matches_reference_on_random_input() {
+        fn reference(text: &str, style: LineEndingKind) -> String {
+            let b = text.as_bytes();
+            let mut out = String::new();
+            match style {
+                LineEndingKind::CRLF => {
+                    for (i, &c) in b.iter().enumerate() {
+                        if c == b'\n' && (i == 0 || b[i - 1] != b'\r') {
+                            out.push_str("\r\n");
+                        } else {
+                            out.push(c as char);
+                        }
+                    }
+                }
+                LineEndingKind::LF => {
+                    // Every CR run followed by a LF is one line break (like /\r+\n/ -> "\n").
+                    let mut i = 0usize;
+                    while i < b.len() {
+                        if b[i] == b'\r' {
+                            let mut j = i;
+                            while j < b.len() && b[j] == b'\r' {
+                                j += 1;
+                            }
+                            if j < b.len() && b[j] == b'\n' {
+                                out.push('\n');
+                                i = j + 1;
+                            } else {
+                                for _ in i..j {
+                                    out.push('\r');
+                                }
+                                i = j;
+                            }
+                        } else {
+                            out.push(b[i] as char);
+                            i += 1;
+                        }
+                    }
+                }
+                LineEndingKind::MIXED | LineEndingKind::NONE => out.push_str(text),
+            }
+            out
+        }
+        let mut rng = Xorshift64(0x5eed_0008);
+        let mut cases = vec![String::new()];
+        for _ in 0..20000 {
+            let n = rng.below(40);
+            let s: String = (0..n)
+                .map(|_| [b'a', b'b', b'\r', b'\n'][rng.below(4)] as char)
+                .collect();
+            cases.push(s);
+        }
+        cases.push("x".repeat(100_000) + "\n");
+        cases.push("a\n".repeat(50_000));
+        for text in cases {
+            for style in [LineEndingKind::CRLF, LineEndingKind::LF, LineEndingKind::MIXED, LineEndingKind::NONE] {
+                assert_eq!(restore_line_endings(&text, style), reference(&text, style), "{style:?} {text:?}");
+            }
+            // The borrowed path only triggers when the text already matches the style.
+            let crlf = restore_line_endings_cow(&text, LineEndingKind::CRLF);
+            assert_eq!(matches!(crlf, std::borrow::Cow::Borrowed(_)), reference(&text, LineEndingKind::CRLF) == text, "{text:?}");
+            let lf = restore_line_endings_cow(&text, LineEndingKind::LF);
+            assert_eq!(matches!(lf, std::borrow::Cow::Borrowed(_)), reference(&text, LineEndingKind::LF) == text, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn exact_round_trip_stays_false_for_codecs_without_an_encoder() {
+        assert!(!exact_round_trip(b"plain ascii", "UTF-8"));
+        assert!(!exact_round_trip("Größe\r\n".as_bytes(), "UTF-8"));
+        assert!(!exact_round_trip(b"\xFF\xFE\x00", "UTF-8"));
+        let utf16 = encode_strict("// 伺服\r\n", "UTF-16LE", true).unwrap();
+        assert!(!exact_round_trip(&utf16, "UTF-16LE"));
+        assert!(!exact_round_trip(&utf16, "UTF-16BE"));
+        assert!(!exact_round_trip(&[], "UTF-8"));
+        assert!(!exact_round_trip_slow(b"abc", "UTF-8"));
+        assert!(!exact_round_trip(b"abc", "UTF-16LE"));
+    }
+
+    #[test]
+    fn dominant_line_ending_matches_reference() {
+        fn reference(raw: &[u8], norm_enc: &str) -> LineEndingKind {
+            match decode_strict(raw, norm_enc) {
+                Some(text) => {
+                    let (mut crlf, mut lf) = (0usize, 0usize);
+                    let b = text.as_bytes();
+                    for (i, &c) in b.iter().enumerate() {
+                        if c == b'\n' {
+                            if i > 0 && b[i - 1] == b'\r' {
+                                crlf += 1;
+                            } else {
+                                lf += 1;
+                            }
+                        }
+                    }
+                    if crlf >= lf && crlf > 0 {
+                        LineEndingKind::CRLF
+                    } else {
+                        LineEndingKind::LF
+                    }
+                }
+                None => LineEndingKind::LF,
+            }
+        }
+        let mut rng = Xorshift64(0x5eed_0009);
+        let mut cases: Vec<Vec<u8>> = vec![vec![], b"\n".to_vec(), b"\r\n".to_vec(), b"a\nb\r\n".to_vec(), vec![0xFF, 0xFE, 0x0D, 0x00, 0x0A, 0x00]];
+        for _ in 0..3000 {
+            let n = rng.below(60);
+            let v: Vec<u8> = (0..n)
+                .map(|_| {
+                    if rng.chance(0.9) {
+                        [b'a', b'\r', b'\n', b'\r', b'\n', b' '][rng.below(6)]
+                    } else {
+                        (rng.next() >> 8) as u8
+                    }
+                })
+                .collect();
+            cases.push(v);
+        }
+        for v in cases {
+            for norm in ["UTF-8", "GBK", "UTF-16LE"] {
+                assert_eq!(dominant_line_ending(&v, norm), reference(&v, norm), "{norm} {v:02X?}");
+            }
+        }
     }
 }

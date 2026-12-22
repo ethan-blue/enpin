@@ -138,6 +138,47 @@ function gitStagedBlobs(cwd) {
   return { topLevel, items, unmerged };
 }
 
+/** Upper bound on the combined size of every staged blob held in memory by one batched fetch. */
+const MAX_BATCHED_BLOB_BYTES = 256 * 1024 * 1024;
+
+/**
+ * Read every staged blob with one `git cat-file --batch` process instead of one spawn per file.
+ * Output per object is `<oid> <type> <size>\n<contents>\n` (or `<oid> missing\n`), in input order.
+ * Returns null when the batch cannot be used, so the caller falls back to per-file reads unchanged.
+ */
+function gitStagedBlobContents(topLevel, oids) {
+  const unique = [...new Set(oids)];
+  if (unique.length === 0) return new Map();
+  let raw;
+  try {
+    raw = execFileSync("git", ["cat-file", "--batch"], {
+      cwd: topLevel,
+      input: Buffer.from(unique.join("\n") + "\n", "utf8"),
+      encoding: null,
+      windowsHide: true,
+      maxBuffer: MAX_BATCHED_BLOB_BYTES,
+    });
+  } catch {
+    return null;
+  }
+  const blobs = new Map();
+  let pos = 0;
+  for (let i = 0; i < unique.length && pos < raw.length; i++) {
+    const eol = raw.indexOf(10, pos);
+    if (eol === -1) return null;
+    const header = raw.toString("latin1", pos, eol);
+    pos = eol + 1;
+    const space = header.indexOf(" ");
+    if (space === -1 || header.slice(space + 1).startsWith("missing")) continue;
+    const sizeEnd = header.indexOf(" ", space + 1);
+    const size = Number(header.slice(sizeEnd + 1));
+    if (!Number.isSafeInteger(size) || size < 0 || pos + size + 1 > raw.length || raw[pos + size] !== 10) return null;
+    blobs.set(header.slice(0, space), raw.subarray(pos, pos + size));
+    pos += size + 1;
+  }
+  return blobs;
+}
+
 function gitDiffFiles(cwd, ref) {
   const topLevel = gitTopLevel(cwd);
   const raw = gitBuffer(topLevel, ["diff", "--name-only", "-z", "--diff-filter=ACMR", ref]);
@@ -434,6 +475,7 @@ async function runCheck(args, core) {
   let baseDir = cwd;
   let stagedAttrs = new Map();
   let stagedConfig = null;
+  let stagedBlobs = null;
   const violations = [];
   if (staged) {
     try {
@@ -445,7 +487,10 @@ async function runCheck(args, core) {
         violations.push({ file: relPath, code: "READ_FAILED", unchecked: true, message, detail: message });
       }
       stagedAttrs = gitAttributesFor(res.topLevel, items.map((it) => it.relPath));
-      if (items.length) stagedConfig = stagedConfigLoader(res.topLevel, core, violations);
+      if (items.length) {
+        stagedConfig = stagedConfigLoader(res.topLevel, core, violations);
+        stagedBlobs = gitStagedBlobContents(res.topLevel, items.map((it) => it.oid));
+      }
     } catch (e) {
       console.error(`[enpin check] Failed to read staged files from Git: ${e.message}`);
       process.exit(2);
@@ -481,6 +526,17 @@ async function runCheck(args, core) {
   // and the files it governs are skipped instead of being checked against silently substituted defaults.
   const resolveWorktreePolicy = staged ? null : worktreePolicyGate(core, baseDir, violations);
   if (resolveWorktreePolicy && (targets.length === 0 || items.length === 0)) await resolveWorktreePolicy(baseDir);
+  // The nearest policy is a property of the directory, not the file: resolve it once per directory instead of
+  // once per file so a large tree costs one ancestor probe per directory rather than one per file.
+  const policyByDir = new Map();
+  const worktreePolicyFor = (dir) => {
+    let pending = policyByDir.get(dir);
+    if (pending === undefined) {
+      pending = resolveWorktreePolicy(dir);
+      policyByDir.set(dir, pending);
+    }
+    return pending;
+  };
   for (const item of items) {
     const abs = item.absPath;
     const isPolicyFile = [CONFIG_NAME, ".pi-charset.json"].includes(path.basename(abs));
@@ -491,7 +547,7 @@ async function runCheck(args, core) {
 
     const indexed = stagedConfig?.nearest(item.relPath);
     if (indexed && !indexed.found) continue;
-    const policy = staged ? { found: indexed?.found, ok: true } : await resolveWorktreePolicy(path.dirname(abs));
+    const policy = staged ? { found: indexed?.found, ok: true } : await worktreePolicyFor(path.dirname(abs));
     if (!policy.ok) continue;
     const found = policy.found;
     if (isPolicyFile) continue;
@@ -519,8 +575,10 @@ async function runCheck(args, core) {
 
     let buf;
     try {
+      // Batched blobs are fetched up front; an object absent from the batch falls back to its own read so a
+      // missing object still reports READ_FAILED for exactly that file.
       buf = staged && item.oid
-        ? gitBuffer(item.topLevel, ["cat-file", "blob", item.oid])
+        ? (stagedBlobs?.get(item.oid) ?? gitBuffer(item.topLevel, ["cat-file", "blob", item.oid]))
         : fs.readFileSync(abs);
     } catch (e) {
       violations.push({

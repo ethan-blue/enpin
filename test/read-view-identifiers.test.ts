@@ -90,11 +90,11 @@ describe("read-view identifier classes", () => {
     expect(extractSymbolView(src, "lib.rs", "square").startLine).toBe(1);
   });
 
-  it("keeps the TypeScript self-outline of src/read-view.ts at the same 32 anchored symbols", () => {
+  it("keeps the TypeScript self-outline of src/read-view.ts at the same 36 anchored symbols", () => {
     const selfPath = join(prevCwd, "src", "read-view.ts");
     const selfSrc = readFileSync(selfPath, "utf8");
     const out = buildFileOutline(selfSrc, selfPath);
-    expect(out.symbols).toBe(32);
+    expect(out.symbols).toBe(36);
     expect(out.text).toContain("export function buildFileOutline(");
     expect(out.text).toContain("export function extractSymbolView(");
     expect(out.text).toContain("export type LineRange = readonly [number, number];  [..13]");

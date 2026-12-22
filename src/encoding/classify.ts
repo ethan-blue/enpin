@@ -69,33 +69,77 @@ const HALF_KANA_MIN_EVIDENCE = 6;
 
 export const familyOf = (encoding: string): string => FAMILY_OF[encoding.toUpperCase()] ?? encoding;
 
+function codePointSet(chars: ReadonlySet<string>): Set<number> {
+  const out = new Set<number>();
+  for (const ch of chars) out.add(ch.codePointAt(0)!);
+  return out;
+}
+
+interface ScriptCodePoints {
+  common: Set<number>;
+  top: Set<number>;
+  jp: Set<number>;
+  hangul: Set<number>;
+}
+
+// Code-point forms of the script tables (built once): numeric Set lookups avoid hashing a fresh
+// single-character string per code point, and index-based scanning allocates nothing.
+let scriptCodePoints: ScriptCodePoints | null = null;
+
+function getScriptCodePoints(): ScriptCodePoints {
+  return (scriptCodePoints ??= {
+    common: codePointSet(getCommonHan()),
+    top: codePointSet(TOP_HAN),
+    jp: codePointSet(JP_KANJI),
+    hangul: codePointSet(COMMON_HANGUL),
+  });
+}
+
 function scriptProfile(text: string) {
-  const commonHan = getCommonHan();
-  let han = 0, common = 0, top = 0, jpKanji = 0, kana = 0, halfKana = 0, hangul = 0, commonHangul = 0, fffd = 0, other = 0;
-  for (const ch of text) {
-    const c = ch.codePointAt(0)!;
+  const { common: commonHan, top: topHan, jp: jpKanji, hangul: commonHangul } = getScriptCodePoints();
+  let han = 0, common = 0, top = 0, jpK = 0, kana = 0, halfKana = 0, hangul = 0, commonHangulCount = 0, fffd = 0, other = 0;
+  const len = text.length;
+  for (let i = 0; i < len; i++) {
+    let c = text.charCodeAt(i);
     if (c < 0x80) continue;
+    if (c >= 0xd800 && c <= 0xdfff) {
+      // A valid surrogate pair is one astral code point; a lone surrogate counts as "other", exactly like
+      // the code-point iteration this replaces.
+      const lo = i + 1 < len ? text.charCodeAt(i + 1) : 0;
+      if (c <= 0xdbff && lo >= 0xdc00 && lo <= 0xdfff) {
+        c = 0x10000 + ((c - 0xd800) << 10) + (lo - 0xdc00);
+        i++;
+      } else {
+        other++;
+        continue;
+      }
+    }
     if (c >= 0x3040 && c <= 0x30ff) kana++;
     // Exclude U+FF61..U+FF65 halfwidth CJK punctuation so Big5 0xA1xx bytes read as Shift_JIS `｡` do not count as kana.
     else if (c >= 0xff66 && c <= 0xff9f) halfKana++;
     else if (c >= 0xac00 && c <= 0xd7a3) {
       hangul++;
-      if (COMMON_HANGUL.has(ch)) commonHangul++;
+      if (commonHangul.has(c)) commonHangulCount++;
     } else if ((c >= 0x3400 && c <= 0x4dbf) || (c >= 0x4e00 && c <= 0x9fff) || (c >= 0x20000 && c <= 0x3134f)) {
       han++;
-      if (commonHan.has(ch)) common++;
-      if (TOP_HAN.has(ch)) top++;
-      if (JP_KANJI.has(ch)) jpKanji++;
+      if (commonHan.has(c)) common++;
+      if (topHan.has(c)) top++;
+      if (jpKanji.has(c)) jpK++;
     } else if (c === 0xfffd) fffd++;
     else other++;
   }
-  return { han, common, top, jpKanji, kana, halfKana, hangul, commonHangul, fffd, other };
+  return { han, common, top, jpKanji: jpK, kana, halfKana, hangul, commonHangul: commonHangulCount, fffd, other };
 }
 
 function firstNonAsciiSlice(sample: Buffer, maxBytes = SCRIPT_SAMPLE_BYTES): Buffer {
+  const len = sample.length;
+  // Long ASCII prefixes (license headers, embedded data) are skipped with the native SIMD `isAscii` probe
+  // per chunk; only the chunk holding the first non-ASCII byte is scanned byte by byte.
+  const CHUNK = 32 * 1024;
   let start = 0;
-  while (start < sample.length && sample[start] < 0x80) start++;
-  return sample.subarray(start, Math.min(sample.length, start + maxBytes));
+  while (start < len && isAscii(sample.subarray(start, Math.min(len, start + CHUNK)))) start += CHUNK;
+  while (start < len && sample[start] < 0x80) start++;
+  return sample.subarray(start, Math.min(len, start + maxBytes));
 }
 
 /** Score every candidate family by decoding each buffer's first non-ASCII slice without cross-buffer byte splicing. */
@@ -272,20 +316,11 @@ function normalizeCandidates(list: string[] | undefined): string[] {
 /** Check that a UTF-16 byte body is well-formed: even length and no unpaired surrogate code units. */
 export function isValidUtf16Body(body: Buffer, littleEndian: boolean): boolean {
   if (body.length % 2 !== 0) return false;
-  const unitAt = (i: number) =>
-    littleEndian ? body[i]! | (body[i + 1]! << 8) : (body[i]! << 8) | body[i + 1]!;
-  for (let i = 0; i < body.length; i += 2) {
-    const unit = unitAt(i);
-    if (unit >= 0xd800 && unit <= 0xdbff) {
-      if (i + 4 > body.length) return false;
-      const next = unitAt(i + 2);
-      if (!(next >= 0xdc00 && next <= 0xdfff)) return false;
-      i += 2;
-    } else if (unit >= 0xdc00 && unit <= 0xdfff) {
-      return false;
-    }
-  }
-  return true;
+  if (body.length === 0) return true;
+  // The native UTF-16 decode plus the native well-formedness scan replace a per-code-unit JS loop (about
+  // 4x faster on large bodies). The big-endian copy keeps the caller's bytes untouched.
+  const text = littleEndian ? body.toString("utf16le") : Buffer.from(body).swap16().toString("utf16le");
+  return (text as unknown as { isWellFormed: () => boolean }).isWellFormed();
 }
 
 function makeVerdict(kind: Kind, encoding: string, extra: Partial<Verdict> = {}): Verdict {

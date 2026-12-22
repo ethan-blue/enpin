@@ -370,16 +370,16 @@ pub fn canonical_lock_key(abs_path: &Path) -> String {
     normalize_path_key(&canonical_lock_path(abs_path))
 }
 
-fn sha256_hex(input: &str) -> String {
-    let mut h = Sha256::new();
-    h.update(input.as_bytes());
-    let digest = h.finalize();
-    let mut s = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut s, "{b:02x}");
-    }
+fn hex_encode(digest: &[u8], out_len: usize) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(out_len);
+    s.extend(digest.iter().flat_map(|&b| [HEX[(b >> 4) as usize] as char, HEX[(b & 0x0f) as usize] as char]));
     s
+}
+
+fn sha256_hex(input: &str) -> String {
+    let digest = Sha256::digest(input.as_bytes());
+    hex_encode(&digest, 64)
 }
 
 /// Pure user tag shared with Node `lockUserTag()`: `<name>:<uid>` with a passwd entry, `uid:<uid>` without.
@@ -918,13 +918,44 @@ fn canonical_vol_rel_lower(dir: &Path) -> Option<String> {
     }
 }
 
+/// Fast revalidation of a cached lock root on Windows with ONE attribute query.
+/// `Some(true)`: a directory without `FILE_ATTRIBUTE_REPARSE_POINT`, which always satisfies
+/// `is_dir() && !file_type().is_symlink()` (a name-surrogate reparse point always carries that
+/// attribute). `Some(false)`: not a directory. `None`: query failed or the entry is a reparse
+/// point, so the caller must fall back to the exact `symlink_metadata` predicate.
+#[cfg(windows)]
+fn lock_root_plain_directory(root: &Path) -> Option<bool> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileAttributesW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, INVALID_FILE_ATTRIBUTES,
+    };
+
+    let wide: Vec<u16> = root.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+    if attrs == INVALID_FILE_ATTRIBUTES {
+        return None;
+    }
+    if attrs & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        return Some(false);
+    }
+    if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return None;
+    }
+    Some(true)
+}
+
 fn ensure_lock_root_cached(root: &Path) -> Result<Option<String>, String> {
     let map = ENSURED_LOCK_ROOT.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(vol_rel) = map.lock().get(root).cloned() {
-        if let Ok(meta) = fs::symlink_metadata(root) {
-            if meta.is_dir() && !meta.file_type().is_symlink() {
-                return Ok(vol_rel);
-            }
+        #[cfg(windows)]
+        let safe = match lock_root_plain_directory(root) {
+            Some(plain) => plain,
+            None => fs::symlink_metadata(root).is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink()),
+        };
+        #[cfg(not(windows))]
+        let safe = fs::symlink_metadata(root).is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink());
+        if safe {
+            return Ok(vol_rel);
         }
         map.lock().remove(root);
     }

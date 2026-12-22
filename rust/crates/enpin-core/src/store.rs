@@ -512,6 +512,11 @@ impl Default for CharsetStore {
     }
 }
 
+/// `true` for the two configuration file names whose rewrite invalidates every policy cache.
+fn is_config_file_name(path: &Path) -> bool {
+    path.file_name().and_then(|n| n.to_str()).is_some_and(|name| matches!(name, ".enpin.json" | ".pi-charset.json"))
+}
+
 /// Assert target is a regular, non-symlink, single-link, writable file before mutating or unlinking.
 pub fn assert_writable_regular_target(abs_path: &Path) -> Result<(fs::Metadata, Option<FileIdentity>), String> {
     let meta = fs::symlink_metadata(abs_path)
@@ -749,17 +754,19 @@ fn read_snapshot_bytes(file: &mut fs::File, stamp: FileStamp, path: &Path) -> Re
 }
 
 pub fn open_and_read_writable_regular(abs_path: &Path) -> Result<(Vec<u8>, FileStamp, Option<FileIdentity>), String> {
-    open_and_read_writable_regular_observed(abs_path, |_| {})
+    open_and_read_writable_regular_observed(abs_path, |_, _| {})
 }
 
+/// Opens the target ONCE, reads it, then hands the caller the same handle together with the
+/// identity captured from it so observers never need a second `GetFileInformationByHandle`.
 fn open_and_read_writable_regular_observed(
-    abs_path: &Path, observe: impl FnOnce(&fs::File),
+    abs_path: &Path, observe: impl FnOnce(&fs::File, Option<FileIdentity>),
 ) -> Result<(Vec<u8>, FileStamp, Option<FileIdentity>), String> {
     let (mut file, stamp, id) = open_writable_regular_handle(abs_path)?;
     let mut raw = Vec::with_capacity(stamp.size as usize);
     file.read_to_end(&mut raw)
         .map_err(|e| format!("[READ_FAILED; not_applied] Cannot read {}: {e}", abs_path.display()))?;
-    observe(&file);
+    observe(&file, id);
     Ok((raw, stamp, id))
 }
 
@@ -942,7 +949,7 @@ impl CharsetStore {
     }
 
     pub fn invalidate_path(&self, abs_path: &Path) {
-        if abs_path.file_name().and_then(|n| n.to_str()).is_some_and(|name| matches!(name, ".enpin.json" | ".pi-charset.json")) {
+        if is_config_file_name(abs_path) {
             self.config.invalidate();
         }
         let key1 = normalize_path_key(abs_path);
@@ -954,6 +961,23 @@ impl CharsetStore {
                 self.cache_bytes
                     .fetch_sub(sz.min(self.cache_bytes.load(Ordering::Relaxed)), Ordering::Relaxed);
             }
+        }
+    }
+
+    /// Same as `invalidate_path` for a path that is already canonical (undo journal entries store
+    /// `PreparedWrite::canon_path`): its normalized key IS its canonical lock key, so the
+    /// `canonicalize` round-trip is skipped. Best-effort like `invalidate_path`; every later read
+    /// revalidates live bytes, stamp, and identity anyway.
+    fn invalidate_canonical_path(&self, canon_path: &Path) {
+        if is_config_file_name(canon_path) {
+            self.config.invalidate();
+        }
+        let key = normalize_path_key(canon_path);
+        let mut cache = self.cache.lock();
+        if let Some(old) = cache.remove(&key) {
+            let sz = (old.raw.len() + old.text.len()) as u64;
+            self.cache_bytes
+                .fetch_sub(sz.min(self.cache_bytes.load(Ordering::Relaxed)), Ordering::Relaxed);
         }
     }
 
@@ -1059,19 +1083,23 @@ impl CharsetStore {
 
         // Bind metadata and bytes to the same object, even if the path changes mid-read.
         let (mut file, stamp, id) = phase::scope("load:open", || open_read_snapshot(abs_path))?;
-        #[cfg(windows)]
-        let live_usn = read_ntfs_usn(&file);
         if let Some(hit) = cached {
             let _pg = phase::Guard::new("snap:cache_validate");
             let live = read_snapshot_bytes(&mut file, stamp, abs_path)?;
             observe(&file);
             if hit.config_hint == cfg && hit.identity == id && hit.stamp == stamp && live == *hit.raw {
+                // Post-commit snapshots carry no USN (CloseHandle advances it); the first live
+                // validation attaches the kernel hint. Verdict, text, EOL, and SHA-1 are pure
+                // functions of the raw bytes and policy just proven equal, so they are reused.
                 #[cfg(windows)]
-                if hit.usn.is_none() && live_usn.is_some() {
-                    let handle_canon = canonical_path_from_handle_fast(&file, abs_path, id);
-                    let upgraded = self.build_snapshot_from_raw_with_canon(abs_path, handle_canon, live, stamp, id, live_usn, cfg)?;
-                    self.insert_cache(key, Arc::clone(&upgraded));
-                    return Ok(upgraded);
+                if hit.usn.is_none() {
+                    if let Some(live_usn) = read_ntfs_usn(&file) {
+                        let handle_canon = canonical_path_from_handle_fast(&file, abs_path, id)
+                            .unwrap_or_else(|| canonical_lock_path(abs_path));
+                        let upgraded = self.rebind_snapshot_with_usn(&hit, handle_canon, live_usn);
+                        self.insert_cache(key, Arc::clone(&upgraded));
+                        return Ok(upgraded);
+                    }
                 }
                 return Ok(hit);
             }
@@ -1079,6 +1107,8 @@ impl CharsetStore {
             let handle_canon = canonical_path_from_handle_fast(&file, abs_path, id);
             #[cfg(not(windows))]
             let handle_canon: Option<PathBuf> = None;
+            #[cfg(windows)]
+            let live_usn = read_ntfs_usn(&file);
             let snap = self.build_snapshot_from_raw_with_canon(
                 abs_path,
                 handle_canon,
@@ -1094,6 +1124,8 @@ impl CharsetStore {
         }
         #[cfg(windows)]
         let handle_canon = canonical_path_from_handle_fast(&file, abs_path, id);
+        #[cfg(windows)]
+        let live_usn = read_ntfs_usn(&file);
         #[cfg(not(windows))]
         let handle_canon: Option<PathBuf> = None;
 
@@ -1227,12 +1259,14 @@ impl CharsetStore {
         #[cfg(not(windows))]
         let handle_canon: Option<PathBuf> = None;
         let (raw, stamp, id) = phase::scope("live:open_read", || {
-            open_and_read_writable_regular_observed(abs_path, |file| {
+            open_and_read_writable_regular_observed(abs_path, |file, id| {
                 #[cfg(windows)]
                 {
-                    handle_canon = canonical_path_from_handle(file);
+                    handle_canon = canonical_path_from_handle_fast(file, abs_path, id);
                     live_usn = read_ntfs_usn(file);
                 }
+                #[cfg(not(windows))]
+                let _ = id;
                 observe(file);
             })
         })?;
@@ -1260,6 +1294,30 @@ impl CharsetStore {
         })?;
         self.insert_cache(norm_key, Arc::clone(&snap));
         Ok(snap)
+    }
+
+    /// Re-key an exact-match snapshot under a freshly resolved canonical path and attach `usn`.
+    /// Only valid after the caller proved live bytes, stamp, identity, and policy equal the
+    /// cached snapshot's; derived fields are shared, never recomputed.
+    #[cfg(windows)]
+    fn rebind_snapshot_with_usn(&self, hit: &FileSnapshot, canon: PathBuf, usn: i64) -> Arc<FileSnapshot> {
+        let key = normalize_path_key(&canon);
+        Arc::new(FileSnapshot {
+            abs_path: canon,
+            key,
+            stamp: hit.stamp,
+            identity: hit.identity,
+            raw: Arc::clone(&hit.raw),
+            text: Arc::clone(&hit.text),
+            sha1: hit.sha1.clone(),
+            verdict: hit.verdict.clone(),
+            encoding: hit.encoding.clone(),
+            bom: hit.bom,
+            eol: hit.eol,
+            config_hint: hit.config_hint.clone(),
+            usn: Some(usn),
+            symbols: Arc::new(Mutex::new(None)),
+        })
     }
 
     fn build_snapshot_from_raw_with_canon(
@@ -1581,48 +1639,47 @@ impl CharsetStore {
             }
         }
         // Prefer same-extension-group siblings exclusively when present (TS parity).
-        let mut selected: Vec<&(PathBuf, std::ffi::OsString, String, u64, u128)> = {
-            let same_group: Vec<&(PathBuf, std::ffi::OsString, String, u64, u128)> = eligible
+        // Each candidate carries its lowercased name once: sorting compares those keys instead of
+        // allocating two fresh strings per comparison, which is O(n log n) allocations otherwise.
+        type Sibling = (PathBuf, std::ffi::OsString, String, u64, u128);
+        let same_group: Vec<&Sibling> = eligible
+            .iter()
+            .filter(|(_, _, cand_ext, _, _)| same_ext_group(cand_ext, ext))
+            .collect();
+        let pool: Vec<&Sibling> = if !same_group.is_empty() {
+            same_group
+        } else {
+            let legacy_pool: Vec<&Sibling> = eligible
                 .iter()
-                .filter(|(_, _, cand_ext, _, _)| same_ext_group(cand_ext, ext))
+                .filter(|(_, _, cand_ext, _, _)| !SIBLING_UTF8_NATIVE_EXT.contains(&cand_ext.as_str()))
                 .collect();
-            if !same_group.is_empty() {
-                same_group
+            if !legacy_pool.is_empty() {
+                legacy_pool
             } else {
-                let legacy_pool: Vec<&(PathBuf, std::ffi::OsString, String, u64, u128)> = eligible
-                    .iter()
-                    .filter(|(_, _, cand_ext, _, _)| !SIBLING_UTF8_NATIVE_EXT.contains(&cand_ext.as_str()))
-                    .collect();
-                if !legacy_pool.is_empty() {
-                    legacy_pool
-                } else {
-                    eligible.iter().collect()
-                }
+                eligible.iter().collect()
             }
         };
-        selected.sort_by(|a, b| {
-            a.1.to_string_lossy()
-                .to_lowercase()
-                .cmp(&b.1.to_string_lossy().to_lowercase())
-        });
-        selected.truncate(16);
-
-        let candidates: Vec<(PathBuf, std::ffi::OsString, u64, u128)> = selected
+        let mut selected: Vec<(String, &Sibling)> = pool
             .into_iter()
-            .map(|(path, name, _, len, mtime)| (path.clone(), name.clone(), *len, *mtime))
+            .map(|e| (e.1.to_string_lossy().to_lowercase(), e))
             .collect();
+        selected.sort_by(|a, b| a.0.cmp(&b.0));
+        selected.truncate(16);
 
         let cache_key = (
             normalize_path_key(dir),
             ext.to_string(),
             exclude_base.unwrap_or("").to_string(),
         );
-        let stamps: Vec<(std::ffi::OsString, u64, u128)> = candidates
-            .iter()
-            .map(|(_, name, len, mtime)| (name.clone(), *len, *mtime))
-            .collect();
+        // Stamp comparison borrows the selected names; owned copies exist only on a cache miss.
+        let stamps_current = |stamps: &[(std::ffi::OsString, u64, u128)]| {
+            stamps.len() == selected.len()
+                && stamps.iter().zip(selected.iter()).all(|((name, len, mtime), (_, e))| {
+                    name == &e.1 && *len == e.3 && *mtime == e.4
+                })
+        };
         if let Some(hit) = self.sibling_cache.lock().get(&cache_key) {
-            if hit.stamps == stamps {
+            if stamps_current(&hit.stamps) {
                 return (hit.encoding.clone(), hit.eol);
             }
         }
@@ -1634,7 +1691,8 @@ impl CharsetStore {
         let mut complete = true;
         {
             let _pg = phase::Guard::new("sibling:read_classify");
-            for (p, _, len, mtime) in &candidates {
+            for (_, e) in &selected {
+                let (p, len, mtime) = (&e.0, &e.3, &e.4);
                 let file_key = p.clone();
                 let cache = self.sibling_file_cache.lock();
                 let fresh = cache.get(&file_key).filter(|e| e.len == *len && e.mtime_ns == *mtime);
@@ -1724,7 +1782,10 @@ impl CharsetStore {
         sc.insert(
             cache_key,
             SiblingCacheEntry {
-                stamps,
+                stamps: selected
+                    .iter()
+                    .map(|(_, e)| (e.1.clone(), e.3, e.4))
+                    .collect(),
                 encoding: best_enc.clone(),
                 eol: best_eol,
             },
@@ -2393,7 +2454,7 @@ impl CharsetStore {
             #[cfg(windows)]
             let mut attached = false;
             #[cfg(windows)]
-            let (raw, _, identity) = open_and_read_writable_regular_observed(&validated, |file| {
+            let (raw, _, identity) = open_and_read_writable_regular_observed(&validated, |file, _| {
                 if protect_named_streams && !dry_run {
                     attached = check_named_stream_warning::positive_on_selected_file(file, &validated);
                 }
@@ -2474,7 +2535,7 @@ impl CharsetStore {
             #[cfg(windows)]
             let mut attached = false;
             #[cfg(windows)]
-            let (raw, _, identity) = open_and_read_writable_regular_observed(&validated, |file| {
+            let (raw, _, identity) = open_and_read_writable_regular_observed(&validated, |file, _| {
                 if !dry_run {
                     attached = check_named_stream_warning::positive_on_selected_file(file, &validated);
                 }
@@ -2619,8 +2680,9 @@ impl CharsetStore {
     }
 
     fn invalidate_undo_record(&self, record: &JournalRecord) {
+        // Journal paths are `PreparedWrite::canon_path`: already canonical.
         for path in record.affected_paths() {
-            self.invalidate_path(path);
+            self.invalidate_canonical_path(path);
         }
     }
 
@@ -2676,7 +2738,7 @@ impl CharsetStore {
                             // Inspect the same file used for the undo byte/identity comparison.
                             // A positive observation blocks replacement; absence/unknown is not a
                             // whole-object guarantee or protection against later additions.
-                            open_and_read_writable_regular_observed(&entry.abs_path, |file| {
+                            open_and_read_writable_regular_observed(&entry.abs_path, |file, _| {
                                 match plain_stream_verdict(file) {
                                     Some(true) => first_named_data_restore = Some(&entry.abs_path),
                                     None => incomplete_stream_list = true,
@@ -2844,8 +2906,9 @@ impl CharsetStore {
                             drop(j);
                             // Drop any cached snapshot instead of backfilling metadata-only
                             // state; the next read re-reads and re-classifies live bytes under
-                            // its own policy (invalidate_path also refreshes config caches).
-                            self.invalidate_path(&entry.abs_path);
+                            // its own policy (this also refreshes config caches). The journal path
+                            // is canonical, so no second canonicalization is needed.
+                            self.invalidate_canonical_path(&entry.abs_path);
                             Ok(())
                         })
                     } else {
@@ -3137,14 +3200,10 @@ fn escape_unmappable(text: &str, norm: &str) -> Result<String, EncodeError> {
 }
 
 pub fn sha1_hex(bytes: &[u8]) -> String {
-    let mut h = Sha1::new();
-    h.update(bytes);
-    let digest = h.finalize();
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = Sha1::digest(bytes);
     let mut s = String::with_capacity(40);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut s, "{b:02x}");
-    }
+    s.extend(digest.iter().flat_map(|&b| [HEX[(b >> 4) as usize] as char, HEX[(b & 0x0f) as usize] as char]));
     s
 }
 

@@ -198,6 +198,7 @@ mod transport {
             wait: i32,
         ) -> i32;
         fn CreateEventW(sec: *const c_void, manual_reset: i32, initial: i32, name: *const u16) -> *mut c_void;
+        fn ResetEvent(handle: *mut c_void) -> i32;
         fn WaitForSingleObject(handle: *mut c_void, ms: u32) -> u32;
         fn CancelIoEx(handle: *mut c_void, ov: *mut Overlapped) -> i32;
         fn CancelSynchronousIo(thread: *mut c_void) -> i32;
@@ -276,7 +277,9 @@ mod transport {
         }
     }
 
+    // A kernel event handle is an opaque integer owned by one pipe end at a time, so it may cross threads.
     struct AutoEvent(*mut c_void);
+    unsafe impl Send for AutoEvent {}
     impl AutoEvent {
         fn new() -> io::Result<Self> {
             let h = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
@@ -285,6 +288,11 @@ mod transport {
             }
             Ok(Self(h))
         }
+
+        /// Manual-reset events stay signaled until cleared, so clear before issuing I/O that will signal it.
+        fn reset(&self) {
+            unsafe { ResetEvent(self.0); }
+        }
     }
     impl Drop for AutoEvent {
         fn drop(&mut self) {
@@ -292,25 +300,57 @@ mod transport {
         }
     }
 
-    pub struct PipeReader(pub Arc<OwnedPipe>);
-    pub struct PipeWriter(pub Arc<OwnedPipe>);
+    /// One pipe end with a reusable completion event. Creating an event per overlapped call costs two kernel
+    /// transitions per read or write; the event is reset before each call instead.
+    pub struct PipeReader {
+        pipe: Arc<OwnedPipe>,
+        event: Option<AutoEvent>,
+    }
+
+    pub struct PipeWriter {
+        pipe: Arc<OwnedPipe>,
+        event: Option<AutoEvent>,
+    }
+
+    impl PipeReader {
+        /// Lazily created, reset completion-event handle for the next overlapped read.
+        fn event_handle(&mut self) -> io::Result<*mut c_void> {
+            if self.event.is_none() {
+                self.event = Some(AutoEvent::new()?);
+            }
+            let ev = self.event.as_ref().expect("event initialized above");
+            ev.reset();
+            Ok(ev.0)
+        }
+    }
+
+    impl PipeWriter {
+        fn event_handle(&mut self) -> io::Result<*mut c_void> {
+            if self.event.is_none() {
+                self.event = Some(AutoEvent::new()?);
+            }
+            let ev = self.event.as_ref().expect("event initialized above");
+            ev.reset();
+            Ok(ev.0)
+        }
+    }
 
     impl Read for PipeReader {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             if buf.is_empty() {
                 return Ok(0);
             }
-            let ev = AutoEvent::new()?;
+            let ev = self.event_handle()?;
             let mut ov = Overlapped {
                 internal: 0,
                 internal_high: 0,
                 offset: 0,
                 offset_high: 0,
-                h_event: ev.0,
+                h_event: ev,
             };
             let mut got = 0u32;
             let to_read = buf.len().min(u32::MAX as usize) as u32;
-            let ok = unsafe { ReadFile(self.0.handle, buf.as_mut_ptr(), to_read, &mut got, &mut ov) };
+            let ok = unsafe { ReadFile(self.pipe.handle, buf.as_mut_ptr(), to_read, &mut got, &mut ov) };
             if ok != 0 {
                 return Ok(got as usize);
             }
@@ -321,8 +361,8 @@ mod transport {
             if err != ERROR_IO_PENDING {
                 return Err(io::Error::from_raw_os_error(err as i32));
             }
-            unsafe { WaitForSingleObject(ev.0, INFINITE) };
-            let ok2 = unsafe { GetOverlappedResult(self.0.handle, &mut ov, &mut got, 1) };
+            unsafe { WaitForSingleObject(ev, INFINITE) };
+            let ok2 = unsafe { GetOverlappedResult(self.pipe.handle, &mut ov, &mut got, 1) };
             if ok2 != 0 {
                 return Ok(got as usize);
             }
@@ -339,17 +379,17 @@ mod transport {
             if buf.is_empty() {
                 return Ok(0);
             }
-            let ev = AutoEvent::new()?;
+            let ev = self.event_handle()?;
             let mut ov = Overlapped {
                 internal: 0,
                 internal_high: 0,
                 offset: 0,
                 offset_high: 0,
-                h_event: ev.0,
+                h_event: ev,
             };
             let mut wrote = 0u32;
             let to_write = buf.len().min(u32::MAX as usize) as u32;
-            let ok = unsafe { WriteFile(self.0.handle, buf.as_ptr(), to_write, &mut wrote, &mut ov) };
+            let ok = unsafe { WriteFile(self.pipe.handle, buf.as_ptr(), to_write, &mut wrote, &mut ov) };
             if ok != 0 {
                 return Ok(wrote as usize);
             }
@@ -357,8 +397,8 @@ mod transport {
             if err != ERROR_IO_PENDING {
                 return Err(io::Error::from_raw_os_error(err as i32));
             }
-            unsafe { WaitForSingleObject(ev.0, INFINITE) };
-            let ok2 = unsafe { GetOverlappedResult(self.0.handle, &mut ov, &mut wrote, 1) };
+            unsafe { WaitForSingleObject(ev, INFINITE) };
+            let ok2 = unsafe { GetOverlappedResult(self.pipe.handle, &mut ov, &mut wrote, 1) };
             if ok2 != 0 {
                 return Ok(wrote as usize);
             }
@@ -443,7 +483,10 @@ mod transport {
             };
             if h != INVALID_HANDLE_VALUE && !h.is_null() {
                 let arc = Arc::new(OwnedPipe { handle: h, is_server: false });
-                return Ok((PipeReader(Arc::clone(&arc)), PipeWriter(arc)));
+                return Ok((
+                    PipeReader { pipe: Arc::clone(&arc), event: None },
+                    PipeWriter { pipe: arc, event: None },
+                ));
             }
             let err = unsafe { GetLastError() };
             if err == ERROR_PIPE_BUSY {
@@ -460,7 +503,10 @@ mod transport {
 
     pub fn split_server(pipe: OwnedPipe) -> (PipeReader, PipeWriter) {
         let arc = Arc::new(pipe);
-        (PipeReader(Arc::clone(&arc)), PipeWriter(arc))
+        (
+            PipeReader { pipe: Arc::clone(&arc), event: None },
+            PipeWriter { pipe: arc, event: None },
+        )
     }
 }
 
@@ -769,11 +815,12 @@ pub fn run_shared_client_proxy(
     // - Thread 1 copies daemon responses -> process stdout.
     // - Main thread copies process stdin -> daemon pipe, then signals half-close via an
     //   in-band EOF sentinel so the daemon drains all in-flight responses before disconnecting.
+    // 64 KiB copy buffers match the pipe's kernel buffer, so a burst of responses crosses in a few reads.
     let out_thread = std::thread::Builder::new()
         .name("enpin-proxy-out".into())
         .spawn(move || {
             let mut stdout = io::stdout().lock();
-            let mut buf = [0u8; 16384];
+            let mut buf = [0u8; 65536];
             while let Ok(n) = pipe_reader.read(&mut buf) {
                 if n == 0 {
                     break;
@@ -786,7 +833,7 @@ pub fn run_shared_client_proxy(
         })?;
 
     let mut stdin = io::stdin().lock();
-    let mut buf = [0u8; 16384];
+    let mut buf = [0u8; 65536];
     while let Ok(n) = stdin.read(&mut buf) {
         if n == 0 {
             break;
@@ -826,7 +873,8 @@ fn handle_daemon_connection(
     reader: transport::PipeReader,
     mut writer: transport::PipeWriter,
 ) {
-    let mut br = BufReader::new(reader);
+    // A 64 KiB read buffer matches the pipe's kernel buffer so large requests cross in fewer overlapped reads.
+    let mut br = BufReader::with_capacity(64 * 1024, reader);
     let mut first_line = String::new();
     match br.read_line(&mut first_line) {
         Ok(0) | Err(_) => return,

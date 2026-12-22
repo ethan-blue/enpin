@@ -39,78 +39,149 @@ function typeName(v: unknown): string {
   return Array.isArray(v) ? "array" : v === null ? "null" : typeof v;
 }
 
-/** Validate `value` against the subset of JSON Schema the tool schemas use. Throws on the first violation. */
-export function validateAgainstSchema(value: unknown, schema: JsonSchemaLike, path: string): void {
-  if (schema.type && !typeMatches(value, schema.type)) {
-    throw new InputValidationError(`"${path}" must be a ${schema.type} (received ${describe(value)}).`);
+type PathNode = { parent: PathNode | null; key: string | number };
+
+function formatPath(node: PathNode): string {
+  const parts: (string | number)[] = [];
+  for (let cur: PathNode | null = node; cur !== null; cur = cur.parent) parts.push(cur.key);
+  let out = "";
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const part = parts[i];
+    if (typeof part === "number") out += `[${part}]`;
+    else out = out ? `${out}.${part}` : part;
   }
-  if (schema.enum && !schema.enum.some((e) => e === value)) {
-    throw new InputValidationError(`"${path}" must be one of ${schema.enum.map((e) => JSON.stringify(e)).join(", ")} (received ${describe(value)}).`);
+  return out;
+}
+
+function validateNode(value: unknown, schema: JsonSchemaLike, node: PathNode): void {
+  if (schema.type && !typeMatches(value, schema.type)) {
+    throw new InputValidationError(`"${formatPath(node)}" must be a ${schema.type} (received ${describe(value)}).`);
+  }
+  if (schema.enum && !schema.enum.includes(value)) {
+    throw new InputValidationError(`"${formatPath(node)}" must be one of ${schema.enum.map((e) => JSON.stringify(e)).join(", ")} (received ${describe(value)}).`);
   }
   if (schema.type === "object" && value && typeof value === "object" && !Array.isArray(value)) {
     const obj = value as Record<string, unknown>;
-    for (const key of schema.required ?? []) {
-      if (obj[key] === undefined) throw new InputValidationError(`"${key}" is required.`);
+    const required = schema.required;
+    if (required) {
+      for (let i = 0; i < required.length; i++) {
+        const key = required[i];
+        if (obj[key] === undefined) throw new InputValidationError(`"${key}" is required.`);
+      }
     }
-    if (schema.properties || schema.additionalProperties !== undefined) {
-      for (const [key, child] of Object.entries(obj)) {
-        const childPath = path ? `${path}.${key}` : key;
-        const childSchema = schema.properties?.[key];
+    const props = schema.properties;
+    const addl = schema.additionalProperties;
+    if (props || addl !== undefined) {
+      for (const key in obj) {
+        if (!Object.hasOwn(obj, key)) continue;
+        const child = obj[key];
+        const childSchema = props?.[key];
         if (childSchema) {
-          validateAgainstSchema(child, childSchema, childPath);
-        } else if (schema.additionalProperties === false) {
+          validateNode(child, childSchema, { parent: node, key });
+        } else if (addl === false) {
           throw new InputValidationError(`Unknown argument "${key}".`);
-        } else if (schema.additionalProperties && typeof schema.additionalProperties === "object") {
-          validateAgainstSchema(child, schema.additionalProperties, childPath);
+        } else if (addl && typeof addl === "object") {
+          validateNode(child, addl, { parent: node, key });
         }
       }
     }
   }
   if (schema.type === "array" && Array.isArray(value)) {
     if (schema.minItems !== undefined && value.length < schema.minItems) {
-      throw new InputValidationError(`"${path}" must contain at least ${schema.minItems} item(s) (received ${value.length}).`);
+      throw new InputValidationError(`"${formatPath(node)}" must contain at least ${schema.minItems} item(s) (received ${value.length}).`);
     }
     if (schema.maxItems !== undefined && value.length > schema.maxItems) {
-      throw new InputValidationError(`"${path}" must contain at most ${schema.maxItems} item(s) (received ${value.length}).`);
+      throw new InputValidationError(`"${formatPath(node)}" must contain at most ${schema.maxItems} item(s) (received ${value.length}).`);
     }
-    if (schema.items) {
-      const items = schema.items;
-      value.forEach((item, i) => validateAgainstSchema(item, items, `${path}[${i}]`));
+    const items = schema.items;
+    if (items) {
+      for (let i = 0; i < value.length; i++) {
+        validateNode(value[i], items, { parent: node, key: i });
+      }
     }
   }
 }
 
-/**
- * Normalize the documented LLM-argument coercions before validation: an array argument may arrive as a
- * JSON-encoded array string, and an array flagged x-single-object may arrive as one object. Returns a new
- * object; the original arguments are never mutated. Throws on a string that is not a JSON array.
- */
-export function normalizeToolArguments(schema: JsonSchemaLike, args: unknown, path: string): unknown {
+/** Validate `value` against the subset of JSON Schema the tool schemas use. Throws on the first violation. */
+export function validateAgainstSchema(value: unknown, schema: JsonSchemaLike, path: string): void {
+  validateNode(value, schema, { parent: null, key: path });
+}
+
+function normalizeNode(schema: JsonSchemaLike, args: unknown, node: PathNode): unknown {
   if (schema.type === "array") {
-    if (typeof args === "string") {
+    let arr: unknown = args;
+    let changed = false;
+    if (typeof arr === "string") {
       let parsed: unknown;
-      try { parsed = JSON.parse(args); } catch { parsed = undefined; }
-      if (Array.isArray(parsed)) args = parsed;
-      else if (schema["x-single-object"] && parsed && typeof parsed === "object") args = [parsed];
-      else throw new InputValidationError(`"${path}" must be an array (received a string that is not a JSON array).`);
-    } else if (schema["x-single-object"] && args && typeof args === "object" && !Array.isArray(args)) {
-      args = [args];
+      try { parsed = JSON.parse(arr); } catch { parsed = undefined; }
+      if (Array.isArray(parsed)) { arr = parsed; changed = true; }
+      else if (schema["x-single-object"] && parsed && typeof parsed === "object") { arr = [parsed]; changed = true; }
+      else throw new InputValidationError(`"${formatPath(node)}" must be an array (received a string that is not a JSON array).`);
+    } else if (schema["x-single-object"] && arr && typeof arr === "object" && !Array.isArray(arr)) {
+      arr = [arr];
+      changed = true;
     }
-    if (Array.isArray(args) && schema.items) {
+    if (Array.isArray(arr) && schema.items) {
       const items = schema.items;
-      args = args.map((item, i) => normalizeToolArguments(items, item, `${path}[${i}]`));
+      let out: unknown[] | null = null;
+      for (let i = 0; i < arr.length; i++) {
+        const prev = arr[i];
+        const next = normalizeNode(items, prev, { parent: node, key: i });
+        if (out) {
+          out[i] = next;
+        } else if (next !== prev) {
+          out = arr.slice(0, i);
+          out.push(next);
+        }
+      }
+      if (out) return out;
+      return changed ? arr : args;
     }
-    return args;
+    return arr;
   }
   if (schema.type === "object" && args && typeof args === "object" && !Array.isArray(args) && schema.properties) {
-    const out: Record<string, unknown> = { ...(args as Record<string, unknown>) };
-    for (const [key, child] of Object.entries(out)) {
-      const childSchema = schema.properties[key];
-      if (childSchema) out[key] = normalizeToolArguments(childSchema, child, path ? `${path}.${key}` : key);
+    const obj = args as Record<string, unknown>;
+    const props = schema.properties;
+    let out: Record<string, unknown> | null = null;
+    for (const key in obj) {
+      if (!Object.hasOwn(obj, key)) continue;
+      const childSchema = props[key];
+      if (!childSchema) continue;
+      const prev = obj[key];
+      const next = normalizeNode(childSchema, prev, { parent: node, key });
+      if (next !== prev) {
+        if (!out) out = { ...obj };
+        out[key] = next;
+      }
     }
-    return out;
+    return out ?? args;
   }
   return args;
+}
+
+/**
+ * Normalize the documented LLM-argument coercions before validation: an array argument may arrive as a
+ * JSON-encoded array string, and an array flagged x-single-object may arrive as one object. The original
+ * arguments are never mutated (copy-on-write when coercion occurs). Throws on a string that is not a JSON array.
+ */
+export function normalizeToolArguments(schema: JsonSchemaLike, args: unknown, path: string): unknown {
+  return normalizeNode(schema, args, { parent: null, key: path });
+}
+
+type ToolEntry = { name: string; inputSchema?: JsonSchemaLike };
+const toolIndexCache = new WeakMap<readonly ToolEntry[], Map<string, ToolEntry>>();
+
+function findTool(tools: readonly ToolEntry[], toolName: string): ToolEntry | undefined {
+  let byName = toolIndexCache.get(tools);
+  if (!byName) {
+    byName = new Map();
+    for (let i = 0; i < tools.length; i++) {
+      const t = tools[i];
+      if (!byName.has(t.name)) byName.set(t.name, t);
+    }
+    toolIndexCache.set(tools, byName);
+  }
+  return byName.get(toolName);
 }
 
 /** Validate the arguments of one tool by name against `tools`; returns the normalized arguments. Throws InputValidationError. */
@@ -118,7 +189,7 @@ export function validateToolArguments(tools: readonly { name: string; inputSchem
   if (args !== undefined && (args === null || typeof args !== "object" || Array.isArray(args))) {
     throw new InputValidationError(`"arguments" must be an object (received ${typeName(args)}).`);
   }
-  const tool = tools.find((t) => t.name === toolName);
+  const tool = findTool(tools, toolName);
   if (!tool || !tool.inputSchema) return (args ?? {}) as Record<string, unknown>;
   const normalized = normalizeToolArguments(tool.inputSchema, args ?? {}, "arguments");
   validateAgainstSchema(normalized, tool.inputSchema, "arguments");

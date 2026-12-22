@@ -1,7 +1,7 @@
 //! Bounded line-window views, multi-range slicing, strictly-budgeted outlines,
 //! and embedded-C-aware symbol extraction (with `#if/#ifdef` preprocessor context).
 
-use crate::hashline::line_hash;
+use crate::hashline::{line_hash, push_line_hash};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -51,6 +51,32 @@ fn format_pi_size(bytes: usize) -> String {
     }
 }
 
+/// Append the decimal digits of `n` to `out` (no `fmt` dispatch, no temporary buffer allocation).
+fn push_decimal(out: &mut String, mut n: usize) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    // The slice holds ASCII digits only, so the check cannot fail.
+    out.push_str(std::str::from_utf8(&buf[i..]).expect("decimal digits are ASCII"));
+}
+
+/// Number of decimal digits of `n` (`1` for zero), matching what `push_decimal` emits.
+fn decimal_len(mut n: usize) -> usize {
+    let mut d = 1;
+    while n >= 10 {
+        n /= 10;
+        d += 1;
+    }
+    d
+}
+
 fn format_hashlines_body(text: &str, start_line: usize) -> String {
     if text.is_empty() {
         return String::new();
@@ -81,8 +107,11 @@ fn format_hashlines_body(text: &str, start_line: usize) -> String {
             out.push('\n');
         }
         first = false;
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{line}:{}|{body}", line_hash(body));
+        push_decimal(&mut out, line);
+        out.push(':');
+        push_line_hash(&mut out, body);
+        out.push('|');
+        out.push_str(body);
         line += 1;
         match nl {
             Some(i) => pos = i + 1,
@@ -335,20 +364,34 @@ fn strip_leading_bom(text: &str) -> &str {
     text.strip_prefix('\u{FEFF}').unwrap_or(text)
 }
 
-fn split_lines_preserve_count(clean: &str) -> Vec<&str> {
+/// Line count of `clean`: `\n`-separated segments, where a trailing newline does not add an empty line.
+fn count_lines(clean: &str) -> usize {
     if clean.is_empty() {
+        return 0;
+    }
+    memchr::memchr_iter(b'\n', clean.as_bytes()).count() + usize::from(!clean.ends_with('\n'))
+}
+
+/// First `max` lines of `clean` (all when fewer), each without a trailing `\r`; the vector is sized
+/// exactly, and `\r` stripping is skipped for files without any CR.
+fn split_lines_prefix(clean: &str, max: usize) -> Vec<&str> {
+    if clean.is_empty() || max == 0 {
         return Vec::new();
     }
-    let mut lines: Vec<&str> = clean.split('\n').collect();
-    if clean.ends_with('\n') && lines.last() == Some(&"") {
-        lines.pop();
-    }
-    for l in &mut lines {
-        if let Some(stripped) = l.strip_suffix('\r') {
-            *l = stripped;
+    let take = count_lines(clean).min(max);
+    let has_cr = memchr::memchr(b'\r', clean.as_bytes()).is_some();
+    let mut lines: Vec<&str> = Vec::with_capacity(take);
+    for (i, l) in clean.split('\n').enumerate() {
+        if i >= take {
+            break;
         }
+        lines.push(if has_cr { l.strip_suffix('\r').unwrap_or(l) } else { l });
     }
     lines
+}
+
+fn split_lines_preserve_count(clean: &str) -> Vec<&str> {
+    split_lines_prefix(clean, usize::MAX)
 }
 
 fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
@@ -380,8 +423,7 @@ pub fn slice_lines_bounded(
     max_bytes: usize,
 ) -> ViewResult {
     let clean = strip_leading_bom(text);
-    let lines = split_lines_preserve_count(clean);
-    let total_lines = lines.len();
+    let total_lines = count_lines(clean);
     if total_lines == 0 {
         return ViewResult {
             text: String::new(),
@@ -406,20 +448,19 @@ pub fn slice_lines_bounded(
     let mut truncated = false;
 
     let end_idx = (start_line - 1 + max_lines).min(total_lines);
+    // Only the window itself is materialized; `total_lines` already came from one SIMD scan.
+    let lines = split_lines_prefix(clean, end_idx);
     for idx in (start_line - 1)..end_idx {
         let ln = idx + 1;
         let body = lines[idx];
-        let formatted = if hashlines {
-            format!("{ln}:{}|{body}", line_hash(body))
-        } else {
-            body.to_string()
-        };
-        let extra = formatted.len() + if emitted > 0 { 1 } else { 0 };
+        // Row width: `<line>:<2-hex>|<body>`; the budget check must see the exact emitted size.
+        let row_len = if hashlines { decimal_len(ln) + 4 + body.len() } else { body.len() };
+        let extra = row_len + usize::from(emitted > 0);
         if out.len() + extra > budget {
             if emitted == 0 {
                 // A line that cannot fit whole is reported, never emitted as a partial prefix (TS `sliceLinesBounded`).
                 return ViewResult {
-                    text: first_line_exceeds_notice(ln, lines[idx].len(), max_bytes),
+                    text: first_line_exceeds_notice(ln, body.len(), max_bytes),
                     total_lines,
                     truncated: true,
                 };
@@ -430,7 +471,13 @@ pub fn slice_lines_bounded(
         if emitted > 0 {
             out.push('\n');
         }
-        out.push_str(&formatted);
+        if hashlines {
+            push_decimal(&mut out, ln);
+            out.push(':');
+            push_line_hash(&mut out, body);
+            out.push('|');
+        }
+        out.push_str(body);
         emitted += 1;
     }
 
@@ -461,8 +508,7 @@ pub fn format_line_ranges(
         return Err("ranges must be a non-empty array of [startLine, endLine] pairs.".into());
     }
     let clean = strip_leading_bom(text);
-    let lines = split_lines_preserve_count(clean);
-    let total_lines = lines.len();
+    let total_lines = count_lines(clean);
 
     let mut parsed: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
     for (i, &(s, e)) in ranges.iter().enumerate() {
@@ -488,6 +534,8 @@ pub fn format_line_ranges(
         merged.push((s, e));
     }
 
+    // Only lines up to the last requested range are materialized.
+    let lines = split_lines_prefix(clean, merged.last().map_or(0, |&(_, e)| e));
     let budget = max_bytes.saturating_sub(NOTICE_RESERVE_BYTES).max(256);
     let mut out = String::new();
     let mut truncated = false;
@@ -513,17 +561,20 @@ pub fn format_line_ranges(
 
         for ln in s..=e {
             let body = lines[ln - 1];
-            let row = if hashlines {
-                format!("{ln}:{}|{body}", line_hash(body))
-            } else {
-                body.to_string()
-            };
-            if out.len() + 1 + row.len() > budget {
+            // Row width: `<line>:<2-hex>|<body>`; the budget check must see the exact emitted size.
+            let row_len = if hashlines { decimal_len(ln) + 4 + body.len() } else { body.len() };
+            if out.len() + 1 + row_len > budget {
                 truncated = true;
                 break 'outer;
             }
             out.push('\n');
-            out.push_str(&row);
+            if hashlines {
+                push_decimal(&mut out, ln);
+                out.push(':');
+                push_line_hash(&mut out, body);
+                out.push('|');
+            }
+            out.push_str(body);
         }
     }
 
@@ -711,8 +762,6 @@ decl_regex! {
     fn c_closing_typedef_name_re = r"^\}\s*([A-Za-z_][0-9A-Za-z_]*)\s*;";
     /// Tail tokens that continue a declaration onto the next line (Allman brace, `const`, `-> T`).
     fn allman_tail_re = r"^(?:const|noexcept|override|final|throws\b|where\b|:\s*\S|->\s*\S)";
-    fn c_qualified_tail_re = r"^(?:const|override|final|noexcept)";
-    fn c_ternary_call_re = r"^:\s*[A-Za-z_$][0-9A-Za-z_$]*\s*\(";
     fn js_decl_re = concat!(
         r"^ {0,4}(?:export\s+(?:default\s+)?)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:function\b|class\b|interface\b|type\s+",
         js_ident!(),
@@ -737,17 +786,11 @@ decl_regex! {
         r"(?:<[^>\n]{1,60}>)?\s*\("
     );
     fn vue_block_re = r"(?i)^<(?:template|script|style)(?:\s|>)";
-    fn py_decl_re = r"^\s*(?:async\s+def|def|class)\s+[A-Za-z_][0-9A-Za-z_]*";
     fn java_type_re = r"^\s*(?:(?:public|private|protected|internal|static|final|abstract|synchronized|override|open|sealed|data|value|inline|virtual|async|partial|readonly|extern|unsafe|fileprivate|mutating|nonmutating)\s+)*(?:class|interface|enum|record|struct|object|trait|protocol|extension|actor|namespace|delegate|fun|func|function|def)\b";
     /// Modifier-led method header: `  public static List<String> loadAll(`.
     fn java_method_start_re = r"^\s*(?:(?:public|private|protected|internal|static|final|abstract|synchronized|override|open|sealed|suspend|inline|virtual|async|native|default|fileprivate)\s+)+[^(;={]{1,100}\s+[A-Za-z_][0-9A-Za-z_]*(?:<[^>\n]{1,60}>)?\s*\(";
     fn java_throws_tail_re = r"^(?:throws|where)\b";
     fn go_decl_re = r"^(?:func\s+|type\s+[A-Za-z_][0-9A-Za-z_]*\b|package\s+)";
-    /// Anchored Rust item header: optional visibility and qualifiers, then one item keyword.
-    /// Anchored Rust item header: optional visibility and qualifiers, then one item keyword (`macro_rules!`
-    /// ends in `!`, so the boundary is a non-identifier character rather than `\b`).
-    fn rust_decl_re = r#"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:default\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern\s+(?:"[^"]*"\s+)?)?(?:fn|struct|enum|trait|impl|mod|type|macro_rules!|static)(?:[^0-9A-Za-z_]|$)"#;
-    fn md_decl_re = r"^#{1,6}\s+\S";
     fn generic_decl_re = r"^(?:export\s+)?(?:async\s+)?(?:function|class|def|func|fn|struct|interface|type)\s+[0-9A-Za-z_]+";
     /// ECMAScript identifier at the start of a string (the same class as `JS_IDENT` in `src/read-view.ts`).
     fn js_ident_re = js_ident!();
@@ -770,6 +813,359 @@ decl_regex! {
     fn config_key_re = r#"^\[([^\]]{1,120})\]|^\s*"?([^"\s:]{1,100})"?\s*:"#;
     /// Object created by `CREATE [OR REPLACE] ... <kind> name`.
     fn sql_object_name_re = r#"(?i)^\s*create\s+(?:or\s+replace\s+)?(?:temp(?:orary)?\s+)?(?:unique\s+)?(?:materialized\s+)?(?:table|view|index|function|procedure|trigger|type|schema)\s+(?:if\s+not\s+exists\s+)?[`"]?([A-Za-z_][0-9A-Za-z_.$]*)"#;
+}
+
+// ------------------------------------------------------------------------------------------------
+// Byte-level fast paths for the per-line declaration regexes above. A helper either decides the exact
+// regex result (every class it touches is ASCII) or applies a necessary condition before the regex
+// runs. Whenever a non-ASCII byte sits where a Unicode class (`\b`, `\s`, identifier categories) decides
+// the outcome, the regex stays the single source of truth.
+// ------------------------------------------------------------------------------------------------
+
+/// ASCII alphanumeric or `_` (the ASCII members of the regex `\w`/identifier continue classes).
+#[inline]
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// `s` after one leading keyword of `keywords` plus its `\b`; `None` when no keyword is a prefix.
+/// A keyword followed by a non-ASCII byte yields `None` as well, since the Unicode `\b` must decide.
+fn after_keyword_boundary<'a>(s: &'a str, keywords: &[&str]) -> Option<Option<&'a str>> {
+    let mut unicode_tail = false;
+    for kw in keywords {
+        if let Some(rest) = s.strip_prefix(kw) {
+            match rest.as_bytes().first() {
+                None => return Some(Some(rest)),
+                Some(&b) if b.is_ascii() => {
+                    if !is_word_byte(b) {
+                        return Some(Some(rest));
+                    }
+                }
+                Some(_) => unicode_tail = true,
+            }
+        }
+    }
+    unicode_tail.then_some(None)
+}
+
+/// `^(?:k1|k2|…)\b` for `s`, bypassing the regex engine unless a non-ASCII byte follows a keyword.
+fn matches_keyword_boundary(s: &str, keywords: &[&str], re: &regex::Regex) -> bool {
+    match after_keyword_boundary(s, keywords) {
+        Some(Some(_)) => true,
+        Some(None) => re.is_match(s),
+        None => false,
+    }
+}
+
+/// `s` after a leading keyword of `keywords` and its `\s+`; `None` when no such keyword is a prefix.
+/// `\s` is Unicode whitespace, which `char::is_whitespace` defines identically.
+fn strip_keyword_ws<'a>(s: &'a str, keywords: &[&str]) -> Option<&'a str> {
+    for kw in keywords {
+        if let Some(rest) = s.strip_prefix(kw) {
+            if let Some(after) = strip_one_ws_run(rest) {
+                return Some(after);
+            }
+        }
+    }
+    None
+}
+
+/// `s` with its leading whitespace run removed, or `None` when `s` does not start with whitespace.
+fn strip_one_ws_run(s: &str) -> Option<&str> {
+    let c = s.chars().next()?;
+    c.is_whitespace().then(|| s[c.len_utf8()..].trim_start())
+}
+
+/// `(?:(?:mods)\s+)*(?:kws)\b` applied to `s`: `None` when a keyword is followed by a non-ASCII byte.
+fn modifiers_then_keyword(mut s: &str, mods: &[&str], kws: &[&str]) -> Option<bool> {
+    while let Some(after) = strip_keyword_ws(s, mods) {
+        s = after;
+    }
+    after_keyword_boundary(s, kws).map(|rest| rest.is_some())
+}
+
+/// Control-flow keywords in `control_kw_re`, dispatched on the first two bytes so an unrelated line
+/// costs two byte compares instead of a regex call.
+fn is_control_kw(s: &str) -> bool {
+    let b = s.as_bytes();
+    let keywords: &[&str] = match (b.first().copied().unwrap_or(0), b.get(1).copied().unwrap_or(0)) {
+        (b'i', b'f') => &["if"],
+        (b'f', b'o') => &["for"],
+        (b'f', b'i') => &["finally"],
+        (b'w', b'h') => &["while"],
+        (b'w', b'i') => &["with"],
+        (b's', b'w') => &["switch"],
+        (b's', b'i') => &["sizeof"],
+        (b'e', b'l') => &["else", "elif"],
+        (b'e', b'x') => &["except"],
+        (b'r', b'e') => &["return"],
+        (b'c', b'a') => &["case", "catch"],
+        (b'g', b'o') => &["goto"],
+        (b'd', b'o') => &["do"],
+        (b'd', b'e') => &["delete"],
+        (b'n', b'e') => &["new"],
+        (b't', b'y') => &["typeof"],
+        (b't', b'h') => &["throw"],
+        (b't', b'r') => &["try"],
+        (b'a', b'w') => &["await"],
+        (b'a', b's') => &["assert"],
+        (b'y', b'i') => &["yield"],
+        (b'm', b'a') => &["match"],
+        _ => return false,
+    };
+    matches_keyword_boundary(s, keywords, control_kw_re())
+}
+
+const RUST_ITEM_QUALIFIERS: [&str; 4] = ["default", "const", "async", "unsafe"];
+
+/// Exact `rust_decl_re` (`^\s*(?:pub(?:\([^)]*\))?\s+)?(?:default\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern\s+(?:"[^"]*"\s+)?)?(?:fn|struct|enum|trait|impl|mod|type|macro_rules!|static)(?:[^0-9A-Za-z_]|$)`):
+/// ordered optional qualifiers, then an item keyword ending at a non-identifier byte. Every class
+/// involved is ASCII or Unicode whitespace, so no regex is needed at runtime.
+fn is_rust_decl(body: &str) -> bool {
+    let mut s = body.trim_start();
+    if let Some(rest) = s.strip_prefix("pub") {
+        let after_group = match rest.strip_prefix('(') {
+            Some(after) => match after.find(')') {
+                Some(close) => &after[close + 1..],
+                // The optional group fails, leaving `pub` at the keyword position: not an item keyword.
+                None => return false,
+            },
+            None => rest,
+        };
+        match strip_one_ws_run(after_group) {
+            Some(after) => s = after,
+            None => return false,
+        }
+    }
+    // Each qualifier is optional and may occur once, in this order (no keyword shares its first byte).
+    for qualifier in RUST_ITEM_QUALIFIERS {
+        if s.as_bytes().first() == Some(&qualifier.as_bytes()[0]) {
+            if let Some(after) = strip_keyword_ws(s, &[qualifier]) {
+                s = after;
+            }
+        }
+    }
+    if s.as_bytes().first() == Some(&b'e') {
+        if let Some(after) = strip_keyword_ws(s, &["extern"]) {
+            s = after;
+            if let Some(quoted) = s.strip_prefix('"') {
+                if let Some(close) = quoted.find('"') {
+                    if let Some(after) = strip_one_ws_run(&quoted[close + 1..]) {
+                        s = after;
+                    }
+                }
+            }
+        }
+    }
+    let first = s.as_bytes().first().copied().unwrap_or(0);
+    let candidates: &[&str] = match first {
+        b'f' => &["fn"],
+        b's' => &["struct", "static"],
+        b'e' => &["enum"],
+        b't' => &["trait", "type"],
+        b'i' => &["impl"],
+        b'm' => &["mod", "macro_rules!"],
+        _ => return false,
+    };
+    candidates.iter().any(|kw| {
+        s.strip_prefix(kw)
+            .is_some_and(|rest| rest.as_bytes().first().is_none_or(|b| !is_word_byte(*b)))
+    })
+}
+
+/// Exact `py_decl_re`: `(async\s+)?(def|class)\s+` then an ASCII identifier start.
+fn is_py_decl(body: &str) -> bool {
+    let mut s = body.trim_start();
+    if let Some(rest) = s.strip_prefix("async") {
+        let Some(after) = strip_one_ws_run(rest) else { return false };
+        let Some(after) = strip_keyword_ws(after, &["def"]) else { return false };
+        s = after;
+    } else if let Some(after) = strip_keyword_ws(s, &["def", "class"]) {
+        s = after;
+    } else {
+        return false;
+    }
+    s.as_bytes().first().is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+}
+
+/// Exact `md_decl_re`: one to six `#`, whitespace, then any non-whitespace character.
+fn is_md_decl(body: &str) -> bool {
+    let hashes = body.bytes().take_while(|&b| b == b'#').count();
+    if !(1..=6).contains(&hashes) {
+        return false;
+    }
+    let rest = &body[hashes..];
+    let trimmed = rest.trim_start();
+    trimmed.len() < rest.len() && !trimmed.is_empty()
+}
+
+/// Exact `go_decl_re`; only a non-ASCII byte after the `type` name needs the regex for `\b`.
+fn is_go_decl(body: &str) -> bool {
+    if let Some(rest) = body.strip_prefix("func") {
+        return strip_one_ws_run(rest).is_some();
+    }
+    if let Some(rest) = body.strip_prefix("package") {
+        return strip_one_ws_run(rest).is_some();
+    }
+    let Some(after) = body.strip_prefix("type").and_then(|rest| strip_one_ws_run(rest)) else {
+        return false;
+    };
+    let bytes = after.as_bytes();
+    if !bytes.first().is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_') {
+        return false;
+    }
+    let end = bytes.iter().position(|b| !is_word_byte(*b)).unwrap_or(bytes.len());
+    match bytes.get(end) {
+        None => true,
+        Some(&b) if b.is_ascii() => true,
+        Some(_) => go_decl_re().is_match(body),
+    }
+}
+
+/// `c_type_scope_re` / `c_indented_type_re` share one modifier chain (`virtual\s+` …) before a type
+/// keyword; `None` means a non-ASCII byte follows the keyword and the regex must decide.
+const C_TYPE_MODIFIERS: [&str; 6] = ["virtual", "static", "inline", "explicit", "const", "export"];
+const C_TYPE_KEYWORDS: [&str; 3] = ["class", "struct", "namespace"];
+const C_INDENTED_MODIFIERS: [&str; 5] = ["virtual", "static", "inline", "explicit", "const"];
+const C_INDENTED_KEYWORDS: [&str; 4] = ["class", "struct", "enum", "namespace"];
+
+/// Exact `c_type_scope_re`: optional `template <…>` header, modifiers, then a type keyword.
+fn is_c_type_scope(trimmed: &str) -> bool {
+    let mut s = trimmed;
+    if let Some(rest) = s.strip_prefix("template") {
+        // `\s*<[^>]{1,120}>\s*`: the first `>` must follow 1..=120 non-`>` characters.
+        let Some(after_lt) = rest.trim_start().strip_prefix('<') else {
+            return false;
+        };
+        let mut chars = 0usize;
+        let mut cut = None;
+        for (i, c) in after_lt.char_indices() {
+            if c == '>' {
+                cut = Some(i);
+                break;
+            }
+            chars += 1;
+            if chars > 120 {
+                break;
+            }
+        }
+        let Some(cut) = cut else { return false };
+        if cut == 0 {
+            return false;
+        }
+        s = after_lt[cut + 1..].trim_start();
+    }
+    match modifiers_then_keyword(s, &C_TYPE_MODIFIERS, &C_TYPE_KEYWORDS) {
+        Some(found) => found,
+        None => c_type_scope_re().is_match(trimmed),
+    }
+}
+
+/// Exact `c_indented_type_re`: two spaces or one tab, modifiers, then a type keyword.
+fn is_c_indented_type(body: &str) -> bool {
+    let s = match (body.strip_prefix("  "), body.strip_prefix('\t')) {
+        (Some(rest), _) => rest,
+        (None, Some(rest)) => rest,
+        (None, None) => return false,
+    };
+    match modifiers_then_keyword(s, &C_INDENTED_MODIFIERS, &C_INDENTED_KEYWORDS) {
+        Some(found) => found,
+        None => c_indented_type_re().is_match(body),
+    }
+}
+
+/// `js_method_start_re` needs an indentation of two spaces or a tab and a parameter list.
+fn js_method_may_start(body: &str) -> bool {
+    (body.starts_with("  ") || body.starts_with('\t')) && memchr::memchr(b'(', body.as_bytes()).is_some()
+}
+
+/// After at most four leading spaces, the first two bytes must match one of the openings of the
+/// `js_decl_re` alternatives (`export`, `declare`, `abstract`, `async`, `function`, `class`, `interface`,
+/// `type`, `enum`, `namespace`, `const`).
+fn js_decl_may_start(body: &str) -> bool {
+    let mut s = body;
+    let mut spaces = 0;
+    while spaces < 4 && s.starts_with(' ') {
+        s = &s[1..];
+        spaces += 1;
+    }
+    let b = s.as_bytes();
+    matches!(
+        (b.first().copied().unwrap_or(0), b.get(1).copied().unwrap_or(0)),
+        (b'e', b'x')
+            | (b'd', b'e')
+            | (b'a', b'b')
+            | (b'a', b's')
+            | (b'f', b'u')
+            | (b'c', b'l')
+            | (b'i', b'n')
+            | (b't', b'y')
+            | (b'e', b'n')
+            | (b'n', b'a')
+            | (b'c', b'o')
+    )
+}
+
+/// After at most four leading spaces, `js_arrow_start_re` must see `const` or `export`.
+fn js_arrow_may_start(body: &str) -> bool {
+    let mut s = body;
+    let mut spaces = 0;
+    while spaces < 4 && s.starts_with(' ') {
+        s = &s[1..];
+        spaces += 1;
+    }
+    s.starts_with("const") || s.starts_with("export")
+}
+
+/// Exact `c_qualified_tail_re` (`^(?:const|override|final|noexcept)`, no word boundary).
+fn is_c_qualified_tail(tail: &str) -> bool {
+    match tail.as_bytes().first() {
+        Some(b'c') => tail.starts_with("const"),
+        Some(b'o') => tail.starts_with("override"),
+        Some(b'f') => tail.starts_with("final"),
+        Some(b'n') => tail.starts_with("noexcept"),
+        _ => false,
+    }
+}
+
+/// Exact `c_storage_class_re` (`^(?:virtual|static|inline|explicit|constexpr|friend)\b`).
+fn is_c_storage_class(trimmed: &str) -> bool {
+    matches_keyword_boundary(
+        trimmed,
+        &["virtual", "static", "inline", "explicit", "constexpr", "friend"],
+        c_storage_class_re(),
+    )
+}
+
+/// Exact `c_ternary_call_re` (`^:\s*[A-Za-z_$][0-9A-Za-z_$]*\s*\(`).
+fn is_c_ternary_call(tail: &str) -> bool {
+    let Some(after) = tail.strip_prefix(':') else { return false };
+    let bytes = after.trim_start().as_bytes();
+    if !bytes.first().is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_' || *b == b'$') {
+        return false;
+    }
+    let end = bytes
+        .iter()
+        .position(|b| !(b.is_ascii_alphanumeric() || *b == b'_' || *b == b'$'))
+        .unwrap_or(bytes.len());
+    after.trim_start()[end..].trim_start().starts_with('(')
+}
+
+/// Exact `allman_tail_re`; only `throws\b`/`where\b` before a non-ASCII byte need the regex.
+fn is_allman_tail(tail: &str) -> bool {
+    if tail.starts_with("const") || tail.starts_with("noexcept") || tail.starts_with("override") || tail.starts_with("final") {
+        return true;
+    }
+    if tail.starts_with("throws") || tail.starts_with("where") {
+        return matches_keyword_boundary(tail, &["throws", "where"], allman_tail_re());
+    }
+    if let Some(after) = tail.strip_prefix(':') {
+        return !after.trim_start().is_empty();
+    }
+    if let Some(after) = tail.strip_prefix("->") {
+        return !after.trim_start().is_empty();
+    }
+    false
 }
 
 /// Leading `(...)` group of `s` including both delimiters; `s` itself when it does not start with `(`.
@@ -820,9 +1216,21 @@ fn strip_line_comment(s: &str) -> &str {
     s[..cut].trim_end()
 }
 
-/// Length in UTF-16 code units, matching the TypeScript reference's `string.length` checks.
-fn utf16_len(s: &str) -> usize {
-    s.chars().map(char::len_utf16).sum()
+/// `utf16_len(s) > max_units` without counting past the limit. Every scalar needs at most as many
+/// UTF-16 units as UTF-8 bytes, so a short byte length already proves `false` (the common case:
+/// this guard runs on every code line of every outline).
+fn utf16_len_exceeds(s: &str, max_units: usize) -> bool {
+    if s.len() <= max_units {
+        return false;
+    }
+    let mut units = 0usize;
+    for c in s.chars() {
+        units += c.len_utf16();
+        if units > max_units {
+            return true;
+        }
+    }
+    false
 }
 
 /// Longest prefix of `s` fitting `max_units` UTF-16 code units without splitting a scalar.
@@ -846,21 +1254,73 @@ fn strip_word<'a>(s: &'a str, word: &str) -> Option<&'a str> {
     Some(rest.trim_start())
 }
 
-/// Byte offset of the first whole-word occurrence of `word` in `s`.
+/// Byte offset of the first whole-word occurrence of `word` in `s`. Candidates come from a SIMD scan
+/// for the first byte; the word and boundary checks are byte-based exactly like `match_indices`.
 fn find_word(s: &str, word: &str) -> Option<usize> {
     let bytes = s.as_bytes();
+    let needle = word.as_bytes();
     let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-    s.match_indices(word).find_map(|(pos, _)| {
-        let before_ok = pos == 0 || !is_ident(bytes[pos - 1]);
-        let after_ok = bytes.get(pos + word.len()).is_none_or(|b| !is_ident(*b));
-        (before_ok && after_ok).then_some(pos)
-    })
+    for pos in memchr::memchr_iter(*needle.first()?, bytes) {
+        if bytes[pos..].starts_with(needle)
+            && (pos == 0 || !is_ident(bytes[pos - 1]))
+            && bytes.get(pos + needle.len()).is_none_or(|b| !is_ident(*b))
+        {
+            return Some(pos);
+        }
+    }
+    None
+}
+
+/// Leftmost whole-word occurrence of any of `words` in `s` as `(position, word)`: the position-wise
+/// minimum of `find_word` over the list, from one pass instead of one scan per word. Two list words
+/// cannot both be whole words at one position unless one is a prefix of the other, which the trailing
+/// boundary check then excludes, so the result never depends on list order.
+fn find_word_any<'a>(s: &'a str, words: &[&'a str]) -> Option<(usize, &'a str)> {
+    let bytes = s.as_bytes();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    for pos in 0..bytes.len() {
+        if pos > 0 && is_ident(bytes[pos - 1]) {
+            continue;
+        }
+        for word in words {
+            let needle = word.as_bytes();
+            if needle[0] == bytes[pos]
+                && bytes[pos..].starts_with(needle)
+                && bytes.get(pos + needle.len()).is_none_or(|b| !is_ident(*b))
+            {
+                return Some((pos, word));
+            }
+        }
+    }
+    None
 }
 
 /// Leading identifier of `s` (`$` allowed only when `dollar`); empty when `s` does not start with one.
 /// Uses the same Unicode `ID_Start`/`ID_Continue` classes as the declaration regexes, so combining
-/// marks and non-ASCII names extract exactly as they match.
+/// marks and non-ASCII names extract exactly as they match. An all-ASCII identifier is decided bytewise;
+/// a non-ASCII byte at either edge defers to the regex, whose classes remain the source of truth.
 fn leading_ident(s: &str, dollar: bool) -> &str {
+    let bytes = s.as_bytes();
+    let is_start = |b: u8| b.is_ascii_alphabetic() || b == b'_' || (dollar && b == b'$');
+    let is_continue = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || (dollar && b == b'$');
+    match bytes.first() {
+        None => "",
+        Some(&b) if b < 0x80 => {
+            if !is_start(b) {
+                return "";
+            }
+            let end = bytes.iter().position(|&b| b >= 0x80 || !is_continue(b)).unwrap_or(bytes.len());
+            if bytes.get(end).is_some_and(|&b| b >= 0x80) {
+                // The run stops at a non-ASCII byte that may still be `ID_Continue`.
+                return leading_ident_re(s, dollar);
+            }
+            &s[..end]
+        }
+        Some(_) => leading_ident_re(s, dollar),
+    }
+}
+
+fn leading_ident_re(s: &str, dollar: bool) -> &str {
     let re = if dollar { js_ident_re() } else { word_ident_re() };
     re.find(s).filter(|m| m.start() == 0).map_or("", |m| m.as_str())
 }
@@ -891,13 +1351,44 @@ fn strip_trailing_angle_group(s: &str) -> &str {
     s
 }
 
+/// Identifier ending a string (the method name before `(`); a JS `#` is not part of the name.
+/// ASCII-only input is decided bytewise: the maximal `[A-Za-z0-9_$]*` run at the end, minus leading
+/// characters that cannot start an identifier. A non-ASCII byte adjoining the run defers to the regex.
+fn ident_at_end(before: &str, js: bool) -> &str {
+    let bytes = before.as_bytes();
+    let is_start = |b: u8| b.is_ascii_alphabetic() || b == b'_' || (js && b == b'$');
+    let is_continue = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || (js && b == b'$');
+    let Some(&last) = bytes.last() else { return "" };
+    if last >= 0x80 {
+        return ident_at_end_re(before, js);
+    }
+    if !is_continue(last) {
+        return "";
+    }
+    let mut start = bytes.len();
+    while start > 0 && bytes[start - 1] < 0x80 && is_continue(bytes[start - 1]) {
+        start -= 1;
+    }
+    if start > 0 && bytes[start - 1] >= 0x80 {
+        return ident_at_end_re(before, js);
+    }
+    while start < bytes.len() && !is_start(bytes[start]) {
+        start += 1;
+    }
+    &before[start..]
+}
+
+fn ident_at_end_re(before: &str, js: bool) -> &str {
+    let re = if js { js_ident_at_end_re() } else { word_ident_at_end_re() };
+    re.find(before).map_or("", |m| m.as_str())
+}
+
 /// Identifier immediately before the first `(` of `s` (whitespace, a leading `~`, generic parameters,
 /// and a JS `#` excluded).
 fn ident_before_paren(s: &str, js: bool) -> Option<String> {
     let paren = s.find('(')?;
     let before = strip_trailing_angle_group(s[..paren].trim_end());
-    let re = if js { js_ident_at_end_re() } else { word_ident_at_end_re() };
-    named(re.find(before).map_or("", |m| m.as_str()))
+    named(ident_at_end(before, js))
 }
 
 fn named(name: &str) -> Option<String> {
@@ -913,17 +1404,14 @@ const JS_RESERVED: [&str; 23] = [
 /// JS/TS: `function`/`class`/`type` names, else `const name =`, else the method name before `(`.
 fn js_name(trimmed: &str) -> Option<String> {
     const KEYWORDS: [&str; 6] = ["function", "class", "interface", "enum", "namespace", "type"];
-    let keyword = KEYWORDS
-        .iter()
-        .filter_map(|kw| find_word(trimmed, kw).map(|pos| (kw, pos)))
-        .min_by_key(|(_, pos)| *pos);
+    let keyword = find_word_any(trimmed, &KEYWORDS);
     // `const name = function g() {}` binds `name`; the named function expression is not the outer symbol.
-    if let Some(const_pos) = find_word(trimmed, "const").filter(|p| keyword.is_none_or(|(_, k)| *p < k)) {
+    if let Some(const_pos) = find_word(trimmed, "const").filter(|p| keyword.is_none_or(|(k, _)| *p < k)) {
         if let Some(name) = named(js_ident(trimmed[const_pos + 5..].trim_start())) {
             return Some(name);
         }
     }
-    if let Some((kw, pos)) = keyword {
+    if let Some((pos, kw)) = &keyword {
         let after = trimmed[pos + kw.len()..].trim_start();
         let after = if *kw == "function" { after.trim_start_matches('*').trim_start() } else { after };
         if let Some(name) = named(js_ident(after)) {
@@ -1070,7 +1558,7 @@ fn java_name(trimmed: &str) -> Option<String> {
         "class", "interface", "enum", "record", "struct", "object", "trait", "protocol", "extension", "actor", "namespace",
         "delegate", "fun", "func", "function",
     ];
-    if let Some((pos, kw)) = TYPE_KEYWORDS.iter().filter_map(|kw| find_word(trimmed, kw).map(|pos| (pos, *kw))).min_by_key(|(pos, _)| *pos) {
+    if let Some((pos, kw)) = find_word_any(trimmed, &TYPE_KEYWORDS) {
         return named(leading_ident(trimmed[pos + kw.len()..].trim_start(), false));
     }
     if let Some(after) = strip_word(trimmed, "def") {
@@ -1091,10 +1579,7 @@ fn py_name(trimmed: &str) -> Option<String> {
 
 /// Identifier following the first whole-word keyword of `keywords` in `s`.
 fn keyword_name(s: &str, keywords: &[&str]) -> Option<String> {
-    let (pos, kw) = keywords
-        .iter()
-        .filter_map(|kw| find_word(s, kw).map(|pos| (pos, *kw)))
-        .min_by_key(|(pos, _)| *pos)?;
+    let (pos, kw) = find_word_any(s, keywords)?;
     named(leading_ident(s[pos + kw.len()..].trim_start(), false))
 }
 
@@ -1220,8 +1705,37 @@ struct CStyleScan {
     in_type_scope: bool,
 }
 
+/// Never a UTF-8 byte, so it pads unused `memchr3` needle slots.
+const NO_BYTE: u8 = 0xff;
+
+/// Bytes that can start a construct in the code state (outside comments and multi-line strings):
+/// `/`, the string delimiters `"`, `'`, `` ` ``, and braces, plus the language's raw-string/verbatim
+/// prefix (`r`, `R`, `@`). All other bytes only feed `has_code`/`prev_non_space`.
+const fn special_table(extra: &[u8]) -> [bool; 256] {
+    let mut t = [false; 256];
+    let base: &[u8] = b"/\"'`{}";
+    let mut k = 0;
+    while k < base.len() {
+        t[base[k] as usize] = true;
+        k += 1;
+    }
+    let mut k = 0;
+    while k < extra.len() {
+        t[extra[k] as usize] = true;
+        k += 1;
+    }
+    t
+}
+const SPECIAL_DEFAULT: [bool; 256] = special_table(b"");
+const SPECIAL_C: [bool; 256] = special_table(b"R");
+/// C only: `;` cancels a type header still waiting for its `{` (the one mid-line state a `;` changes).
+const SPECIAL_C_PENDING: [bool; 256] = special_table(b"R;");
+const SPECIAL_RUST: [bool; 256] = special_table(b"r");
+const SPECIAL_JAVA: [bool; 256] = special_table(b"@");
+
 /// Advance comment, multi-line string, and brace/type-scope state across one line in O(line) time
-/// (port of `scanCStyleLine`).
+/// (port of `scanCStyleLine`). Inert bytes are skipped with `memchr`/a byte-class table, so only bytes
+/// that can start a construct, close a comment, or end a string reach the state machine.
 fn scan_c_style_line(body: &[u8], trimmed: &str, state: &mut CStyleState, lang: LangFamily) -> CStyleScan {
     let started_in_block = state.comment_depth > 0 || state.multiline_close.is_some() || state.in_macro_continuation;
     let brace_before = state.brace_depth;
@@ -1249,16 +1763,33 @@ fn scan_c_style_line(body: &[u8], trimmed: &str, state: &mut CStyleState, lang: 
         }
     }
 
-    if lang == LangFamily::C && !started_in_block && c_type_scope_re().is_match(trimmed) && !trimmed.ends_with(';') {
+    if lang == LangFamily::C && !started_in_block && !trimmed.ends_with(';') && is_c_type_scope(trimmed) {
         state.pending_type_scope = true;
     }
 
+    // `prev_non_space` is consumed only by the JS regex-literal gate.
+    let track_prev = lang == LangFamily::Js;
+    let special: &[bool; 256] = match lang {
+        LangFamily::C => {
+            if state.pending_type_scope {
+                &SPECIAL_C_PENDING
+            } else {
+                &SPECIAL_C
+            }
+        }
+        LangFamily::Rust => &SPECIAL_RUST,
+        LangFamily::Java => &SPECIAL_JAVA,
+        _ => &SPECIAL_DEFAULT,
+    };
+
     let mut i = 0;
     while i < len {
-        let c = body[i];
-        let n = if i + 1 < len { body[i + 1] } else { 0 };
-
         if state.comment_depth > 0 {
+            // Only `*` and `/` change comment nesting; every other byte is inert.
+            let Some(rel) = memchr::memchr2(b'*', b'/', &body[i..]) else { break };
+            i += rel;
+            let c = body[i];
+            let n = if i + 1 < len { body[i + 1] } else { 0 };
             if nested_comments && c == b'/' && n == b'*' {
                 state.comment_depth += 1;
                 i += 1;
@@ -1271,6 +1802,23 @@ fn scan_c_style_line(body: &[u8], trimmed: &str, state: &mut CStyleState, lang: 
         }
 
         if state.multiline_close.is_some() {
+            let (close0, is_backtick) = {
+                let close = state.multiline_close.as_ref().expect("checked above");
+                (close[0], close.as_slice() == b"`")
+            };
+            let escaped = if state.multiline_escape { b'\\' } else { NO_BYTE };
+            // `""` escapes apply to `"`-closed strings; `${` interpolation only to JS backticks.
+            let third = if state.multiline_double_quote_escape {
+                b'"'
+            } else if lang == LangFamily::Js && is_backtick {
+                b'$'
+            } else {
+                NO_BYTE
+            };
+            let Some(rel) = memchr::memchr3(close0, escaped, third, &body[i..]) else { break };
+            i += rel;
+            let c = body[i];
+            let n = if i + 1 < len { body[i + 1] } else { 0 };
             if state.multiline_escape && c == b'\\' {
                 i += 2;
                 continue;
@@ -1279,10 +1827,10 @@ fn scan_c_style_line(body: &[u8], trimmed: &str, state: &mut CStyleState, lang: 
                 i += 2;
                 continue;
             }
-            let (is_backtick, closes, close_len) = state
+            let (closes, close_len) = state
                 .multiline_close
                 .as_ref()
-                .map_or((false, false, 0), |close| (close.as_slice() == b"`", body[i..].starts_with(close.as_slice()), close.len()));
+                .map_or((false, 0), |close| (body[i..].starts_with(close.as_slice()), close.len()));
             if lang == LangFamily::Js && is_backtick && c == b'$' && n == b'{' {
                 state.template_braces.push(state.brace_depth);
                 state.brace_depth += 1;
@@ -1305,6 +1853,32 @@ fn scan_c_style_line(body: &[u8], trimmed: &str, state: &mut CStyleState, lang: 
             i += 1;
             continue;
         }
+
+        // Code state: skip the run of inert bytes (they only feed `has_code`/`prev_non_space`),
+        // then run the state machine on the one byte that can start a construct.
+        let mut j = i;
+        while j < len && !special[body[j] as usize] {
+            j += 1;
+        }
+        if j > i {
+            if body[i..j].iter().any(|&b| b > 32) {
+                has_code = true;
+                if track_prev {
+                    let mut k = j;
+                    while body[k - 1] <= 32 {
+                        k -= 1;
+                    }
+                    prev_non_space = body[k - 1];
+                    prev_non_space_idx = k as i64 - 1;
+                }
+            }
+            i = j;
+            if i >= len {
+                break;
+            }
+        }
+        let c = body[i];
+        let n = if i + 1 < len { body[i + 1] } else { 0 };
 
         if c == b'/' && n == b'/' {
             break;
@@ -1418,14 +1992,20 @@ fn scan_c_style_line(body: &[u8], trimmed: &str, state: &mut CStyleState, lang: 
         if c == b'"' || c == b'`' || (skip_single_quotes && c == b'\'') {
             i += 1;
             while i < len {
-                if body[i] == b'\\' {
-                    i += 2;
-                    continue;
+                match memchr::memchr2(b'\\', c, &body[i..]) {
+                    None => {
+                        i = len;
+                        break;
+                    }
+                    Some(rel) => {
+                        i += rel;
+                        if body[i] == b'\\' {
+                            i += 2;
+                        } else {
+                            break;
+                        }
+                    }
                 }
-                if body[i] == c {
-                    break;
-                }
-                i += 1;
             }
             prev_non_space = c;
             prev_non_space_idx = i.min(len - 1) as i64;
@@ -1492,15 +2072,18 @@ impl PyTriple {
 
 /// Track Python triple-quoted strings across lines (port of `scanPythonLine`) so docstring examples
 /// never become outline hits. Returns whether the line started inside a triple and the state after it.
+/// Outside a string only `#` and quotes matter, inside one only `\` and the closing delimiter, so
+/// inert runs are skipped with `memchr`.
 fn scan_python_line(body: &[u8], triple: Option<PyTriple>) -> (bool, Option<PyTriple>) {
     let started_in_triple = triple.is_some();
     let mut cur = triple;
     let len = body.len();
     let mut i = 0;
     while i < len {
-        let c = body[i];
         if let Some(t) = cur {
-            if c == b'\\' {
+            let Some(rel) = memchr::memchr2(b'\\', t.seq()[0], &body[i..]) else { break };
+            i += rel;
+            if body[i] == b'\\' {
                 i += 2;
                 continue;
             }
@@ -1512,6 +2095,9 @@ fn scan_python_line(body: &[u8], triple: Option<PyTriple>) -> (bool, Option<PyTr
             i += 1;
             continue;
         }
+        let Some(rel) = memchr::memchr3(b'#', b'"', b'\'', &body[i..]) else { break };
+        i += rel;
+        let c = body[i];
         if c == b'#' {
             break;
         }
@@ -1525,18 +2111,22 @@ fn scan_python_line(body: &[u8], triple: Option<PyTriple>) -> (bool, Option<PyTr
             i += 3;
             continue;
         }
-        if c == b'"' || c == b'\'' {
-            let q = c;
-            i += 1;
-            while i < len {
-                if body[i] == b'\\' {
-                    i += 2;
-                    continue;
-                }
-                if body[i] == q {
+        // Single-quoted string: skip to the closing quote, honoring `\` escapes.
+        i += 1;
+        while i < len {
+            match memchr::memchr2(b'\\', c, &body[i..]) {
+                None => {
+                    i = len;
                     break;
                 }
-                i += 1;
+                Some(rel) => {
+                    i += rel;
+                    if body[i] == b'\\' {
+                        i += 2;
+                    } else {
+                        break;
+                    }
+                }
             }
         }
         i += 1;
@@ -1584,7 +2174,7 @@ fn tail_after_balanced_paren(lines: &[&str], line_idx: usize) -> Option<String> 
                 depth -= 1;
                 if depth == 0 {
                     let mut tail = strip_line_comment(&lines[li][j + 1..]).trim().to_string();
-                    let continues = tail.is_empty() || allman_tail_re().is_match(&tail);
+                    let continues = tail.is_empty() || is_allman_tail(&tail);
                     if li + 1 < lines.len() && continues && !tail.contains('{') && !tail.contains(';') && !tail.contains("=>") {
                         let next = strip_line_comment(lines[li + 1]).trim();
                         if !next.is_empty() {
@@ -1613,10 +2203,43 @@ fn is_js_method_tail(tail: &str, is_header: bool) -> bool {
         return true;
     }
     // TypeScript return type annotation before `{` (or `;` in `.d.ts`), excluding ternary calls like `foo(a) : bar({ ... })`.
-    if tail.starts_with(':') && !c_ternary_call_re().is_match(tail) {
+    if tail.starts_with(':') && !is_c_ternary_call(tail) {
         return tail.contains('{') || (is_header && tail.contains(';'));
     }
     false
+}
+
+/// Necessary condition for `c_return_type_only_re` (`^…ident…[*&]*$`): an identifier start, ending on
+/// an identifier byte, `*`, or `&` (never `;`, `{`, `)`, `:`).
+fn c_return_type_only_may_match(prev: &str) -> bool {
+    let b = prev.as_bytes();
+    let first = b.first().copied().unwrap_or(0);
+    let last = b.last().copied().unwrap_or(0);
+    (first.is_ascii_alphabetic() || first == b'_')
+        && (last.is_ascii_alphanumeric() || last == b'_' || last == b'*' || last == b'&')
+}
+
+/// Necessary conditions for the C/C++ declaration regexes, evaluated before the regex engine runs.
+/// `c_single_decl_re` alternatives start with `#define`, `typedef`, `template <…>`, a storage/struct
+/// keyword, or a return type — and every alternative but the first three needs `(` or `{`.
+fn c_single_decl_may_match(trimmed: &str, first: u8, ident_start: bool, has_paren: bool, has_brace: bool) -> bool {
+    (first == b'#' || ident_start)
+        && (first == b'#' || trimmed.starts_with("typedef") || trimmed.starts_with("template") || has_paren || has_brace)
+}
+
+/// `c_qualified_sig_start_re` ends in `name(` and starts with a modifier or type identifier.
+fn c_qualified_sig_may_match(ident_start: bool, has_paren: bool) -> bool {
+    ident_start && has_paren
+}
+
+/// `c_ctor_dtor_start_re` ends in `name(` and starts with `~`, a modifier, or a name.
+fn c_ctor_dtor_may_match(first: u8, ident_start: bool, has_paren: bool) -> bool {
+    (ident_start || first == b'~') && has_paren
+}
+
+/// `c_plain_call_re` is `name(args) {`.
+fn c_plain_call_may_match(ident_start: bool, has_brace: bool) -> bool {
+    ident_start && has_brace
 }
 
 fn match_c_line(
@@ -1628,17 +2251,24 @@ fn match_c_line(
     in_type_scope: bool,
     is_header: bool,
 ) -> bool {
-    if control_kw_re().is_match(trimmed) {
+    if is_control_kw(trimmed) {
         return false;
     }
+    let bytes = trimmed.as_bytes();
+    let first = bytes.first().copied().unwrap_or(0);
+    let ident_start = first.is_ascii_alphabetic() || first == b'_';
     let indented = body.as_bytes().first().is_some_and(|b| *b == b' ' || *b == b'\t');
 
     if !indented {
-        if c_single_decl_re().is_match(trimmed) {
+        // Necessary conditions run first: `c_single_decl_re` needs `#`, `typedef`, `template`, `(`, or `{`;
+        // the signature regexes need an identifier start and a `(`.
+        let has_paren = memchr::memchr(b'(', bytes).is_some();
+        let has_brace = memchr::memchr(b'{', bytes).is_some();
+        if c_single_decl_may_match(trimmed, first, ident_start, has_paren, has_brace) && c_single_decl_re().is_match(trimmed) {
             return true;
         }
         // Multi-line function signature or header prototype: `static int foo(\n  int a\n) {`
-        if c_qualified_sig_start_re().is_match(trimmed) {
+        if c_qualified_sig_may_match(ident_start, has_paren) && c_qualified_sig_start_re().is_match(trimmed) {
             if let Some(tail) = tail_after_balanced_paren(lines, idx) {
                 if tail.contains('{') || (is_header && tail.starts_with(';')) {
                     return true;
@@ -1646,9 +2276,9 @@ fn match_c_line(
             }
         }
         // Two-line return type + function name: the previous non-empty line is a return type, current starts `name(`.
-        if idx > 0 && c_ctor_dtor_start_re().is_match(trimmed) {
+        if idx > 0 && c_ctor_dtor_may_match(first, ident_start, has_paren) && c_ctor_dtor_start_re().is_match(trimmed) {
             let prev = strip_line_comment(lines[idx - 1]).trim();
-            if !prev.is_empty() && !control_kw_re().is_match(prev) && c_return_type_only_re().is_match(prev) {
+            if !prev.is_empty() && !is_control_kw(prev) && c_return_type_only_may_match(prev) && c_return_type_only_re().is_match(prev) {
                 if let Some(tail) = tail_after_balanced_paren(lines, idx) {
                     if tail.contains('{') || (is_header && tail.starts_with(';')) {
                         return true;
@@ -1660,34 +2290,37 @@ fn match_c_line(
     }
 
     // Indented C++ declarations inside class/struct/namespace bodies (not deep inside function bodies).
-    if c_indented_type_re().is_match(body) {
+    if is_c_indented_type(body) {
         return true;
     }
-    if (1..=2).contains(&brace_before) && (c_qualified_sig_start_re().is_match(trimmed) || c_ctor_dtor_start_re().is_match(trimmed)) {
-        // Reject obvious function calls like `foo(a, b);` in .c/.cpp; allow C++ constructors/methods inside
-        // type scopes or qualified methods/header declarations.
-        let Some(tail) = tail_after_balanced_paren(lines, idx) else {
-            return false;
-        };
-        if ["&&", "||", "?", ",", "."].iter().any(|p| tail.starts_with(p)) {
-            return false;
-        }
-        let const_tail = tail.contains('{') || c_qualified_tail_re().is_match(&tail) || tail.starts_with(": ") || tail.starts_with("= 0") || tail.starts_with("= default") || tail.starts_with("= delete");
-        if in_type_scope && const_tail {
-            return true;
-        }
-        if tail.contains('{') && !c_plain_call_re().is_match(trimmed) {
-            return true;
-        }
-        if c_storage_class_re().is_match(trimmed)
-            && (tail.contains('{') || tail.starts_with(';') || c_qualified_tail_re().is_match(&tail))
-        {
-            return true;
-        }
-        if c_qualified_sig_start_re().is_match(trimmed)
-            && (tail.contains('{') || (is_header && (tail.starts_with(';') || c_qualified_tail_re().is_match(&tail))))
-        {
-            return true;
+    if (1..=2).contains(&brace_before) {
+        let has_paren = memchr::memchr(b'(', bytes).is_some();
+        let qualified = c_qualified_sig_may_match(ident_start, has_paren) && c_qualified_sig_start_re().is_match(trimmed);
+        let ctor_dtor = c_ctor_dtor_may_match(first, ident_start, has_paren) && c_ctor_dtor_start_re().is_match(trimmed);
+        if qualified || ctor_dtor {
+            // Reject obvious function calls like `foo(a, b);` in .c/.cpp; allow C++ constructors/methods inside
+            // type scopes or qualified methods/header declarations.
+            let Some(tail) = tail_after_balanced_paren(lines, idx) else {
+                return false;
+            };
+            if ["&&", "||", "?", ",", "."].iter().any(|p| tail.starts_with(p)) {
+                return false;
+            }
+            let const_tail = tail.contains('{') || is_c_qualified_tail(&tail) || tail.starts_with(": ") || tail.starts_with("= 0") || tail.starts_with("= default") || tail.starts_with("= delete");
+            if in_type_scope && const_tail {
+                return true;
+            }
+            let has_brace = memchr::memchr(b'{', bytes).is_some();
+            let plain_call = c_plain_call_may_match(ident_start, has_brace) && c_plain_call_re().is_match(trimmed);
+            if tail.contains('{') && !plain_call {
+                return true;
+            }
+            if is_c_storage_class(trimmed) && (tail.contains('{') || tail.starts_with(';') || is_c_qualified_tail(&tail)) {
+                return true;
+            }
+            if qualified && (tail.contains('{') || (is_header && (tail.starts_with(';') || is_c_qualified_tail(&tail)))) {
+                return true;
+            }
         }
     }
     false
@@ -1702,17 +2335,17 @@ fn match_js_line(
     is_markup_script: bool,
     is_header: bool,
 ) -> bool {
-    if is_markup_script && vue_block_re().is_match(trimmed) {
+    if is_markup_script && trimmed.starts_with('<') && vue_block_re().is_match(trimmed) {
         return true;
     }
-    if control_kw_re().is_match(trimmed) {
+    if is_control_kw(trimmed) {
         return false;
     }
-    if js_decl_re().is_match(body) {
+    if js_decl_may_start(body) && js_decl_re().is_match(body) {
         return true;
     }
     // Multi-line arrow function: `export const fn = async (\n  a: number\n) =>`
-    if js_arrow_start_re().is_match(body) {
+    if js_arrow_may_start(body) && js_arrow_start_re().is_match(body) {
         if let Some(tail) = tail_after_balanced_paren(lines, idx) {
             if tail.contains("=>") {
                 return true;
@@ -1720,7 +2353,7 @@ fn match_js_line(
         }
     }
     // Single- or multi-line class/object method: `  async execute(\n  ...\n): Promise<R> {`
-    if brace_before >= 1 && js_method_start_re().is_match(body) {
+    if brace_before >= 1 && js_method_may_start(body) && js_method_start_re().is_match(body) {
         if let Some(tail) = tail_after_balanced_paren(lines, idx) {
             if is_js_method_tail(&tail, is_header) {
                 return true;
@@ -1731,13 +2364,14 @@ fn match_js_line(
 }
 
 fn match_java_line(lines: &[&str], idx: usize, body: &str, trimmed: &str) -> bool {
-    if control_kw_re().is_match(trimmed) {
+    if is_control_kw(trimmed) {
         return false;
     }
     if java_type_re().is_match(body) {
         return true;
     }
-    if java_method_start_re().is_match(body) {
+    // `java_method_start_re` needs a parameter list.
+    if memchr::memchr(b'(', body.as_bytes()).is_some() && java_method_start_re().is_match(body) {
         if let Some(tail) = tail_after_balanced_paren(lines, idx) {
             if tail.contains('{') || tail.starts_with(';') || java_throws_tail_re().is_match(&tail) {
                 return true;
@@ -1766,7 +2400,7 @@ fn is_directive(directive: &str, keywords: &[&str]) -> bool {
 }
 
 fn display_line(body: &str) -> String {
-    if utf16_len(body) > MAX_OUTLINE_LINE_LEN {
+    if utf16_len_exceeds(body, MAX_OUTLINE_LINE_LEN) {
         format!("{}…", truncate_utf16_prefix(body, MAX_OUTLINE_LINE_LEN - 1))
     } else {
         body.to_string()
@@ -1942,14 +2576,16 @@ pub fn extract_all_symbols(text: &str, file_path: &Path) -> (usize, Vec<SymbolEn
             in_type_scope = scan.in_type_scope;
 
             // Update brace-delimited symbol ranges whose block opened or closed on this line.
-            closed_braces.clear();
-            open_braces.update(brace_before, state.brace_depth, trimmed.contains(';'), &mut closed_braces);
-            for &sym_idx in &closed_braces {
-                if ln > symbols[sym_idx].start_line {
-                    symbols[sym_idx].end_line = ln;
-                    if lang == LangFamily::C && symbols[sym_idx].name.is_empty() {
-                        if let Some(name) = c_closing_typedef_name_re().captures(trimmed).and_then(|c| c.get(1)) {
-                            symbols[sym_idx].name = name.as_str().to_string();
+            if !open_braces.entries.is_empty() {
+                closed_braces.clear();
+                open_braces.update(brace_before, state.brace_depth, trimmed.contains(';'), &mut closed_braces);
+                for &sym_idx in &closed_braces {
+                    if ln > symbols[sym_idx].start_line {
+                        symbols[sym_idx].end_line = ln;
+                        if lang == LangFamily::C && symbols[sym_idx].name.is_empty() {
+                            if let Some(name) = c_closing_typedef_name_re().captures(trimmed).and_then(|c| c.get(1)) {
+                                symbols[sym_idx].name = name.as_str().to_string();
+                            }
                         }
                     }
                 }
@@ -1968,18 +2604,18 @@ pub fn extract_all_symbols(text: &str, file_path: &Path) -> (usize, Vec<SymbolEn
             }
         }
 
-        if trimmed.is_empty() || utf16_len(body) > 400 {
+        if trimmed.is_empty() || utf16_len_exceeds(body, 400) {
             continue;
         }
 
         let matched = match lang {
             LangFamily::C => match_c_line(&lines, idx, body, trimmed, brace_before, in_type_scope, lang_info.is_header),
             LangFamily::Js => match_js_line(&lines, idx, body, trimmed, brace_before, lang_info.is_markup_script, lang_info.is_header),
-            LangFamily::Py => py_decl_re().is_match(body),
+            LangFamily::Py => is_py_decl(body),
             LangFamily::Java => match_java_line(&lines, idx, body, trimmed),
-            LangFamily::Go => go_decl_re().is_match(body),
-            LangFamily::Rust => rust_decl_re().is_match(body),
-            LangFamily::Md => md_decl_re().is_match(body),
+            LangFamily::Go => is_go_decl(body),
+            LangFamily::Rust => is_rust_decl(body),
+            LangFamily::Md => is_md_decl(body),
             LangFamily::Shell => !trimmed.starts_with('#') && shell_decl_re().is_match(trimmed),
             LangFamily::Cmake => !trimmed.starts_with('#') && cmake_decl_re().is_match(trimmed),
             LangFamily::Ruby => !trimmed.starts_with('#') && ruby_decl_re().is_match(body),
@@ -1991,7 +2627,7 @@ pub fn extract_all_symbols(text: &str, file_path: &Path) -> (usize, Vec<SymbolEn
             LangFamily::Config => {
                 !trimmed.starts_with('#') && !trimmed.starts_with(';') && !trimmed.starts_with("//") && config_decl_re().is_match(body)
             }
-            LangFamily::Other => md_decl_re().is_match(body) || generic_decl_re().is_match(trimmed),
+            LangFamily::Other => is_md_decl(body) || generic_decl_re().is_match(trimmed),
         };
         if !matched {
             continue;
@@ -2050,7 +2686,7 @@ pub fn build_file_outline(
 /// `MAX_OUTLINE_LINE_LEN`; a line wider than the whole budget yields the grep notice instead of partial noise.
 fn outline_line_sample(text: &str, total_lines: usize, enc_tag: &str, max_bytes: usize) -> ViewResult {
     let clean = strip_leading_bom(text);
-    let lines = split_lines_preserve_count(clean);
+    let lines = split_lines_prefix(clean, total_lines.min(10));
     let sample_budget = max_bytes.saturating_sub(NOTICE_RESERVE_BYTES).max(128);
     let mut sample: Vec<String> = Vec::new();
     let mut sample_bytes = 0usize;
@@ -2355,5 +2991,608 @@ mod pi_read_view_tests {
         assert_eq!(lines.len(), 2);
         assert!(lines[0].starts_with("1:") && lines[0].ends_with("|alpha"), "{lines:?}");
         assert!(lines[1].starts_with("2:") && lines[1].ends_with("|beta"), "{lines:?}");
+    }
+}
+
+/// Differential parity for the byte-level fast paths: every hand-rolled matcher is compared with the
+/// regex it replaces, every prefilter must accept whatever its regex matches, and the skipping scanners
+/// are compared line by line (state included) against a verbatim copy of the per-byte reference loop.
+#[cfg(test)]
+mod fast_path_parity_tests {
+    use super::*;
+
+    /// xorshift64*: deterministic, dependency-free.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    fn repo_file(relative: &str) -> Option<String> {
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../").join(relative)).ok()
+    }
+
+    /// Multi-line constructs that exercise every scanner state transition.
+    fn construct_snippets() -> Vec<String> {
+        let raw = [
+            "/* open", "  /* nested? */ still open", "*/ int after;", "/* a /* b */ c */", "// trailing /* not open",
+            "int a = 1; /* c */ int b = 2; // t", "R\"delim(x)y\"delim\";", "u8R\"(x)\";", "LR\"x(y)x\";", "R\"unclosed",
+            "static const char *s = \"a\\\"b\";", "char c = 'x';", "'unterminated", "\"unterminated",
+            "#define X \\", "  continuation line", "#define Y 1", "#include <stdio.h>", "#if defined(A) && defined(B)", "#else", "#endif",
+            "class Foo {", "  struct Bar {", "    virtual void f() = 0;", "    static int x;", "  };", "};",
+            "namespace ns {", "template <typename T>", "class Baz {", "};", "template <int N> struct Q;",
+            "typedef struct {", "  int kind;", "} Kind;", "typedef int (*cb)(int);", "static int foo(", "  int a", ") {",
+            "~Foo();", "explicit Foo(int);", "foo(a, b);", "foo(a, b) {", "operator+(const T&) const;", "x : y({ });",
+            "`a ${b ? `{c}` : \"d\"} e`;	", "`multi", "line ${", "} end`;", "const re = /ab[/]c/;", "x = a / b / c;", "y = /foo\\/bar/.test(s);",
+            "return /x/.test(y);", "case /x/: break;", "let s = 'it\\'s';", "let q = \"a`b\";", "const t = `${ {k: 1} }`;	",
+            "\"\"\"text\"\" \"more\"\"\";", "@\"a\"\"b\";", "@\"unterminated", "public class A {", "  private int x;",
+            "  public static List<String> loadAll(", "  int a) throws IOException {", "}", "fun main() {", "def f(x): pass", "class B(object):",
+            "r#\"raw \"quoted\" text\"#;", "br##\"x\"##;", "cr#\"…\"#;", "let c = '{';", "let n = '\\n';", "let l: &'a str = &x;",
+            "'static", "'a", "pub (crate) fn f() {}", "pub(crate) async unsafe extern \"C\" fn g() {}", "const fn h() {}",
+            "pub const X: usize = 1;", "impl<T> Display for Vec<T> {", "macro_rules! m { () => {} }", "type A = B;",
+            "`go raw`", "package main", "func (r *R) M(a int) int {", "type T struct {", "type Alias = int",
+            "message M {", "rpc R (Req) returns (Res);", "}", ".cls {", "  color: red;", "}", "@media (min-width: 1px) {",
+            "# heading", "## h2 # x", "####### seven", "#nope", "```rust", "fn fenced() {}", "~~~", "```",
+            "\"key\": 1,", "[section]", "name = value # c", "CREATE TABLE t (id INT);", "defmodule M do",
+            "  def f, do", "function name() {", "target:", "local function M.init()", "def ruby_method; end",
+            "  async execute(", "  a: number", "  ): Promise<R> {", "export const fn = async (", "  a: number", ") =>",
+            "  private count = 0", "export default class D extends B {", "  constructor(private x: number) {}",
+            "", " ", "\t", "a\u{00A0}b", "let\u{00A0}x = 1", "fn\u{200C}x() {}", "class é {}", "struct 中;",
+        ];
+        raw.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn corpus() -> Vec<String> {
+        let mut lines: Vec<String> = Vec::new();
+        for file in [
+            "src/read-view.ts",
+            "src/edit/hashline.ts",
+            "src/operations.ts",
+            "rust/crates/enpin-core/src/read_view.rs",
+            "rust/crates/enpin-core/src/edit.rs",
+            "rust/crates/enpin-core/src/store.rs",
+            "rust/crates/enpin-core/src/search.rs",
+            "README.md",
+            "package.json",
+            "tools/enpin-cli.mjs",
+            "test/perf/rg-memory-win.py",
+        ] {
+            if let Some(text) = repo_file(file) {
+                lines.extend(text.lines().map(str::to_string));
+            }
+        }
+        lines.extend(construct_snippets());
+        // Keyword-focused mutations: every fast-path keyword against boundary-relevant suffixes.
+        let keywords = [
+            "if", "in", "for", "finally", "while", "with", "switch", "sizeof", "else", "elif", "except", "return", "case", "catch",
+            "goto", "do", "delete", "new", "typeof", "throw", "try", "await", "assert", "yield", "match", "fn", "struct", "static", "enum",
+            "trait", "type", "impl", "mod", "macro_rules!", "pub", "default", "const", "async", "unsafe", "extern", "def", "class", "#",
+            "##", "######", "#######", "func", "package", "virtual", "inline", "explicit", "export", "namespace", "record", "interface",
+            "template", "typedef", "const", "override", "final", "noexcept", "throws", "where", "->", ":", "function", "declare", "abstract", "enum",
+        ];
+        for kw in keywords {
+            for suffix in ["", " ", "(", "(", "x", "é", " {", ";", "\t", "_", "1", "中", "() {}", "<T> class Y {", "(crate) fn f() {}"] {
+                lines.push(format!("{kw}{suffix}"));
+                lines.push(format!("  {kw}{suffix} foo"));
+                lines.push(format!("pub {kw}{suffix}"));
+            }
+        }
+        // Pseudo-random strings over an alphabet weighted toward scanner/regex-significant bytes.
+        let alphabet: Vec<char> = "abcdefgilnopqrstuvwy_ABCDEFGHIJ0123456789 \t(){};#/*\"'`<>:=.,@!~+-?|&%^$\\é中\u{200C}\u{00A0}"
+            .chars()
+            .collect();
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        for _ in 0..30_000 {
+            let len = rng.below(40);
+            lines.push((0..len).map(|_| alphabet[rng.below(alphabet.len())]).collect());
+        }
+        lines
+    }
+
+    fn assert_same(name: &str, line: &str, fast: bool, re: &regex::Regex) {
+        assert_eq!(fast, re.is_match(line), "{name}: fast path and regex disagree on {line:?}");
+    }
+
+    /// A prefilter may only reject a line its regex also rejects.
+    fn assert_necessary(name: &str, line: &str, may: bool, re: &regex::Regex) {
+        if re.is_match(line) {
+            assert!(may, "{name}: prefilter rejected a matching line {line:?}");
+        }
+    }
+
+    fn state_parts(s: &CStyleState) -> (usize, i32, Option<&[u8]>, bool, bool, bool, &[i32], &[i32], bool) {
+        (
+            s.comment_depth,
+            s.brace_depth,
+            s.multiline_close.as_deref(),
+            s.multiline_escape,
+            s.multiline_double_quote_escape,
+            s.in_macro_continuation,
+            &s.template_braces,
+            &s.type_scope_depths,
+            s.pending_type_scope,
+        )
+    }
+
+    /// Verbatim copy of the pre-optimization per-byte scanner, kept as the parity oracle.
+    fn scan_reference(body: &[u8], trimmed: &str, state: &mut CStyleState, lang: LangFamily) -> CStyleScan {
+        let started_in_block = state.comment_depth > 0 || state.multiline_close.is_some() || state.in_macro_continuation;
+        let brace_before = state.brace_depth;
+        let in_type_scope = state.type_scope_depths.last().is_some_and(|&d| d == brace_before);
+        let nested_comments = lang == LangFamily::Rust;
+        let skip_single_quotes = lang != LangFamily::Rust;
+        let mut has_code = false;
+        let mut prev_non_space: u8 = 0;
+        let mut prev_non_space_idx: i64 = -1;
+        let len = body.len();
+        let mut regex_scan_budget = 2 * len;
+
+        if lang == LangFamily::C {
+            let continues = trimmed.trim_end().ends_with('\\');
+            if state.in_macro_continuation {
+                state.in_macro_continuation = continues;
+                return CStyleScan { started_in_block: true, has_code: false, brace_before, in_type_scope };
+            }
+            if !started_in_block && trimmed.starts_with('#') {
+                state.in_macro_continuation = continues;
+                return CStyleScan { started_in_block: false, has_code: true, brace_before, in_type_scope };
+            }
+        }
+
+        if lang == LangFamily::C && !started_in_block && c_type_scope_re().is_match(trimmed) && !trimmed.ends_with(';') {
+            state.pending_type_scope = true;
+        }
+
+        let mut i = 0;
+        while i < len {
+            let c = body[i];
+            let n = if i + 1 < len { body[i + 1] } else { 0 };
+
+            if state.comment_depth > 0 {
+                if nested_comments && c == b'/' && n == b'*' {
+                    state.comment_depth += 1;
+                    i += 1;
+                } else if c == b'*' && n == b'/' {
+                    state.comment_depth -= 1;
+                    i += 1;
+                }
+                i += 1;
+                continue;
+            }
+
+            if state.multiline_close.is_some() {
+                if state.multiline_escape && c == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if state.multiline_double_quote_escape && c == b'"' && n == b'"' {
+                    i += 2;
+                    continue;
+                }
+                let (is_backtick, closes, close_len) = state
+                    .multiline_close
+                    .as_ref()
+                    .map_or((false, false, 0), |close| (close.as_slice() == b"`", body[i..].starts_with(close.as_slice()), close.len()));
+                if lang == LangFamily::Js && is_backtick && c == b'$' && n == b'{' {
+                    state.template_braces.push(state.brace_depth);
+                    state.brace_depth += 1;
+                    state.multiline_close = None;
+                    state.multiline_escape = false;
+                    state.multiline_double_quote_escape = false;
+                    prev_non_space = b'{';
+                    prev_non_space_idx = i as i64 + 1;
+                    i += 2;
+                    continue;
+                }
+                if closes {
+                    i += close_len - 1;
+                    state.multiline_close = None;
+                    state.multiline_escape = false;
+                    state.multiline_double_quote_escape = false;
+                    prev_non_space = b'"';
+                    prev_non_space_idx = i as i64;
+                }
+                i += 1;
+                continue;
+            }
+
+            if c == b'/' && n == b'/' {
+                break;
+            }
+            if c == b'/' && n == b'*' {
+                state.comment_depth += 1;
+                i += 2;
+                continue;
+            }
+
+            if c > 32 {
+                has_code = true;
+            }
+
+            if lang == LangFamily::Js && regex_scan_budget > 0 && c == b'/' && can_start_js_regex(body, i, prev_non_space, prev_non_space_idx) {
+                let end = skip_js_regex_literal(body, i);
+                regex_scan_budget = regex_scan_budget.saturating_sub(if end > i { end + 1 - i } else { len - i });
+                if end > i {
+                    prev_non_space = b'/';
+                    prev_non_space_idx = end as i64;
+                    i = end + 1;
+                    continue;
+                }
+            }
+
+            if c == b'`' && (lang == LangFamily::Js || lang == LangFamily::Go) {
+                state.multiline_close = Some(vec![b'`']);
+                state.multiline_escape = lang == LangFamily::Js;
+                i += 1;
+                continue;
+            }
+
+            if lang == LangFamily::Java && c == b'"' && body[i..].starts_with(b"\"\"\"") {
+                state.multiline_close = Some(b"\"\"\"".to_vec());
+                state.multiline_escape = true;
+                state.multiline_double_quote_escape = false;
+                i += 3;
+                continue;
+            }
+
+            if lang == LangFamily::Java && c == b'@' && n == b'"' {
+                state.multiline_close = Some(vec![b'"']);
+                state.multiline_escape = false;
+                state.multiline_double_quote_escape = true;
+                i += 2;
+                continue;
+            }
+
+            if lang == LangFamily::Rust && c == b'r' {
+                let prev = if i > 0 { body[i - 1] } else { 0 };
+                let prev2 = if i > 1 { body[i - 2] } else { 0 };
+                let valid_prefix = !is_ident_char(prev) || ((prev == b'b' || prev == b'c') && !is_ident_char(prev2));
+                if valid_prefix {
+                    let mut hashes = 0;
+                    while i + 1 + hashes < len && body[i + 1 + hashes] == b'#' {
+                        hashes += 1;
+                    }
+                    if i + 1 + hashes < len && body[i + 1 + hashes] == b'"' {
+                        let mut close = vec![b'"'];
+                        close.extend(std::iter::repeat_n(b'#', hashes));
+                        state.multiline_close = Some(close);
+                        state.multiline_escape = false;
+                        i += 2 + hashes;
+                        continue;
+                    }
+                }
+            }
+
+            if lang == LangFamily::C && c == b'R' && n == b'"' {
+                let prev = if i > 0 { body[i - 1] } else { 0 };
+                let prev2 = if i > 1 { body[i - 2] } else { 0 };
+                let prev3 = if i > 2 { body[i - 3] } else { 0 };
+                let valid_prefix = !is_ident_char(prev)
+                    || ((prev == b'L' || prev == b'U' || prev == b'u') && !is_ident_char(prev2))
+                    || (prev == b'8' && prev2 == b'u' && !is_ident_char(prev3));
+                if valid_prefix {
+                    let max_delim = len.min(i + 19);
+                    let mut lp = None;
+                    let mut k = i + 2;
+                    while k < max_delim {
+                        let dc = body[k];
+                        if dc == b'(' {
+                            lp = Some(k);
+                            break;
+                        }
+                        if dc <= 32 || dc == b')' || dc == b'\\' {
+                            break;
+                        }
+                        k += 1;
+                    }
+                    if let Some(lp) = lp {
+                        let mut close = vec![b')'];
+                        close.extend_from_slice(&body[i + 2..lp]);
+                        close.push(b'"');
+                        state.multiline_close = Some(close);
+                        state.multiline_escape = false;
+                        i = lp + 1;
+                        continue;
+                    }
+                }
+            }
+
+            if c == b'"' || c == b'`' || (skip_single_quotes && c == b'\'') {
+                i += 1;
+                while i < len {
+                    if body[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if body[i] == c {
+                        break;
+                    }
+                    i += 1;
+                }
+                prev_non_space = c;
+                prev_non_space_idx = i.min(len - 1) as i64;
+                i += 1;
+                continue;
+            }
+
+            if lang == LangFamily::Rust && c == b'\'' {
+                if let Some(end) = rust_char_literal_end(body, i) {
+                    prev_non_space = b'\'';
+                    prev_non_space_idx = end as i64;
+                    i = end + 1;
+                    continue;
+                }
+            }
+
+            if c == b'{' {
+                state.brace_depth += 1;
+                if state.pending_type_scope {
+                    state.type_scope_depths.push(state.brace_depth);
+                    state.pending_type_scope = false;
+                }
+            } else if c == b'}' {
+                if state.brace_depth > 0 {
+                    state.brace_depth -= 1;
+                }
+                while state.type_scope_depths.last().is_some_and(|&d| d > state.brace_depth) {
+                    state.type_scope_depths.pop();
+                }
+                if lang == LangFamily::Js && state.template_braces.last().is_some_and(|&d| d == state.brace_depth) {
+                    state.template_braces.pop();
+                    state.multiline_close = Some(vec![b'`']);
+                    state.multiline_escape = true;
+                }
+            } else if c == b';' && state.pending_type_scope {
+                state.pending_type_scope = false;
+            }
+
+            if c > 32 {
+                prev_non_space = c;
+                prev_non_space_idx = i as i64;
+            }
+            i += 1;
+        }
+
+        CStyleScan { started_in_block, has_code, brace_before, in_type_scope }
+    }
+
+    /// Verbatim copy of the pre-optimization Python line scanner.
+    fn scan_python_reference(body: &[u8], triple: Option<PyTriple>) -> (bool, Option<PyTriple>) {
+        let started_in_triple = triple.is_some();
+        let mut cur = triple;
+        let len = body.len();
+        let mut i = 0;
+        while i < len {
+            let c = body[i];
+            if let Some(t) = cur {
+                if c == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if body[i..].starts_with(t.seq()) {
+                    cur = None;
+                    i += 3;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if c == b'#' {
+                break;
+            }
+            if body[i..].starts_with(b"\"\"\"") {
+                cur = Some(PyTriple::Double);
+                i += 3;
+                continue;
+            }
+            if body[i..].starts_with(b"'''") {
+                cur = Some(PyTriple::Single);
+                i += 3;
+                continue;
+            }
+            if c == b'"' || c == b'\'' {
+                let q = c;
+                i += 1;
+                while i < len {
+                    if body[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if body[i] == q {
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            i += 1;
+        }
+        (started_in_triple, cur)
+    }
+
+    #[test]
+    fn skipping_scanners_match_reference_state_for_state() {
+        let lines = corpus();
+        for (lang_idx, lang) in [
+            LangFamily::C,
+            LangFamily::Js,
+            LangFamily::Go,
+            LangFamily::Rust,
+            LangFamily::Java,
+            LangFamily::Schema,
+            LangFamily::Css,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut fast = CStyleState::default();
+            let mut reference = CStyleState::default();
+            for line in &lines {
+                let trimmed = line.trim_start();
+                let a = scan_c_style_line(line.as_bytes(), trimmed, &mut fast, lang);
+                let b = scan_reference(line.as_bytes(), trimmed, &mut reference, lang);
+                assert!(
+                    (a.started_in_block, a.has_code, a.brace_before, a.in_type_scope)
+                        == (b.started_in_block, b.has_code, b.brace_before, b.in_type_scope),
+                    "lang #{lang_idx}: scan result differs on {line:?}"
+                );
+                assert!(state_parts(&fast) == state_parts(&reference), "lang #{lang_idx}: state differs after {line:?}");
+            }
+        }
+        let mut fast = None;
+        let mut reference = None;
+        for line in &lines {
+            let a = scan_python_line(line.as_bytes(), fast);
+            let b = scan_python_reference(line.as_bytes(), reference);
+            assert!(a == b, "python scan differs on {line:?}");
+            fast = a.1;
+            reference = b.1;
+        }
+    }
+
+    #[test]
+    fn hand_rolled_matchers_match_their_regexes() {
+        let lines = corpus();
+        let rust_decl = regex::Regex::new(
+            r#"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:default\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern\s+(?:"[^"]*"\s+)?)?(?:fn|struct|enum|trait|impl|mod|type|macro_rules!|static)(?:[^0-9A-Za-z_]|$)"#,
+        )
+        .unwrap();
+        let py_decl = regex::Regex::new(r"^\s*(?:async\s+def|def|class)\s+[A-Za-z_][0-9A-Za-z_]*").unwrap();
+        let md_decl = regex::Regex::new(r"^#{1,6}\s+\S").unwrap();
+        let c_qualified_tail = regex::Regex::new(r"^(?:const|override|final|noexcept)").unwrap();
+        let c_ternary_call = regex::Regex::new(r"^:\s*[A-Za-z_$][0-9A-Za-z_$]*\s*\(").unwrap();
+        for line in &lines {
+            let trimmed = line.trim_start();
+            assert_same("control_kw", trimmed, is_control_kw(trimmed), control_kw_re());
+            assert_same("control_kw(body)", line, is_control_kw(line), control_kw_re());
+            assert_same("rust_decl", line, is_rust_decl(line), &rust_decl);
+            assert_same("py_decl", line, is_py_decl(line), &py_decl);
+            assert_same("md_decl", line, is_md_decl(line), &md_decl);
+            assert_same("go_decl", line, is_go_decl(line), go_decl_re());
+            assert_same("c_type_scope", trimmed, is_c_type_scope(trimmed), c_type_scope_re());
+            assert_same("c_indented_type", line, is_c_indented_type(line), c_indented_type_re());
+            assert_same("c_storage_class", trimmed, is_c_storage_class(trimmed), c_storage_class_re());
+            assert_same("allman_tail", trimmed, is_allman_tail(trimmed), allman_tail_re());
+            assert_same("c_qualified_tail", trimmed, is_c_qualified_tail(trimmed), &c_qualified_tail);
+            assert_same("c_ternary_call", trimmed, is_c_ternary_call(trimmed), &c_ternary_call);
+        }
+    }
+
+    #[test]
+    fn prefilters_accept_everything_their_regex_matches() {
+        let lines = corpus();
+        for line in &lines {
+            let trimmed = line.trim_start();
+            let bytes = trimmed.as_bytes();
+            let first = bytes.first().copied().unwrap_or(0);
+            let ident_start = first.is_ascii_alphabetic() || first == b'_';
+            let has_paren = memchr::memchr(b'(', bytes).is_some();
+            let has_brace = memchr::memchr(b'{', bytes).is_some();
+            assert_necessary("c_single_decl", trimmed, c_single_decl_may_match(trimmed, first, ident_start, has_paren, has_brace), c_single_decl_re());
+            assert_necessary("c_qualified_sig_start", trimmed, c_qualified_sig_may_match(ident_start, has_paren), c_qualified_sig_start_re());
+            assert_necessary("c_ctor_dtor_start", trimmed, c_ctor_dtor_may_match(first, ident_start, has_paren), c_ctor_dtor_start_re());
+            assert_necessary("c_return_type_only", trimmed, c_return_type_only_may_match(trimmed), c_return_type_only_re());
+            assert_necessary("c_plain_call", trimmed, c_plain_call_may_match(ident_start, has_brace), c_plain_call_re());
+            assert_necessary("vue_block", trimmed, trimmed.starts_with('<'), vue_block_re());
+            assert_necessary("js_decl", line, js_decl_may_start(line), js_decl_re());
+            assert_necessary("js_arrow_start", line, js_arrow_may_start(line), js_arrow_start_re());
+            assert_necessary("js_method_start", line, js_method_may_start(line), js_method_start_re());
+            assert_necessary("java_method_start", line, memchr::memchr(b'(', line.as_bytes()).is_some(), java_method_start_re());
+        }
+    }
+
+    /// The pre-optimization `find_word`: one `match_indices` scan per word.
+    fn find_word_reference(s: &str, word: &str) -> Option<usize> {
+        let bytes = s.as_bytes();
+        let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        s.match_indices(word).find_map(|(pos, _)| {
+            let before_ok = pos == 0 || !is_ident(bytes[pos - 1]);
+            let after_ok = bytes.get(pos + word.len()).is_none_or(|b| !is_ident(*b));
+            (before_ok && after_ok).then_some(pos)
+        })
+    }
+
+    #[test]
+    fn word_search_fast_paths_match_match_indices() {
+        let lines = corpus();
+        let lists: [&[&str]; 6] = [
+            &["function", "class", "interface", "enum", "namespace", "type"],
+            &[
+                "class", "interface", "enum", "record", "struct", "object", "trait", "protocol", "extension", "actor", "namespace",
+                "delegate", "fun", "func", "function",
+            ],
+            &["module", "class", "def"],
+            &["defmodule", "defprotocol", "defimpl", "defmacro", "defmacrop", "defstruct", "defp", "def"],
+            &[
+                "message", "service", "rpc", "enum", "oneof", "type", "interface", "input", "union", "scalar", "query", "mutation",
+                "subscription",
+            ],
+            &["struct", "enum", "union", "class", "namespace"],
+        ];
+        for line in &lines {
+            for s in [line.as_str(), line.trim_start()] {
+                for list in lists {
+                    for word in list {
+                        assert_eq!(find_word(s, word), find_word_reference(s, word), "{word} in {s:?}");
+                    }
+                    let reference = list
+                        .iter()
+                        .filter_map(|kw| find_word_reference(s, kw).map(|pos| (pos, *kw)))
+                        .min_by_key(|(pos, _)| *pos);
+                    assert_eq!(find_word_any(s, list), reference, "{list:?} in {s:?}");
+                }
+                for word in ["const", "async", "pub", "default", "extern", "define", "typedef"] {
+                    assert_eq!(find_word(s, word), find_word_reference(s, word), "{word} in {s:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn identifier_fast_paths_match_their_regexes() {
+        let lines = corpus();
+        for line in &lines {
+            for s in [line.as_str(), line.trim_start()] {
+                assert_eq!(leading_ident(s, false), leading_ident_re(s, false), "word leading ident {s:?}");
+                assert_eq!(leading_ident(s, true), leading_ident_re(s, true), "js leading ident {s:?}");
+            }
+            let before = line.trim_end();
+            assert_eq!(ident_at_end(before, false), ident_at_end_re(before, false), "word ident at end {before:?}");
+            assert_eq!(ident_at_end(before, true), ident_at_end_re(before, true), "js ident at end {before:?}");
+        }
+    }
+
+    #[test]
+    fn utf16_guard_and_line_splitting_match_reference_semantics() {
+        let lines = corpus();
+        for line in &lines {
+            let reference: usize = line.chars().map(char::len_utf16).sum();
+            for max in [0usize, 1, 5, 140, 400] {
+                assert_eq!(utf16_len_exceeds(line, max), reference > max, "{line:?} max {max}");
+            }
+        }
+        let texts = [
+            "", "\n", "a", "a\n", "a\n\n", "\n\n\n", "a\r\nb\r\n", "a\r\nb", "\r\n", "x\r", "x\r\n", "\u{FEFF}bom\nz",
+            "a\nb\nc", "a\rb", "a\rb\r\n", "one\ntwo\r\nthree\n\n", "a\nb\n\n\n",
+        ];
+        for text in texts {
+            let full = split_lines_preserve_count(text);
+            assert_eq!(count_lines(text), full.len(), "{text:?}");
+            for max in [0usize, 1, 2, 3, 5, usize::MAX] {
+                let prefix = split_lines_prefix(text, max);
+                let expect: Vec<&str> = full.iter().copied().take(max).collect();
+                assert_eq!(prefix, expect, "{text:?} max {max}");
+            }
+        }
     }
 }

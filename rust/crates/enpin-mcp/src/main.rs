@@ -328,9 +328,44 @@ fn cached_tool_input_schemas() -> &'static HashMap<String, &'static Value> {
     })
 }
 
+/**
+ * Error path for schema diagnostics, built as a chain of segments and rendered only when an error is
+ * reported, so validating valid arguments never allocates a path string per key or array item.
+ */
+enum SchemaPath<'a> {
+    Root(&'a str),
+    Key { parent: &'a SchemaPath<'a>, key: &'a str },
+    Index { parent: &'a SchemaPath<'a>, index: usize },
+}
+
+impl SchemaPath<'_> {
+    fn write_to(&self, out: &mut String) {
+        match self {
+            SchemaPath::Root(root) => out.push_str(root),
+            SchemaPath::Key { parent, key } => {
+                parent.write_to(out);
+                out.push('.');
+                out.push_str(key);
+            }
+            SchemaPath::Index { parent, index } => {
+                parent.write_to(out);
+                out.push('[');
+                out.push_str(&index.to_string());
+                out.push(']');
+            }
+        }
+    }
+
+    fn to_string(&self) -> String {
+        let mut out = String::new();
+        self.write_to(&mut out);
+        out
+    }
+}
+
 /// Normalize documented LLM coercions (JSON-encoded array strings and `x-single-object`) and validate
 /// `value` against `schema` in place without cloning large string payloads (`content` / `patch`).
-fn validate_and_normalize_in_place(schema: &Value, value: &mut Value, path: &str) -> Result<(), String> {
+fn validate_and_normalize_in_place(schema: &Value, value: &mut Value, path: &SchemaPath<'_>) -> Result<(), String> {
     let type_of = |v: &Value| match v {
         Value::Null => "null",
         Value::Bool(_) => "boolean",
@@ -355,7 +390,8 @@ fn validate_and_normalize_in_place(schema: &Value, value: &mut Value, path: &str
                     *value = Value::Array(vec![parsed]);
                 } else {
                     return Err(format!(
-                        "[INVALID_INPUT; not_applied] \"{path}\" must be an array (received a string that is not a JSON array)."
+                        "[INVALID_INPUT; not_applied] \"{}\" must be an array (received a string that is not a JSON array).",
+                        path.to_string()
                     ));
                 }
             } else if single && value.is_object() {
@@ -374,7 +410,8 @@ fn validate_and_normalize_in_place(schema: &Value, value: &mut Value, path: &str
         };
         if !ok {
             return Err(format!(
-                "[INVALID_INPUT; not_applied] \"{path}\" must be a {ty} (received {}).",
+                "[INVALID_INPUT; not_applied] \"{}\" must be a {ty} (received {}).",
+                path.to_string(),
                 describe(value)
             ));
         }
@@ -384,7 +421,8 @@ fn validate_and_normalize_in_place(schema: &Value, value: &mut Value, path: &str
         if !allowed.contains(value) {
             let list: Vec<String> = allowed.iter().map(describe).collect();
             return Err(format!(
-                "[INVALID_INPUT; not_applied] \"{path}\" must be one of {} (received {}).",
+                "[INVALID_INPUT; not_applied] \"{}\" must be one of {} (received {}).",
+                path.to_string(),
                 list.join(", "),
                 describe(value)
             ));
@@ -406,12 +444,12 @@ fn validate_and_normalize_in_place(schema: &Value, value: &mut Value, path: &str
         if props.is_some() || additional.is_some() {
             for (key, child) in obj.iter_mut() {
                 if let Some(child_schema) = props.and_then(|p| p.get(key)) {
-                    let child_path = format!("{path}.{key}");
+                    let child_path = SchemaPath::Key { parent: path, key };
                     validate_and_normalize_in_place(child_schema, child, &child_path)?;
                 } else if disallow_additional {
                     return Err(format!("[INVALID_INPUT; not_applied] Unknown argument \"{key}\"."));
                 } else if let Some(map_schema) = additional_schema {
-                    let child_path = format!("{path}.{key}");
+                    let child_path = SchemaPath::Key { parent: path, key };
                     validate_and_normalize_in_place(map_schema, child, &child_path)?;
                 }
             }
@@ -422,7 +460,8 @@ fn validate_and_normalize_in_place(schema: &Value, value: &mut Value, path: &str
         if let Some(min_items) = schema.get("minItems").and_then(|v| v.as_u64()) {
             if (arr.len() as u64) < min_items {
                 return Err(format!(
-                    "[INVALID_INPUT; not_applied] \"{path}\" must contain at least {min_items} item(s) (received {}).",
+                    "[INVALID_INPUT; not_applied] \"{}\" must contain at least {min_items} item(s) (received {}).",
+                    path.to_string(),
                     arr.len()
                 ));
             }
@@ -430,14 +469,16 @@ fn validate_and_normalize_in_place(schema: &Value, value: &mut Value, path: &str
         if let Some(max_items) = schema.get("maxItems").and_then(|v| v.as_u64()) {
             if (arr.len() as u64) > max_items {
                 return Err(format!(
-                    "[INVALID_INPUT; not_applied] \"{path}\" must contain at most {max_items} item(s) (received {}).",
+                    "[INVALID_INPUT; not_applied] \"{}\" must contain at most {max_items} item(s) (received {}).",
+                    path.to_string(),
                     arr.len()
                 ));
             }
         }
         if let Some(items_schema) = schema.get("items") {
             for (i, item) in arr.iter_mut().enumerate() {
-                validate_and_normalize_in_place(items_schema, item, &format!("{path}[{i}]"))?;
+                let item_path = SchemaPath::Index { parent: path, index: i };
+                validate_and_normalize_in_place(items_schema, item, &item_path)?;
             }
         }
     }
@@ -508,25 +549,33 @@ pub fn check_tool_call_in_place(req: &mut Value) -> Option<Value> {
         if !args.is_object() {
             Err("[INVALID_INPUT; not_applied] \"arguments\" must be an object.".to_string())
         } else {
-            validate_and_normalize_in_place(schema, args, "arguments")
+            validate_and_normalize_in_place(schema, args, &SchemaPath::Root("arguments"))
         }
     } else {
         let mut empty = Value::Object(serde_json::Map::new());
-        validate_and_normalize_in_place(schema, &mut empty, "arguments")
+        validate_and_normalize_in_place(schema, &mut empty, &SchemaPath::Root("arguments"))
     };
     res.err().map(|msg| tool_err(msg, "INVALID_INPUT"))
 }
 
+/**
+ * Assemble a tool result by moving `text` and `structured` into place. The `json!` macro serializes
+ * every expression through `to_value(&x)`, which deep-copies whole `Value` trees and long strings, so
+ * a 50 KiB read would be copied three extra times on this path.
+ */
 fn tool_ok(text: String, structured: Value) -> Value {
-    json!({
-        "content": [{ "type": "text", "text": text }],
-        "structuredContent": structured
-    })
+    let mut block = serde_json::Map::new();
+    block.insert("type".into(), Value::String("text".into()));
+    block.insert("text".into(), Value::String(text));
+    let mut result = serde_json::Map::new();
+    result.insert("content".into(), Value::Array(vec![Value::Object(block)]));
+    result.insert("structuredContent".into(), structured);
+    Value::Object(result)
 }
 
 fn tool_text(text: String, mut structured: Value) -> Value {
-    // Some MCP hosts present only structuredContent to the model.
-    structured["text"] = json!(&text);
+    // Some MCP hosts present only structuredContent to the model, so the text block is duplicated once.
+    structured["text"] = Value::String(text.clone());
     tool_ok(text, structured)
 }
 
@@ -1880,35 +1929,55 @@ fn handle_jsonrpc_for_client(
     }))
 }
 
+thread_local! {
+    /// Per-thread scratch for serializing one framed response; grows to the largest response seen on the thread.
+    static FRAME_OUT: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Serialize `payload` into the calling thread's scratch buffer, then write it under the writer lock.
+/// Serialization stays outside the lock so concurrent worker threads never queue behind each other's
+/// encoding, and the whole frame (header + body, or body + newline) leaves in a single buffered write.
 fn write_frame(out: &Mutex<BufWriter<Box<dyn Write + Send>>>, use_content_length: bool, payload: &Value) {
-    if let Ok(json_str) = serde_json::to_string(payload) {
-        let mut w = out.lock();
-        if use_content_length {
-            let _ = write!(w, "Content-Length: {}\r\n\r\n{}", json_str.len(), json_str);
-        } else {
-            let _ = writeln!(w, "{json_str}");
+    FRAME_OUT.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        buf.clear();
+        if serde_json::to_writer(&mut *buf, payload).is_err() {
+            return;
         }
-        let _ = w.flush();
-    }
+        let mut w = out.lock();
+        let written = if use_content_length {
+            write!(w, "Content-Length: {}\r\n\r\n", buf.len()).and_then(|_| w.write_all(&buf))
+        } else {
+            w.write_all(&buf).and_then(|_| w.write_all(b"\n"))
+        };
+        if written.is_ok() {
+            let _ = w.flush();
+        }
+        // Bound the retained scratch after an unusually large response.
+        if buf.capacity() > 4 * 1024 * 1024 {
+            *buf = Vec::new();
+        }
+    })
 }
 
 fn framing_error(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
-/// Read one line of at most `limit` bytes including its `\n`. Returns `Ok(None)` at clean EOF before any byte,
-/// `Ok(Some(bytes))` for a newline-terminated or EOF-truncated line, and `InvalidData` once the line exceeds
-/// `limit`, so a newline-less stream fails at the bound instead of allocating without limit.
-fn read_bounded_line<R: BufRead>(reader: &mut R, limit: usize) -> io::Result<Option<Vec<u8>>> {
-    let mut buf = Vec::new();
-    let n = io::Read::take(&mut *reader, limit as u64 + 1).read_until(b'\n', &mut buf)?;
+/// Read one line of at most `limit` bytes including its `\n` into `buf` (cleared first). Returns `Ok(None)`
+/// at clean EOF before any byte, `Ok(Some(bytes))` for a newline-terminated or EOF-truncated line, and
+/// `InvalidData` once the line exceeds `limit`, so a newline-less stream fails at the bound instead of
+/// allocating without limit.
+fn read_bounded_line_into<R: BufRead>(reader: &mut R, limit: usize, buf: &mut Vec<u8>) -> io::Result<Option<usize>> {
+    buf.clear();
+    let n = io::Read::take(&mut *reader, limit as u64 + 1).read_until(b'\n', buf)?;
     if n == 0 {
         return Ok(None);
     }
     if n > limit {
         return Err(framing_error(format!("Line exceeds the {limit} byte limit.")));
     }
-    Ok(Some(buf))
+    Ok(Some(n))
 }
 
 /// Decode raw line bytes strictly: replacement characters must never reach tool arguments.
@@ -1944,26 +2013,28 @@ fn parse_content_length_header(header: &str) -> io::Result<Option<usize>> {
 }
 
 /// Parse the remaining header lines after `first` up to the blank terminator, then read exactly
-/// `Content-Length` body bytes. EOF before the terminator or before the last body byte is a framing error.
-fn read_header_framed_body<R: BufRead>(reader: &mut R, first_bytes: usize, first: &str) -> io::Result<String> {
+/// `Content-Length` body bytes into `body`. EOF before the terminator or before the last body byte is a
+/// framing error. The body is returned untrimmed and unvalidated; the caller checks UTF-8.
+fn read_header_framed_body<R: BufRead>(reader: &mut R, first_bytes: usize, first: &str, body: &mut Vec<u8>) -> io::Result<()> {
     if first_bytes > MAX_HEADER_BYTES {
         return Err(framing_error("Headers exceed 8 KiB limit."));
     }
     let mut content_len = parse_content_length_header(first)?;
     let mut header_bytes = first_bytes;
+    let mut line: Vec<u8> = Vec::with_capacity(256);
     loop {
-        let Some(line) = read_bounded_line(reader, MAX_HEADER_BYTES)? else {
+        let Some(n) = read_bounded_line_into(reader, MAX_HEADER_BYTES, &mut line)? else {
             return Err(framing_error("Incomplete framed MCP message: EOF inside headers."));
         };
-        header_bytes += line.len();
+        header_bytes += n;
         if header_bytes > MAX_HEADER_BYTES {
             return Err(framing_error("Headers exceed 8 KiB limit."));
         }
-        let trimmed = utf8_str(&line)?.trim().to_string();
+        let trimmed = utf8_str(&line[..n])?.trim();
         if trimmed.is_empty() {
             break;
         }
-        if let Some(len) = parse_content_length_header(&trimmed)? {
+        if let Some(len) = parse_content_length_header(trimmed)? {
             if content_len.is_some() {
                 return Err(framing_error("Duplicate Content-Length header."));
             }
@@ -1974,33 +2045,65 @@ fn read_header_framed_body<R: BufRead>(reader: &mut R, first_bytes: usize, first
     if len > MAX_FRAME_BODY_BYTES {
         return Err(framing_error("Content-Length exceeds 32 MiB limit."));
     }
-    let mut body = vec![0u8; len];
-    reader.read_exact(&mut body).map_err(|e| {
+    body.clear();
+    body.resize(len, 0);
+    reader.read_exact(body).map_err(|e| {
         if e.kind() == io::ErrorKind::UnexpectedEof {
             framing_error("Incomplete framed MCP message: EOF inside body.")
         } else {
             e
         }
     })?;
-    String::from_utf8(body).map_err(|e| framing_error(format!("Invalid UTF-8 frame: {e}")))
+    std::str::from_utf8(body).map_err(|e| framing_error(format!("Invalid UTF-8 frame: {e}")))?;
+    Ok(())
 }
 
-/// Read next JSON-RPC frame, transparently supporting both NDJSON and `Content-Length` headers with strict
-/// header (8 KiB) and body (32 MiB) bounds. Blank lines are skipped; any other non-header line is returned
-/// unframed so the caller reports a parse error and keeps reading. Malformed framing is an `Err`.
-fn read_next_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<(String, bool)>> {
+/// Read the next JSON-RPC frame into `body`, transparently supporting both NDJSON and `Content-Length`
+/// headers with strict header (8 KiB) and body (32 MiB) bounds. Blank lines are skipped; any other
+/// non-header line is returned unframed (trimmed, as NDJSON) so the caller reports a parse error and keeps
+/// reading. Malformed framing is an `Err`. Returns `Ok(Some((valid_bytes, header_framed)))` or `Ok(None)`
+/// at clean EOF. The buffer is reused across frames so steady-state parsing allocates nothing beyond the
+/// `Value` itself.
+fn read_next_frame_into<R: BufRead>(reader: &mut R, body: &mut Vec<u8>) -> io::Result<Option<(usize, bool)>> {
     loop {
-        let Some(line) = read_bounded_line(reader, MAX_FRAME_BODY_BYTES)? else {
+        let Some(n) = read_bounded_line_into(reader, MAX_FRAME_BODY_BYTES, body)? else {
             return Ok(None);
         };
-        let trimmed = utf8_str(&line)?.trim().to_string();
+        // The NDJSON payload is trimmed in place instead of copied into a String; header frames keep their bytes.
+        let raw = std::str::from_utf8(&body[..n]).map_err(|e| framing_error(format!("Invalid UTF-8 line: {e}")))?;
+        let trimmed = raw.trim();
         if trimmed.is_empty() {
             continue;
         }
-        if !is_header_line(&trimmed) {
-            return Ok(Some((trimmed, false)));
+        let start = trimmed.as_ptr() as usize - raw.as_ptr() as usize;
+        let trimmed_len = trimmed.len();
+        let is_header = is_header_line(trimmed);
+        let first = if is_header { Some(trimmed.to_string()) } else { None };
+        if start > 0 {
+            body.drain(..start);
         }
-        return read_header_framed_body(reader, line.len(), &trimmed).map(|raw| Some((raw, true)));
+        body.truncate(trimmed_len);
+        match first {
+            None => return Ok(Some((body.len(), false))),
+            Some(first) => return read_header_framed_body(reader, n, &first, body).map(|_| Some((body.len(), true))),
+        }
+    }
+}
+
+#[cfg(test)]
+/// Allocating convenience wrapper over [`read_bounded_line_into`] for the framing tests.
+fn read_bounded_line<R: BufRead>(reader: &mut R, limit: usize) -> io::Result<Option<Vec<u8>>> {
+    let mut buf = Vec::new();
+    read_bounded_line_into(reader, limit, &mut buf).map(|n| n.map(|_| buf))
+}
+
+#[cfg(test)]
+/// Allocating convenience wrapper over [`read_next_frame_into`] for tests and one-shot readers.
+fn read_next_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<(String, bool)>> {
+    let mut body = Vec::new();
+    match read_next_frame_into(reader, &mut body)? {
+        Some((_, framed)) => Ok(Some((String::from_utf8(std::mem::take(&mut body)).map_err(|_| framing_error("Invalid UTF-8 frame"))?, framed))),
+        None => Ok(None),
     }
 }
 
@@ -2403,7 +2506,8 @@ pub(crate) fn serve_session<R: BufRead>(
     state: Arc<ServerState>,
     pools: Arc<Pools>,
 ) {
-    let stdout = Arc::new(Mutex::new(BufWriter::new(writer)));
+    // 128 KiB keeps a standard 50 KiB read response (about 100 KiB of JSON) in a single stdout write.
+    let stdout = Arc::new(Mutex::new(BufWriter::with_capacity(128 * 1024, writer)));
     let use_cl = Arc::new(AtomicBool::new(false));
     let counter = Arc::new(InFlightCounter::new());
     let cancel_map: Arc<Mutex<HashMap<String, Arc<DagNode>>>> = Arc::new(Mutex::new(HashMap::new()));
@@ -2414,9 +2518,11 @@ pub(crate) fn serve_session<R: BufRead>(
     let mut path_active_reads: HashMap<String, Vec<Arc<DagNode>>> = HashMap::new();
     let mut all_active_reads: Vec<Arc<DagNode>> = Vec::new();
     let mut all_active_writes: Vec<Arc<DagNode>> = Vec::new();
+    // Reused across frames; parsed straight from bytes so a request body is never copied into a String.
+    let mut frame_buf: Vec<u8> = Vec::new();
 
     loop {
-        let (raw, framed) = match read_next_frame(&mut reader) {
+        let (raw_len, framed) = match read_next_frame_into(&mut reader, &mut frame_buf) {
             Ok(Some(frame)) => frame,
             Ok(None) => break,
             Err(e) => {
@@ -2434,8 +2540,7 @@ pub(crate) fn serve_session<R: BufRead>(
         if framed {
             use_cl.store(true, Ordering::Relaxed);
         }
-        let raw_len = raw.len();
-        let mut parsed: Value = match serde_json::from_str(&raw) {
+        let mut parsed: Value = match serde_json::from_slice(&frame_buf[..raw_len]) {
             Ok(v) => v,
             Err(e) => {
                 incidents::record(effective_incident_client(&session_client), "MCP_PROTOCOL_ERROR", "unknown", "not_applied");
@@ -2447,6 +2552,10 @@ pub(crate) fn serve_session<R: BufRead>(
                 continue;
             }
         };
+        // Release an oversized frame buffer so one 32 MiB request is not retained for the whole session.
+        if frame_buf.capacity() > 1024 * 1024 {
+            frame_buf = Vec::new();
+        }
 
         // Clean in-band session EOF sentinel from shared-daemon client proxies (Windows Named Pipes
         // lack half-close shutdown, so proxy writes this sentinel on client stdin EOF).

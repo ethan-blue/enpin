@@ -9,7 +9,7 @@ import { createRequire } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import { findNearestConfig, findNearestConfigSync, resolveFileRule, type FoundConfig } from "./config";
-import { classifyFileWithRaw } from "./encoding/classify";
+import { classifyFileWithRaw, type ClassifiedFile } from "./encoding/classify";
 import { sameFileStamp, stampFromStat, type FileStamp } from "./encoding/file-stamp";
 import { canEncodeAll, decodeToUtf8, isSingleByteEncoding, isStatefulEncoding, normalizeEncoding } from "./encoding/converter";
 import { lineHash } from "./edit/hashline";
@@ -470,10 +470,10 @@ function runRgPass(
   });
 }
 
-function ruleContextFor(abs: string, _root: FoundConfig | null) {
+/** Decode policy of one hit under the configuration nearest to it (already resolved by the caller). */
+function ruleContextFor(abs: string, found: FoundConfig | null) {
   // The nearest configuration to the hit decides its decode policy: a nested .enpin.json overrides
   // the search root's declaration for the files under it, exactly as read does for the same file.
-  const found = findNearestConfigSync(path.dirname(abs));
   if (!found) return null;
   const rule = resolveFileRule(abs, found);
   return {
@@ -521,7 +521,16 @@ async function searchWithRg(rg: string, rootAbs: string, input: GrepInput, signa
   const passes = allPasses.filter((enc) => isEncodingPassPossible(input.pattern, enc, input.literal));
   const page = input.page;
   const effectiveLimit = page ? Math.max(1, Math.min(100, Math.floor(input.limit ?? DEFAULT_LIMIT))) : Math.max(1, input.limit ?? DEFAULT_LIMIT);
-  const showPath = (file: string) => displayedPath(searchPath, isDir, file);
+  // Displayed (relative) paths are computed once per file instead of once per sort comparison.
+  const shownPaths = new Map<string, string>();
+  const showPath = (file: string): string => {
+    let shown = shownPaths.get(file);
+    if (shown === undefined) {
+      shown = displayedPath(searchPath, isDir, file);
+      shownPaths.set(file, shown);
+    }
+    return shown;
+  };
   const compareMatches = (a: RawMatch, b: RawMatch) => comparePagePath(showPath(a.file), showPath(b.file)) || a.line - b.line;
   const filesOnly = input.filesOnly === true;
   const collected: RawMatch[] = [];
@@ -555,10 +564,37 @@ async function searchWithRg(rg: string, rootAbs: string, input: GrepInput, signa
     if (stamp && cached.stamp && !sameFileStamp(stamp, cached.stamp)) return undefined;
     return cached.raw;
   };
-  const classifyHit = (abs: string) => {
-    const res = classifyFileWithRaw(abs, ruleContextFor(abs, found), { exhaustive: false });
+  // Classifications resolved during this search, keyed by absolute path (see classifyHit).
+  const classifiedHits = new Map<string, ClassifiedFile | null>();
+  // One search is one snapshot: the walk up the directory tree repeats once per directory and the override
+  // matching once per file, instead of once per non-ASCII hit line, which blocked the loop that drains rg.
+  const nearestByDir = new Map<string, FoundConfig | null>();
+  const ruleContexts = new Map<string, ReturnType<typeof ruleContextFor> | null>();
+  const ruleContextOnce = (abs: string) => {
+    let ctx = ruleContexts.get(abs);
+    if (ctx === undefined) {
+      const dir = path.dirname(abs);
+      let nearest = nearestByDir.get(dir);
+      if (nearest === undefined) {
+        nearest = findNearestConfigSync(dir);
+        nearestByDir.set(dir, nearest);
+      }
+      ctx = ruleContextFor(abs, nearest);
+      ruleContexts.set(abs, ctx);
+    }
+    return ctx;
+  };
+  const classifyHit = (abs: string): ClassifiedFile | null => {
+    // One search is one snapshot: every non-ASCII hit line of a file would otherwise repeat the stat probe,
+    // directory walk and classification of the same path, blocking the event loop that drains rg's output.
+    const memo = classifiedHits.get(abs);
+    if (memo !== undefined) return memo;
+    const res = classifyFileWithRaw(abs, ruleContextOnce(abs), { exhaustive: false });
     if (res.raw) stashRaw(abs, res.raw, res.stamp);
-    return res.verdict.kind === "binary" || res.verdict.kind === "unknown" ? null : res;
+    // The memo keeps the verdict only; raw bytes stay solely under the bounded rawCache budget.
+    const hit = res.verdict.kind === "binary" || res.verdict.kind === "unknown" ? null : { ...res, raw: null };
+    classifiedHits.set(abs, hit);
+    return hit;
   };
   const verdictFor = (abs: string) => classifyHit(abs)?.verdict ?? null;
   let source: LineSource | null = null;
@@ -732,17 +768,35 @@ function formatLikeBuiltin(
     const text = partialNotice ? `No matches found\n\n[${partialNotice}]` : "No matches found";
     return { text, details, searchedWith: used, skippedPasses: skipped, failedPasses, status };
   }
-  const formatPath = (file: string) => displayedPath(searchPath, isDir, file);
   // Byte-order path comparison keeps non-paged, paged and filesOnly rows in one deterministic order
-  // that also matches the Rust engine, independent of the host locale.
-  if (!input.page) matches.sort((a, b) => comparePagePath(formatPath(a.file), formatPath(b.file)) || a.line - b.line);
+  // that also matches the Rust engine, independent of the host locale. Displayed paths and their byte keys
+  // are computed once per file instead of twice per comparison.
+  const relPaths = new Map<string, string>();
+  const formatPath = (file: string): string => {
+    let rel = relPaths.get(file);
+    if (rel === undefined) {
+      rel = displayedPath(searchPath, isDir, file);
+      relPaths.set(file, rel);
+    }
+    return rel;
+  };
+  const pathKeys = new Map<string, Buffer>();
+  const pathKey = (rel: string): Buffer => {
+    let key = pathKeys.get(rel);
+    if (key === undefined) {
+      key = Buffer.from(rel);
+      pathKeys.set(rel, key);
+    }
+    return key;
+  };
+  if (!input.page) matches.sort((a, b) => Buffer.compare(pathKey(formatPath(a.file)), pathKey(formatPath(b.file))) || a.line - b.line);
   if (input.filesOnly) {
     const counts = new Map<string, number>();
     for (const m of matches) {
       const rel = formatPath(m.file);
       counts.set(rel, (counts.get(rel) ?? 0) + 1);
     }
-    const rows = [...counts.entries()].sort((a, b) => comparePagePath(a[0], b[0])).map(([rel, n]) => `${rel} (${n})`);
+    const rows = [...counts.entries()].sort((a, b) => Buffer.compare(pathKey(a[0]), pathKey(b[0]))).map(([rel, n]) => `${rel} (${n})`);
     const truncation = truncateHead(rows.join("\n"), { maxLines: Number.MAX_SAFE_INTEGER });
     let output = truncation.content;
     const notices: string[] = [];

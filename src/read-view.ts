@@ -319,6 +319,51 @@ interface CStyleState {
 const isIdentChar = (c: number) =>
   (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 95 || c === 36;
 
+/**
+ * Code units that can change `scanCStyleLine` state for a language family. Every other unit (identifier
+ * characters, whitespace, non-ASCII text) only feeds `hasCode`/`prevNonSpace`, so the scanner's inner loop
+ * consults one table instead of a chain of comparisons for it.
+ */
+const SCANNER_SPECIAL = new Map<LangFamily, Uint8Array>();
+function scannerSpecialChars(lang: LangFamily): Uint8Array {
+  let table = SCANNER_SPECIAL.get(lang);
+  if (!table) {
+    table = new Uint8Array(128);
+    // " ' / ; ` { }
+    for (const c of [34, 39, 47, 59, 96, 123, 125]) table[c] = 1;
+    if (lang === "rust") table[114] = 1; // r"…" raw strings
+    if (lang === "c") table[82] = 1; // R"…" raw strings
+    if (lang === "java") table[64] = 1; // @"…" verbatim strings
+    SCANNER_SPECIAL.set(lang, table);
+  }
+  return table;
+}
+
+/** Leading-space count of `body` (tabs are not spaces for the `^ {0,4}` style anchors). */
+function leadingSpaces(body: string): number {
+  let lead = 0;
+  while (lead < body.length && body.charCodeAt(lead) === 32) lead++;
+  return lead;
+}
+
+const firstCodeTable = (codes: readonly number[]): Uint8Array => {
+  const table = new Uint8Array(128);
+  for (const c of codes) table[c] = 1;
+  return table;
+};
+// First code unit each `^ {0,4}…` declaration regex can continue with after its optional modifiers.
+// e(xport) d(eclare) a(bstract|sync) f(unction) c(lass|onst) i(nterface) t(ype) (n)amespace (e)num
+const JS_DECL_FIRST = firstCodeTable([101, 100, 97, 102, 99, 105, 116, 110]);
+const JS_ARROW_FIRST = firstCodeTable([101, 99]); // export / const
+// (t)emplate (v)irtual (s)tatic (i)nline (e)xplicit (c)lass|onst (n)amespace
+const C_TYPE_SCOPE_FIRST = firstCodeTable([116, 118, 115, 105, 101, 99, 110]);
+// ASCII units that can never appear before the `(` of a `JS_METHOD_START_RE` match: identifier characters,
+// modifiers, `*`, `#`, `<…>` and whitespace are everything the regex admits there. Non-ASCII is always kept.
+const JS_METHOD_FORBIDDEN = new Uint8Array(128);
+for (let c = 33; c < 127; c++) {
+  if (!(isIdentChar(c) || c === 35 || c === 42 || c === 60)) JS_METHOD_FORBIDDEN[c] = 1;
+}
+
 const JS_REGEX_PRECEDERS = new Set([0, 40, 91, 123, 44, 59, 58, 61, 33, 38, 124, 63, 126, 94, 43, 45, 42, 37, 60, 62]);
 const JS_REGEX_KEYWORDS = new Set(["return", "case", "throw", "typeof", "void", "delete", "in", "of", "await", "yield", "else"]);
 const C_TYPE_SCOPE_RE = /^(?:template\s*<[^>]{1,120}>\s*)?(?:(?:virtual|static|inline|explicit|const|export)\s+)*(?:class|struct|namespace)\b/;
@@ -383,15 +428,16 @@ function scanCStyleLine(
     }
   }
 
-  if (lang === "c" && !startedInBlock && C_TYPE_SCOPE_RE.test(trimmed) && !trimmed.endsWith(";")) {
+  if (lang === "c" && !startedInBlock && C_TYPE_SCOPE_FIRST[trimmed.charCodeAt(0)] === 1 && C_TYPE_SCOPE_RE.test(trimmed) && !trimmed.endsWith(";")) {
     state.pendingTypeScope = true;
   }
 
+  const special = scannerSpecialChars(lang);
   for (let i = 0; i < len; i++) {
     const c = body.charCodeAt(i);
-    const n = i + 1 < len ? body.charCodeAt(i + 1) : 0;
 
     if (state.commentDepth > 0) {
+      const n = i + 1 < len ? body.charCodeAt(i + 1) : 0;
       if (nestedComments && c === 47 && n === 42) { // /*
         state.commentDepth++;
         i++;
@@ -403,6 +449,7 @@ function scanCStyleLine(
     }
 
     if (state.multilineClose !== null) {
+      const n = i + 1 < len ? body.charCodeAt(i + 1) : 0;
       if (state.multilineEscape && c === 92) { // backslash escape
         i++;
         continue;
@@ -432,6 +479,17 @@ function scanCStyleLine(
       }
       continue;
     }
+
+    if (c >= 128 || special[c] === 0) {
+      // Ordinary code unit: no comment, string, brace or raw-string handling can apply on this line.
+      if (c > 32) {
+        hasCode = true;
+        prevNonSpace = c;
+        prevNonSpaceIdx = i;
+      }
+      continue;
+    }
+    const n = i + 1 < len ? body.charCodeAt(i + 1) : 0;
 
     if (c === 47 && n === 47) break; // // line comment
     if (c === 47 && n === 42) { // /* block comment
@@ -705,17 +763,20 @@ function matchCLine(
 
   if (!indented) {
     if (C_SINGLE_DECL_RE.test(trimmed)) return true;
-    // Multi-line function signature or header prototype: `static int foo(\n  int a\n) {`
-    if (C_QUALIFIED_SIG_START_RE.test(trimmed)) {
-      const tail = tailAfterBalancedParen(clean, spans, idx);
-      if (tail !== null && (tail.includes("{") || (isHeader && tail.startsWith(";")))) return true;
-    }
-    // Two-line return type + function name: previous non-empty line is a return type, current starts `name(`.
-    if (idx > 0 && C_CTOR_DTOR_START_RE.test(trimmed)) {
-      const prev = spans.body(idx - 1).replace(/\/\/.*$/, "").trim();
-      if (prev && !CONTROL_KW_RE.test(prev) && C_RETURN_TYPE_ONLY_RE.test(prev)) {
+    // Both signature matchers end in `\s*\(`, so a line without an opening paren can satisfy neither.
+    if (trimmed.includes("(")) {
+      // Multi-line function signature or header prototype: `static int foo(\n  int a\n) {`
+      if (C_QUALIFIED_SIG_START_RE.test(trimmed)) {
         const tail = tailAfterBalancedParen(clean, spans, idx);
         if (tail !== null && (tail.includes("{") || (isHeader && tail.startsWith(";")))) return true;
+      }
+      // Two-line return type + function name: previous non-empty line is a return type, current starts `name(`.
+      if (idx > 0 && C_CTOR_DTOR_START_RE.test(trimmed)) {
+        const prev = spans.body(idx - 1).replace(/\/\/.*$/, "").trim();
+        if (prev && !CONTROL_KW_RE.test(prev) && C_RETURN_TYPE_ONLY_RE.test(prev)) {
+          const tail = tailAfterBalancedParen(clean, spans, idx);
+          if (tail !== null && (tail.includes("{") || (isHeader && tail.startsWith(";")))) return true;
+        }
       }
     }
     return false;
@@ -723,7 +784,7 @@ function matchCLine(
 
   // Indented C++ declarations inside class/struct/namespace bodies (not deep inside function bodies).
   if (C_INDENTED_TYPE_RE.test(body)) return true;
-  if (braceBefore >= 1 && braceBefore <= 2 && (C_QUALIFIED_SIG_START_RE.test(trimmed) || C_CTOR_DTOR_START_RE.test(trimmed))) {
+  if (braceBefore >= 1 && braceBefore <= 2 && trimmed.includes("(") && (C_QUALIFIED_SIG_START_RE.test(trimmed) || C_CTOR_DTOR_START_RE.test(trimmed))) {
     // Reject obvious function calls like `foo(a, b);` in .c/.cpp; allow C++ constructors/methods inside type scopes
     // or qualified methods/header declarations.
     const tail = tailAfterBalancedParen(clean, spans, idx);
@@ -752,6 +813,34 @@ function isJsMethodTail(tail: string, isHeader: boolean): boolean {
   return false;
 }
 
+/**
+ * Cheap necessary shape for `JS_METHOD_START_RE`: 2-8 spaces or 1-3 tabs of indentation, then nothing but
+ * identifier characters, modifiers, `*`, `#`, `<…>` and whitespace up to the first `(`. It never rejects a line
+ * the regex accepts; non-ASCII units always pass so Unicode method names reach the regex.
+ */
+function jsMethodShape(body: string, lead: number, tabs: number): boolean {
+  let start: number;
+  if (tabs > 0) {
+    if (tabs > 3 || body.charCodeAt(tabs) === 32) return false;
+    start = tabs;
+  } else {
+    if (lead < 2 || lead > 8 || body.charCodeAt(lead) === 9) return false;
+    start = lead;
+  }
+  for (let i = start; i < body.length; i++) {
+    const c = body.charCodeAt(i);
+    if (c === 40) return true; // (
+    if (c >= 128 || c <= 32) continue;
+    if (JS_METHOD_FORBIDDEN[c] === 1) return false;
+    if (c === 60) { // <…>: generic arguments may contain any unit but `>`
+      const close = body.indexOf(">", i + 1);
+      if (close === -1) return false;
+      i = close;
+    }
+  }
+  return false;
+}
+
 function matchJsLine(
   clean: string,
   spans: SourceLines,
@@ -764,14 +853,21 @@ function matchJsLine(
 ): boolean {
   if (isMarkupScript && VUE_BLOCK_RE.test(trimmed)) return true;
   if (CONTROL_KW_RE.test(trimmed)) return false;
-  if (JS_DECL_RE.test(body)) return true;
-  // Multi-line arrow function: `export const fn = async (\n  a: number\n) =>`
-  if (JS_ARROW_START_RE.test(body)) {
-    const tail = tailAfterBalancedParen(clean, spans, idx);
-    if (tail !== null && tail.includes("=>")) return true;
+  const lead = leadingSpaces(body);
+  const c0 = lead < body.length ? body.charCodeAt(lead) : 0;
+  // Both declaration regexes anchor at `^ {0,4}` and continue with a fixed set of first code units.
+  if (lead <= 4 && JS_DECL_FIRST[c0] === 1) {
+    if (JS_DECL_RE.test(body)) return true;
+    // Multi-line arrow function: `export const fn = async (\n  a: number\n) =>`
+    if (JS_ARROW_FIRST[c0] === 1 && JS_ARROW_START_RE.test(body)) {
+      const tail = tailAfterBalancedParen(clean, spans, idx);
+      if (tail !== null && tail.includes("=>")) return true;
+    }
   }
   // Single- or multi-line class/object method: `  async execute(\n  ...\n): Promise<R> {`
-  if (braceBefore >= 1 && JS_METHOD_START_RE.test(body)) {
+  let tabs = 0;
+  if (lead === 0) while (tabs < body.length && body.charCodeAt(tabs) === 9) tabs++;
+  if (braceBefore >= 1 && jsMethodShape(body, lead, tabs) && JS_METHOD_START_RE.test(body)) {
     const tail = tailAfterBalancedParen(clean, spans, idx);
     if (tail !== null && isJsMethodTail(tail, isHeader)) return true;
   }

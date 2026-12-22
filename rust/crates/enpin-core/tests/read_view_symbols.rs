@@ -522,7 +522,7 @@ fn scripts_and_configs_skip_comment_lines_but_keep_declarations() {
 fn outline_matches_typescript_reference_for_repo_read_view_ts() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../src/read-view.ts");
     let text = std::fs::read_to_string(&path).expect("src/read-view.ts ships with this repository");
-    // The TypeScript `buildFileOutline` of itself: 32 symbols with these exact ranges.
+    // The TypeScript `buildFileOutline` of itself: 36 symbols with these exact ranges.
     let expected = [
         ("LineRange", 8, 13),
         ("NormalizedRange", 10, 13),
@@ -538,24 +538,28 @@ fn outline_matches_typescript_reference_for_repo_read_view_ts() {
         ("detectLang", 289, 296),
         ("CStyleState", 300, 317),
         ("isIdentChar", 319, 319),
-        ("canStartJsRegex", 326, 334),
-        ("skipJsRegexLiteral", 336, 346),
-        ("scanCStyleLine", 352, 567),
-        ("scanPythonLine", 570, 598),
-        ("tailAfterBalancedParen", 607, 647),
-        ("matchCLine", 693, 743),
-        ("isJsMethodTail", 745, 753),
-        ("matchJsLine", 755, 779),
-        ("matchJavaLine", 781, 795),
-        ("OutlineOptions", 800, 809),
-        ("OutlineHit", 811, 817),
-        ("buildFileOutline", 823, 1087),
-        ("SymbolReadOptions", 1089, 1093),
-        ("SymbolCandidate", 1095, 1101),
-        ("SymbolReadResult", 1103, 1110),
-        ("escapeRegExp", 1112, 1114),
-        ("extractSymbolCandidates", 1116, 1255),
-        ("extractSymbolView", 1261, 1320),
+        ("scannerSpecialChars", 328, 340),
+        ("leadingSpaces", 343, 347),
+        ("firstCodeTable", 349, 353),
+        ("canStartJsRegex", 371, 379),
+        ("skipJsRegexLiteral", 381, 391),
+        ("scanCStyleLine", 397, 625),
+        ("scanPythonLine", 628, 656),
+        ("tailAfterBalancedParen", 665, 705),
+        ("matchCLine", 751, 804),
+        ("isJsMethodTail", 806, 814),
+        ("jsMethodShape", 821, 842),
+        ("matchJsLine", 844, 875),
+        ("matchJavaLine", 877, 891),
+        ("OutlineOptions", 896, 905),
+        ("OutlineHit", 907, 913),
+        ("buildFileOutline", 919, 1183),
+        ("SymbolReadOptions", 1185, 1189),
+        ("SymbolCandidate", 1191, 1197),
+        ("SymbolReadResult", 1199, 1206),
+        ("escapeRegExp", 1208, 1210),
+        ("extractSymbolCandidates", 1212, 1351),
+        ("extractSymbolView", 1357, 1416),
     ];
     assert_symbols(&text, "src/read-view.ts", &expected);
     for name in ["extractSymbolView", "buildFileOutline", "scanCStyleLine", "matchJsLine", "push"] {
@@ -564,7 +568,7 @@ fn outline_matches_typescript_reference_for_repo_read_view_ts() {
         assert!(view.end_line.unwrap() > view.start_line.unwrap(), "{name} should span lines");
     }
     let rows = outline_rows(&text, "src/read-view.ts");
-    assert_eq!(rows.len(), 32, "outline rows must match the TypeScript reference count");
+    assert_eq!(rows.len(), 36, "outline rows must match the TypeScript reference count");
     assert!(
         rows[0].ends_with("export type LineRange = readonly [number, number];  [..13]"),
         "{}",
