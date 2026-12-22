@@ -69,7 +69,7 @@ function collectFiles(targetPath, acc, readErrors) {
 }
 
 function gitText(cwd, args) {
-  return execFileSync("git", args, { cwd, encoding: "utf8", windowsHide: true, maxBuffer: 16 * 1024 * 1024 });
+  return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], windowsHide: true, maxBuffer: 16 * 1024 * 1024 });
 }
 
 function gitBuffer(cwd, args) {
