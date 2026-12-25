@@ -555,19 +555,8 @@ export class NapiCoreSession {
   ): Promise<NapiWriteOutcome | null> {
     if (!this.isAvailable() || !this.loaded || this.sessionId === null) return null;
     if (signal?.aborted) throw makeAbortError();
-    const payloadJson = JSON.stringify(req);
-    if (!isForceAsyncEnabled()) {
-      const fastRaw = this.loaded.addon.invokeSync(this.sessionId, "pi_edit_general_try_fast", payloadJson);
-      const fastData = parseEnvelope<NapiWriteOutcome | { asyncRequired: true }>(fastRaw, req.dryRun !== true);
-      if (!("asyncRequired" in fastData && fastData.asyncRequired === true)) {
-        const out = fastData as NapiWriteOutcome;
-        if (!req.callerId && req.dryRun !== true && out.key && out.version) {
-          this.knownBaselines.set(out.key, out.version);
-        }
-        return out;
-      }
-    }
-    const raw = await this.loaded.addon.invokeAsync(this.sessionId, "pi_edit", payloadJson);
+    // Always run general edits on libuv workers so blocking path locks never stall the V8 event loop.
+    const raw = await this.loaded.addon.invokeAsync(this.sessionId, "pi_edit", JSON.stringify(req));
     const out = parseEnvelope<NapiWriteOutcome>(raw, req.dryRun !== true);
     if (!req.callerId && req.dryRun !== true && out.key && out.version) {
       this.knownBaselines.set(out.key, out.version);
@@ -581,19 +570,8 @@ export class NapiCoreSession {
   ): Promise<NapiWriteOutcome | null> {
     if (!this.isAvailable() || !this.loaded || this.sessionId === null) return null;
     if (signal?.aborted) throw makeAbortError();
-    const payloadJson = JSON.stringify(req);
-    if (!isForceAsyncEnabled() && req.content.length <= 64 * 1024) {
-      const fastRaw = this.loaded.addon.invokeSync(this.sessionId, "pi_write_try_fast", payloadJson);
-      const fastData = parseEnvelope<NapiWriteOutcome | { asyncRequired: true }>(fastRaw, true);
-      if (!("asyncRequired" in fastData && fastData.asyncRequired === true)) {
-        const out = fastData as NapiWriteOutcome;
-        if (!req.callerId && out.key && out.version) {
-          this.knownBaselines.set(out.key, out.version);
-        }
-        return out;
-      }
-    }
-    const raw = await this.loaded.addon.invokeAsync(this.sessionId, "pi_write", payloadJson);
+    // Always run writes on libuv workers so contended cooperative file locks never block V8.
+    const raw = await this.loaded.addon.invokeAsync(this.sessionId, "pi_write", JSON.stringify(req));
     const out = parseEnvelope<NapiWriteOutcome>(raw, true);
     if (!req.callerId && out.key && out.version) {
       this.knownBaselines.set(out.key, out.version);

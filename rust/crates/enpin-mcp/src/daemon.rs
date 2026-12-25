@@ -1124,7 +1124,7 @@ pub fn run_shared_client_proxy(
         if let Some(handle) = out_thread.take() {
             let _ = handle.join();
         }
-        let (new_reader, mut new_writer) = connect_and_handshake(&ep, handshake, true)?;
+        let (new_reader, mut new_writer) = connect_and_handshake(&ep, handshake, allow_spawn)?;
         let mut br = BufReader::with_capacity(64 * 1024, new_reader);
         // Replay cached `initialize` so the fresh daemon session restores client profile before
         // serving the next tool request, absorbing the duplicate initialize reply.

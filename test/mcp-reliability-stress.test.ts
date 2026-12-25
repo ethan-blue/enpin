@@ -10,6 +10,7 @@ import { createMcpDispatcher } from "../src/mcp/server";
 import { IncidentRecorder } from "../src/diagnostics/incidents";
 import { searchFiles } from "../src/grep-core";
 import { NapiCoreSession, resolveNativeNapiBinary, _resetNapiLoaderCacheForTests } from "../src/native-napi";
+import { withCooperativeFileLocks } from "../src/file-lock";
 import { inspectClients, resolveNativeMcpBinary, runSetup, verifyMcpSmoke } from "../src/setup/adapters";
 
 const RUST_BIN = process.env.ENPIN_RUST_MCP_BIN || resolveNativeMcpBinary(path.resolve("."));
@@ -317,6 +318,28 @@ describeRust("Rust MCP transport & shared daemon reliability stress", () => {
         }).stdout,
       );
       expect(st.activeClients).toBe(2);
+
+      // 3. Stopping the daemon must NOT cause an `auto` (AttachOnly) client to respawn a new daemon.
+      await sharedClient.close();
+      const stopRes = spawnSync(RUST_BIN!, ["--daemon-stop"], {
+        env: { ...process.env, ENPIN_DAEMON_ENDPOINT: endpoint },
+        encoding: "utf8",
+        windowsHide: true,
+        timeout: 5000,
+      });
+      expect(stopRes.status).toBe(0);
+
+      // Sending a frame after daemon stop must fail/close cleanly rather than spawning a daemon.
+      await expect(
+        autoAttached.call("tools/call", { name: "read", arguments: { path: "auto.c" } }, 3000),
+      ).rejects.toThrow();
+
+      const stAfter = spawnSync(RUST_BIN!, ["--daemon-status"], {
+        env: { ...process.env, ENPIN_DAEMON_ENDPOINT: endpoint },
+        encoding: "utf8",
+        windowsHide: true,
+      });
+      expect(stAfter.status).not.toBe(0);
     } finally {
       await Promise.all([sharedClient.close(), autoAttached?.close()].filter(Boolean));
     }
@@ -473,6 +496,10 @@ describeNapi("N-API bridge contract parity, search invalidation & fast paths", (
       expect(typeof pRes?.batchId).toBe("number");
       expect(pRes?.changedFiles).toHaveLength(2);
       expect(pRes?.changedFiles.map((f) => f.path).sort()).toEqual(["a.c", "b.c"]);
+      for (const cf of pRes!.changedFiles) {
+        expect(typeof cf.version).toBe("string");
+        expect(cf.version!.length).toBe(40);
+      }
 
       const gAfterPatch = await session.grep({ cwd: dir, pattern: "beta = 404", literal: true });
       expect(gAfterPatch?.matchCount).toBe(1);
@@ -491,6 +518,49 @@ describeNapi("N-API bridge contract parity, search invalidation & fast paths", (
       session.destroy();
     }
   });
+
+  it("keeps V8 event loop non-blocking when write() or editGeneral() contends on a cooperative file lock", async () => {
+    const file = path.join(dir, "contended.c");
+    writeFileSync(file, "int v = 1;\n", "utf8");
+    const session = new NapiCoreSession(dir);
+    try {
+      expect(session.isAvailable()).toBe(true);
+
+      for (const op of ["write", "editGeneral"] as const) {
+        let ticks = 0;
+        let lastTick = performance.now();
+        let maxGapMs = 0;
+        const timer = setInterval(() => {
+          const now = performance.now();
+          maxGapMs = Math.max(maxGapMs, now - lastTick);
+          lastTick = now;
+          ticks++;
+        }, 20);
+
+        let pendingOp: Promise<any> | null = null;
+        try {
+          await withCooperativeFileLocks([file], async () => {
+            pendingOp =
+              op === "write"
+                ? session.write({ absPath: file, content: "int v = 2;\n" })
+                : session.editGeneral({ absPath: file, wholeFile: "int v = 3;\n" });
+            // Hold lock for 250ms on the JS event loop: if N-API ran synchronously on main thread,
+            // this timer would freeze and deadlock until lock timeout instead of releasing cleanly.
+            await new Promise((r) => setTimeout(r, 250));
+          });
+          const res = await pendingOp!;
+          expect(res?.applied).toBe(true);
+          expect(ticks).toBeGreaterThanOrEqual(4);
+          expect(maxGapMs).toBeLessThan(150);
+        } finally {
+          clearInterval(timer);
+        }
+      }
+      expect(readFileSync(file, "utf8")).toBe("int v = 3;\n");
+    } finally {
+      session.destroy();
+    }
+  }, 15_000);
 });
 
 describe("Setup adapter --shared flag preservation and isolated native smoke test", () => {

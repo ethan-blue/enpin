@@ -18,7 +18,7 @@ use enpin_core::edit::{
     ExactEdit, HashlineEditOp,
 };
 use enpin_core::encoding::{normalize_encoding, LineEndingKind};
-use enpin_core::lock::normalize_path_key;
+use enpin_core::lock::canonical_lock_key;
 use enpin_core::read_view::{
     build_file_outline_from_symbols, extract_symbol_view_from_symbols, format_line_ranges,
     format_pi_read_view, slice_lines_bounded,
@@ -578,7 +578,7 @@ fn may_have_mutated_error(msg: &str) -> bool {
 }
 
 fn write_outcome_json(out: &WriteOutcome, path: &Path) -> Value {
-    let key = normalize_path_key(path);
+    let key = canonical_lock_key(path);
     let mut obj = serde_json::Map::with_capacity(12);
     obj.insert("applied".into(), Value::Bool(out.applied));
     obj.insert("changed".into(), Value::Bool(out.changed));
@@ -717,20 +717,6 @@ fn dispatch_inner(session: &NapiSession, op: &str, payload: &str) -> Result<Valu
                 }
             }
         }
-        "pi_edit_general_try_fast" => {
-            const SYNC_EDIT_MAX_BYTES: u64 = 64 * 1024;
-            let req: PiEditReq = serde_json::from_str(payload)
-                .map_err(|e| format!("[INVALID_INPUT; not_applied] Invalid pi_edit_general_try_fast payload: {e}"))?;
-            let path = PathBuf::from(req.abs_path.as_ref());
-            let payload_len = req.patch.as_ref().map_or(0, |s| s.len())
-                + req.whole_file.as_ref().map_or(0, |s| s.len());
-            if payload_len > SYNC_EDIT_MAX_BYTES as usize
-                || !CharsetStore::is_small_regular_for_sync_read(&path, SYNC_EDIT_MAX_BYTES)
-            {
-                return Ok(json!({ "asyncRequired": true }));
-            }
-            execute_pi_general_edit(session, &req)
-        }
         "pi_edit" => {
             let req: PiEditReq = serde_json::from_str(payload)
                 .map_err(|e| format!("[INVALID_INPUT; not_applied] Invalid pi_edit payload: {e}"))?;
@@ -764,21 +750,6 @@ fn dispatch_inner(session: &NapiSession, op: &str, payload: &str) -> Result<Valu
                 }
             }
             execute_pi_general_edit(session, &req)
-        }
-        "pi_write_try_fast" => {
-            const SYNC_WRITE_MAX_BYTES: usize = 64 * 1024;
-            let req: PiWriteReq = serde_json::from_str(payload)
-                .map_err(|e| format!("[INVALID_INPUT; not_applied] Invalid pi_write_try_fast payload: {e}"))?;
-            let path = PathBuf::from(req.abs_path.as_ref());
-            if req.content.len() > SYNC_WRITE_MAX_BYTES {
-                return Ok(json!({ "asyncRequired": true }));
-            }
-            if let Ok(meta) = std::fs::symlink_metadata(&path) {
-                if !meta.file_type().is_file() || meta.len() > SYNC_WRITE_MAX_BYTES as u64 {
-                    return Ok(json!({ "asyncRequired": true }));
-                }
-            }
-            execute_pi_write(session, &req)
         }
         "pi_write" => {
             let req: PiWriteReq = serde_json::from_str(payload)
@@ -817,7 +788,7 @@ fn dispatch_inner(session: &NapiSession, op: &str, payload: &str) -> Result<Valu
                     if !dry_run {
                         session.search.invalidate_path(&abs);
                     }
-                    let key = normalize_path_key(&abs);
+                    let key = canonical_lock_key(&abs);
                     let restored_version = if item.action == "restored" {
                         session.store.lookup_baseline(&key, None)
                     } else {
@@ -873,7 +844,7 @@ fn dispatch_inner(session: &NapiSession, op: &str, payload: &str) -> Result<Valu
                 } else {
                     target_abs
                 };
-                let key = normalize_path_key(&final_abs);
+                let key = canonical_lock_key(&final_abs);
                 let version = if f.action == "delete" || f.action == "deleted" {
                     None
                 } else {
@@ -1493,8 +1464,8 @@ mod tests {
         assert_eq!(g0["ok"], true);
         assert_eq!(g0["data"]["matchCount"], 1);
 
-        // pi_write_try_fast returns camelCase bytesOnDisk + key + undoId and invalidates SearchEngine
-        let w = dispatch_op(&session, "pi_write_try_fast", &json!({ "absPath": abs, "content": "int alpha = 77;\n" }).to_string());
+        // pi_write returns camelCase bytesOnDisk + key + undoId and invalidates SearchEngine
+        let w = dispatch_op(&session, "pi_write", &json!({ "absPath": abs, "content": "int alpha = 77;\n" }).to_string());
         assert_eq!(w["ok"], true);
         assert_eq!(w["data"]["applied"], true);
         assert!(w["data"]["bytesOnDisk"].as_u64().unwrap() > 0);
@@ -1504,7 +1475,7 @@ mod tests {
         let g1 = dispatch_op(&session, "pi_grep", &json!({ "cwd": cwd, "pattern": "alpha = 77", "literal": true }).to_string());
         assert_eq!(g1["data"]["matchCount"], 1);
 
-        // pi_apply_patch (multi-file) returns applied + batchId + changedFiles and invalidates SearchEngine
+        // pi_apply_patch (multi-file) returns applied + batchId + changedFiles (with canonical baseline versions) and invalidates SearchEngine
         let file2 = dir.join("unit2.c");
         std::fs::write(&file2, "int beta = 2;\n").expect("seed second file");
         let patch = "*** Begin Patch\n*** Update File: unit.c\n@@\n-int alpha = 77;\n+int alpha = 88;\n*** Update File: unit2.c\n@@\n-int beta = 2;\n+int beta = 99;\n*** End Patch";
@@ -1513,7 +1484,9 @@ mod tests {
         assert_eq!(p["data"]["applied"], true);
         assert!(p["data"]["batchId"].is_u64());
         assert_eq!(p["data"]["changedFiles"][0]["path"], "unit.c");
+        assert!(p["data"]["changedFiles"][0]["version"].is_string());
         assert_eq!(p["data"]["changedFiles"][1]["path"], "unit2.c");
+        assert!(p["data"]["changedFiles"][1]["version"].is_string());
 
         let g2 = dispatch_op(&session, "pi_grep", &json!({ "cwd": cwd, "pattern": "alpha = 88", "literal": true }).to_string());
         assert_eq!(g2["data"]["matchCount"], 1);
