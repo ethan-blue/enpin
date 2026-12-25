@@ -30,7 +30,7 @@ import { detectSupportedImageMimeType } from "./encoding/mime";
 import { readPiShellSettings } from "./pi-settings";
 import { makeTranscodingShellOperations, _resetOsEncodingCache } from "./shell";
 import { evaluateShellGuard } from "./shell-guard";
-import { systemNoteFor } from "./sysnote";
+import { piSystemNoteFor } from "./sysnote";
 import { clearEncodingNotes, drainEncodingNotes, drainShellNotes, pushEncodingNote, notesToSuffix } from "./notify";
 import { runCharsetInit, runCharsetScan, tokenizeCommandArgs, PRESET_TEMPLATES } from "./scaffold";
 import {
@@ -115,9 +115,10 @@ export default function (pi: ExtensionAPI) {
   });
   pi.registerTool({
     ...read,
+    label: "read (enpin)",
     description:
-      "Read a text or image file (encoding-aware). Use outline=true or ranges=[[a,b],...] on large files; hashlines=true for edit anchors.",
-    promptSnippet: "Read files (outline, ranges, hashlines, multi-encoding)",
+      "[enpin] Read a text or image file (encoding-aware). Use outline=true or ranges=[[a,b],...] on large files; hashlines=true for edit anchors.",
+    promptSnippet: "Read files via enpin (outline, ranges, hashlines, multi-encoding)",
     promptGuidelines: undefined,
     parameters: readParams as unknown as typeof read.parameters,
     prepareArguments: normalizeReadArgs as unknown as typeof read.prepareArguments,
@@ -499,8 +500,9 @@ export default function (pi: ExtensionAPI) {
   });
   pi.registerTool({
     ...writeDef,
-    description: "Write a file (creates parent dirs; preserves encoding/BOM/EOL).",
-    promptSnippet: "Write a file (encoding-safe)",
+    label: "write (enpin)",
+    description: "[enpin] Write a file (creates parent dirs; preserves encoding/BOM/EOL).",
+    promptSnippet: "Write a file via enpin (encoding-safe)",
     promptGuidelines: undefined,
     parameters: writeParams as unknown as typeof writeDef.parameters,
     prepareArguments: aliasFilePath as unknown as typeof writeDef.prepareArguments,
@@ -540,15 +542,36 @@ export default function (pi: ExtensionAPI) {
       };
     },
   });
-  pi.registerTool(createCharsetEditDefinition(cwd, scope, napiCore));
-  pi.registerTool(createApplyPatchDefinition(cwd, scope));
+  const editDef = createCharsetEditDefinition(cwd, scope, napiCore);
+  pi.registerTool({
+    ...editDef,
+    label: "edit (enpin)",
+    description: `[enpin] ${editDef.description}`,
+    promptSnippet: "Edit one file via enpin (hashlines, edits[], patch, wholeFile)",
+  });
+  const applyPatchDef = createApplyPatchDefinition(cwd, scope);
+  pi.registerTool({
+    ...applyPatchDef,
+    label: "apply_patch (enpin)",
+    description: `[enpin] ${applyPatchDef.description}`,
+    promptSnippet: "Multi-file patch via enpin (Codex/Hashline/Aider/diff)",
+  });
 
-  pi.registerTool(createEncodingGrepDefinition(cwd, nativeClient, napiCore));
+  const grepDef = createEncodingGrepDefinition(cwd, nativeClient, napiCore);
+  pi.registerTool({
+    ...grepDef,
+    label: "grep (enpin)",
+    description: `[enpin] ${grepDef.description}`,
+    promptSnippet: "Multi-encoding search via enpin (filesOnly, hashlines)",
+  });
 
-  let notePromise: Promise<string | null> | null = null;
-  const noteOnce = () => {
-    if (!notePromise) notePromise = systemNoteFor(cwd);
-    return notePromise;
+  let notePromise: Promise<string> | null = null;
+  const noteOnce = (baseCwd: string) => {
+    if (baseCwd === cwd) {
+      if (!notePromise) notePromise = piSystemNoteFor(cwd);
+      return notePromise;
+    }
+    return piSystemNoteFor(baseCwd);
   };
 
   const resetAllCaches = () => {
@@ -840,10 +863,16 @@ export default function (pi: ExtensionAPI) {
     }
   });
 
-  pi.on("before_agent_start", async (event) => {
-    const note = await noteOnce();
+  pi.on("before_agent_start", async (event, ctx) => {
+    const note = await noteOnce(ctx?.cwd || cwd);
     if (!note) return undefined;
-    return { systemPrompt: event.systemPrompt + "\n\n" + note };
+    const base = event.systemPrompt ?? "";
+    const missing = note
+      .split("\n")
+      .filter((line) => line && !base.includes(line))
+      .join("\n");
+    if (!missing) return undefined;
+    return { systemPrompt: base ? `${base}\n\n${missing}` : missing };
   });
 
   pi.on("tool_call", async (event, ctx) => {

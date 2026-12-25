@@ -10,7 +10,7 @@
 
 | 宿主 | 形式 | 注册文件（`enpin setup` / `doctor`） | 托管路由规则 |
 |---|---|---|---|
-| Pi（`@earendil-works/pi-coding-agent`） | **A. 原生扩展**，通过 `pi install npm:enpin` 安装。保留 Pi 内置工具名（`read`、`write`、`edit`、`apply_patch`、`grep`），新增 `shellGuard` 与 `/enpin*` 命令 | `~/.pi/agent/settings.json`（`packages`），或 `$PI_CODING_AGENT_DIR/settings.json` | `native`：扩展覆盖内置文件工具，并加载内置的 `skills/enpin-rules` |
+| Pi（`@earendil-works/pi-coding-agent`） | **A. 原生扩展**，通过 `pi install npm:enpin` 安装。原地接管 Pi 内置工具（`read`、`write`、`edit`、`apply_patch`、`grep`）并添加 `[enpin]` 描述标识，新增 `shellGuard` 与 `/enpin*` 命令 | `~/.pi/agent/settings.json`（`packages`），或 `$PI_CODING_AGENT_DIR/settings.json` | `native`：注入常驻 Pi 身份提示（零配置模式亦生效）及按需 `.enpin.json` 规则，并加载内置的 `skills/enpin-rules` |
 | Pi | **B. 直接 MCP**：以 `--client pi` 启动的 `mcpServers.enpin`，暴露四个工具（`read`、`edit`、`grep`、`write`）。必须配置 `toolExposure`，见第 2 节 | `~/.pi/agent/mcp.json`，或 `$PI_CODING_AGENT_DIR/mcp.json` | 可选的 `~/.pi/agent/APPEND_SYSTEM.md` 引导（`mcp__enpin__read` + `expectedVersion`）；`enpin setup` 从不写入 Pi 的文件 |
 | Codex CLI/IDE（`codex`） | Stdio MCP | `~/.codex/config.toml`（遵循 `CODEX_HOME`） | `~/.codex` 以及每个 `~/.codex_*` 配置目录下的 `AGENTS.md` |
 | Antigravity CLI（`agy`） | Stdio MCP | `~/.gemini/config/mcp_config.json` | `~/.gemini/GEMINI.md` |
@@ -18,6 +18,8 @@
 | Cursor | Stdio MCP | `~/.cursor/mcp.json` | 不适用：Cursor 读取按工作区划分的 `.cursor/rules`，而非单一全局 Markdown 文件 |
 
 Pi 只能选择 A、B 之一。当 `settings.json` 列出了 `enpin` **且** `mcp.json` 注册了服务器时，`enpin doctor` 会报告 `Conflicting Pi extension and MCP registrations; keep one Enpin integration`；残留的 `pi-charset` 包会被报告为 degraded 并附带移除命令（`pi remove npm:pi-charset`）；旧版 `mcpServers.pi-charset` 键必须改名为 `enpin`。
+
+在 **形态 A（Pi 原生扩展）** 下，Pi 内置的 `read`、`write`、`edit`、`apply_patch`、`grep` **就是** `enpin`，并已直接声明给模型（不经 `tool_search` 延迟加载）。要求使用 `enpin`、`enpin MCP` 或 `mcp__enpin__*` 的提示或跨智能体规则直接对应这些内置工具，无需调用 `tool_search("enpin")`。在 **形态 B（Pi 直接 MCP）** 及外部 MCP 宿主（Codex、Antigravity、Claude Code、Cursor）下，同一内核通过 `enpin-mcp` 的短工具名暴露（`read`、`write`、`edit`、`grep`、`patch`、`check`、`fix`，在按服务名加前缀的宿主中为 `mcp__enpin__*`）。
 
 `enpin setup` 只注册 Codex、Antigravity、Claude Code 与 Cursor（默认处理所有检测到的宿主，可用 `--clients` 缩小范围）。它写入永久绝对的 `node` + `tools/enpin-mcp.mjs` 路径（或原生 `enpin-mcp` 二进制）并附带 `--client <id>`，保留已有 `enpin` 条目上的所有无关键，把带时间戳的备份保存在 `%LOCALAPPDATA%\enpin\setup-backups`（Windows）/ `~/Library/Application Support/enpin/setup-backups`（macOS）/ `$XDG_STATE_HOME/enpin/setup-backups`（Linux），并在隔离临时目录中验证 GBK + CRLF 的 read/edit/undo 回环。它要求 Node `>= 22.19.0`。
 

@@ -6,7 +6,7 @@ When a team maintains a permanent legacy-encoded codebase (such as GBK embedded 
 
 `enpin` solves this with **one shared core, two runtime form factors, and one Git commit gate** reading the same repository `.enpin.json`:
 
-1. **Native Pi Extension (`src/index.ts`)**: Preserves Pi’s built-in tool names and `shellGuard` interception. Routes `read`, exact `edit`, `grep`, and their `/enpin-undo` through the in-process Rust N-API addon (`enpin-napi`) directly inside `node.exe` when available, with persistent child (`NativeCharsetClient`) and TypeScript (`src/operations.ts`) fallbacks.
+1. **Native Pi Extension (`src/index.ts`)**: Overrides Pi's built-in `read`, `write`, `edit`, `apply_patch`, and `grep` in place (marking every tool description with `[enpin]` and injecting a brief always-on Pi identity note on `before_agent_start`, even in zero-config mode) alongside `shellGuard` interception and `/enpin*` commands. Routes `read`, exact `edit`, `grep`, and their `/enpin-undo` through the in-process Rust N-API addon (`enpin-napi`) directly inside `node.exe` when available, with persistent child (`NativeCharsetClient`) and TypeScript (`src/operations.ts`) fallbacks.
 2. **Same-Core Stdio MCP Server (`enpin-mcp`)**: Ships compiled standard ESM in `dist/` (runs cleanly when installed inside `node_modules/enpin/` with **no external MCP SDK dependencies** and **optional Pi peer dependencies** so standalone installs do not pull in Pi). Exposes the exact same deterministic byte classifier, Gate 1/2/3 write protection, SHA-1 baselines & request-level `expectedVersion` concurrency, Windows atomic retry replacement, 4 edit modes, multi-file `apply_patch`, multi-encoding `grep`, bounded views, controlled EOL/encoding repair, and zero-side-effect dry-run undo to **Codex**, **Antigravity**, **Claude Code**, **Cursor**, and **Windsurf**.
 3. **Git Pre-Commit Encoding Gate (`enpin install-hook`)**: Runs on the exact same compiled core (`dist/`), inspects actual Git index stage-0 blobs (`--staged`, handling Chinese/special paths via `-z` and honoring `.gitattributes` + `core.hooksPath`), and blocks damaged bytes, mixed CRLF/LF, or encoding drift before they enter Git history.
 
@@ -41,6 +41,18 @@ npx enpin mcp-config --client cursor --local
 npx enpin mcp-config --client antigravity
 npx enpin mcp-config --client claude
 ```
+
+### Pi native extension vs. MCP clients (multi-agent tool mapping)
+
+In multi-client setups (such as orchestrators running Codex, Antigravity, Claude Code, and Pi against the same repository), **Pi should use the native extension (`~/.pi/agent/settings.json` `packages`) without duplicating `enpin` in `~/.pi/agent/mcp.json`**, while non-Pi hosts connect to `enpin-mcp`:
+
+| Client / Form | Registration | Read / Search / Edit / Write / Patch | Check / Fix / Undo |
+| --- | --- | --- | --- |
+| Pi — Native extension (recommended) | `~/.pi/agent/settings.json` (`packages`) | Built-in `read`, `grep`, `edit`, `write`, `apply_patch` (all `[enpin]`) | `/enpin`, `/enpin-explain`, `/enpin-normalize-eol`, `/enpin-convert`, `/enpin-undo` |
+| Pi — Direct MCP | `~/.pi/agent/mcp.json` (`--client pi`, `direct`) | `mcp__enpin__read`, `mcp__enpin__grep`, `mcp__enpin__edit`, `mcp__enpin__write` | Optional (`patch`, `check`, `fix` if exposed) or `enpin` CLI |
+| Codex / Antigravity / Claude Code / Cursor | Client MCP config (`enpin-mcp`) | MCP `read`, `grep`, `edit`, `write`, `patch` (e.g. `mcp__enpin__*`) | MCP `check`, `fix` (includes `undo`) |
+
+Because Pi's native extension registers `read`, `write`, `edit`, `apply_patch`, and `grep` as direct built-in tools (not deferred MCP tools), `tool_search("enpin")` will not list a separate MCP server—and does not need to. Each overridden tool description starts with `[enpin]`, and `enpin` injects a concise always-on Pi identity note so prompts or shared rules mentioning `enpin`, `enpin MCP`, or `mcp__enpin__*` route straight to Pi's built-in tools even when no `.enpin.json` file exists.
 
 ### Pi direct MCP
 
@@ -181,7 +193,7 @@ enpin install-hook --strict-eol
 
 Run this from a persistent local installation of enpin. The generated hook invokes the recorded bundled CLI directly. If that path is missing or unreadable, it blocks the commit locally without contacting a package registry. Restore or relink the local installation, then rerun the installer with the same policy flags to refresh a recognized managed hook. If the flags would change the policy, including by omitting a previous flag, the installer preserves the existing hook and prints the exact refresh flags. Unknown or hand-edited hooks are not refreshed automatically. Use `--force` only after reviewing an intentional replacement.
 
-- **Declare agent rules in project `AGENTS.md` / `GEMINI.md`**: MCP `instructions` guide tool choice but cannot disable host-native tools on their own; instruct Codex and Antigravity explicitly to use `enpin` MCP tools for source files and keep the Git `pre-commit` hook active as the final gate.
+- **Declare agent rules in project `AGENTS.md` / `GEMINI.md`**: MCP `instructions` guide tool choice but cannot disable host-native tools on their own; instruct Codex and Antigravity explicitly to use `enpin` MCP tools for source files and keep the Git `pre-commit` hook active as the final gate. Shared rules that say "use `enpin` / `enpin` MCP" work across all hosts: MCP clients invoke `enpin-mcp` (`mcp__enpin__*`), while Pi with the native extension satisfies the rule through its built-in `[enpin]` tools directly.
 
 ---
 

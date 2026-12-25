@@ -6,7 +6,7 @@
 
 `enpin` 提供**一套共享内核 + 双形态接入 + 一道 Git 提交硬门禁**，全部读取仓库根目录的同一份 `.enpin.json`：
 
-1. **Pi 原生扩展（`src/index.ts`）**：保留 Pi 内置工具名与 `shellGuard` 拦截。默认通过进程内原生 Rust N-API 插件（`enpin-napi`）在 `node.exe` 内直接执行 `read`、精确 `edit`、`grep` 与对应 `/enpin-undo`，同时保留常驻子进程（`NativeCharsetClient`）与本地 TypeScript 回退链路。
+1. **Pi 原生扩展（`src/index.ts`）**：原地接管 Pi 内置的 `read`、`write`、`edit`、`apply_patch` 与 `grep`（各工具描述均以 `[enpin]` 开头，并在 `before_agent_start` 注入简洁的常驻 Pi 身份提示，零配置模式同样生效），同时提供 `shellGuard` 拦截与 `/enpin*` 命令。默认通过进程内原生 Rust N-API 插件（`enpin-napi`）在 `node.exe` 内直接执行 `read`、精确 `edit`、`grep` 与对应 `/enpin-undo`，同时保留常驻子进程（`NativeCharsetClient`）与本地 TypeScript 回退链路。
 2. **同源 Stdio MCP 服务（`enpin-mcp`）**：随包发布编译后的纯标准 ESM 产物（`dist/`），在 `node_modules/enpin/` 安装后直接启动运行（**无外部 MCP SDK 依赖、Pi peer 依赖全部标记为可选、独立安装无需拉取 Pi**）。向 **Codex**、**Antigravity**、**Claude Code**、**Cursor** 与 **Windsurf** 暴露同一套确定性字节分类、三道写入安全门、SHA-1 读基线与请求级 `expectedVersion` 并发控制、Windows 原子重试替换、四种编辑模式、多文件 `apply_patch`、多编码 `grep`、严格字节预算视图、受控换行/转码修复与零副作用 `dryRun` 撤销。
 3. **Git Pre-Commit 编码质检钩子（`enpin install-hook`）**：复用同一份 `dist/` 核心，直接校验 Git 暂存区 stage-0 快照（`--staged`，以 `-z` 完整支持中文及特殊文件名并感知 `.gitattributes` 与 `core.hooksPath`），在提交入库前拦住损坏字节、混合 CRLF/LF 或编码漂移。
 
@@ -41,6 +41,18 @@ npx enpin mcp-config --client cursor --local
 npx enpin mcp-config --client antigravity
 npx enpin mcp-config --client claude
 ```
+
+### Pi 原生扩展与 MCP 客户端的工具映射（多智能体协同）
+
+在多客户端协同环境（例如同时编排 Codex、Antigravity、Claude Code 与 Pi 操作同一仓库）中，**Pi 推荐使用原生扩展（`~/.pi/agent/settings.json` 的 `packages`），且不要在 `~/.pi/agent/mcp.json` 中重复注册 `enpin`**，而其余非 Pi 宿主接入 `enpin-mcp`：
+
+| 客户端 / 接入形式 | 注册位置 | 读取 / 搜索 / 编辑 / 写入 / 补丁 | 检查 / 修复 / 撤销 |
+| --- | --- | --- | --- |
+| Pi — 原生扩展（推荐） | `~/.pi/agent/settings.json`（`packages`） | 内置 `read`、`grep`、`edit`、`write`、`apply_patch`（均带 `[enpin]` 标识） | `/enpin`、`/enpin-explain`、`/enpin-normalize-eol`、`/enpin-convert`、`/enpin-undo` |
+| Pi — 直连 MCP | `~/.pi/agent/mcp.json`（`--client pi`，`direct`） | `mcp__enpin__read`、`mcp__enpin__grep`、`mcp__enpin__edit`、`mcp__enpin__write` | 可选（暴露 `patch`、`check`、`fix` 时）或 `enpin` CLI |
+| Codex / Antigravity / Claude Code / Cursor | 各客户端 MCP 配置（`enpin-mcp`） | MCP `read`、`grep`、`edit`、`write`、`patch`（如 `mcp__enpin__*`） | MCP `check`、`fix`（含 `undo`） |
+
+由于 Pi 原生扩展将 `read`、`write`、`edit`、`apply_patch`、`grep` 直接注册为内置工具（而非经 `tool_search` 延迟发现的 MCP 工具），`tool_search("enpin")` 不会查到独立的 MCP 服务，也无需查找。每个被接管的工具描述都以 `[enpin]` 开头，且 `enpin` 会注入简短的常驻 Pi 身份提示；即使仓库里没有 `.enpin.json`，提到 `enpin`、`enpin MCP` 或 `mcp__enpin__*` 的共享提示也会直接走 Pi 内置工具。
 
 ### Pi 直连 MCP
 
@@ -181,7 +193,7 @@ enpin install-hook --strict-eol
 
 请使用持久的本地 enpin 安装。生成的钩子只调用记录的本地 CLI；路径丢失或不可读时会直接拦截提交，不访问软件包仓库。修复或重新链接本地安装后，请带上原有的全部策略参数再运行命令，更新可识别的托管钩子。参数不同或漏掉原有参数时，安装器保留旧钩子，并给出原样更新所需的参数。无法识别或手工修改过的钩子不会自动更新。只有确认要替换时才使用 `--force`。
 
-- **在项目级 `AGENTS.md` / `GEMINI.md` 写明红线**：MCP `instructions` 仅用于引导模型工具选择，不能自动禁用宿主原生文件工具；请配合项目规则与 Git `pre-commit` 钩子形成闭环防线。
+- **在项目级 `AGENTS.md` / `GEMINI.md` 写明红线**：MCP `instructions` 仅用于引导模型工具选择，不能自动禁用宿主原生文件工具；请配合项目规则与 Git `pre-commit` 钩子形成闭环防线。要求“使用 `enpin` / `enpin` MCP”的共享规则可跨所有宿主复用：MCP 客户端调用 `enpin-mcp`（`mcp__enpin__*`），而启用原生扩展的 Pi 直接通过带 `[enpin]` 标识的内置工具满足同一约束。
 
 ---
 

@@ -112,8 +112,9 @@ Restart Pi after creating `.enpin.json`.
 ## 4. Post-Install Verification
 
 1. Run `/enpin-status` in Pi to confirm the installed Enpin version and the active mode or `.enpin.json` path.
-2. Edit a Chinese comment in a GBK file, then run `/enpin-scan` (or `node <PKG_DIR>/tools/scan-encoding.mjs <file>`) and verify the file remains `cjk/GBK`.
-3. Optionally scan for pre-existing damaged files (`U+FFFD` or `锟斤拷`):
+2. Confirm how Pi routes `enpin` tools: when installed as a native Pi extension (`~/.pi/agent/settings.json` `packages`), `enpin` overrides Pi's built-in `read`, `write`, `edit`, `apply_patch`, and `grep` directly (each description starts with `[enpin]`, and an always-on identity note is injected even in zero-config mode). Do **not** register `enpin` in `~/.pi/agent/mcp.json` at the same time. In multi-client setups where prompts ask to use `enpin` or `enpin MCP`, Pi calls its built-in file tools directly rather than searching for `mcp__enpin__*` via `tool_search("enpin")`; see [MCP and multi-agent](./MCP-AND-MULTI-AGENT.md) for the full Pi-native vs. MCP-client mapping.
+3. Edit a Chinese comment in a GBK file, then run `/enpin-scan` (or `node <PKG_DIR>/tools/scan-encoding.mjs <file>`) and verify the file remains `cjk/GBK`.
+4. Optionally scan for pre-existing damaged files (`U+FFFD` or `锟斤拷`):
    ```text
    /enpin-scan --damaged
    ```

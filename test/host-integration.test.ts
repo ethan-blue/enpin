@@ -41,6 +41,9 @@ function hostPkgVersion(): string {
 
 interface CapturedTool {
   name: string;
+  label?: string;
+  description?: string;
+  promptSnippet?: string;
   execute: (id: string, input: Record<string, unknown>, ...rest: unknown[]) => Promise<{
     content?: { type: string; text?: string }[];
     isError?: boolean;
@@ -92,6 +95,10 @@ describe("扩展注册与工具调用", () => {
     const { piStub, tools, commands } = makeFakePi();
     register(piStub as never);
     expect([...tools.keys()].sort()).toEqual(["apply_patch", "edit", "grep", "read", "write"]);
+    for (const tool of tools.values()) {
+      expect(tool.description?.startsWith("[enpin] "), `${tool.name} description`).toBe(true);
+      expect(tool.promptSnippet, `${tool.name} promptSnippet`).toMatch(/\benpin\b/i);
+    }
     const names = [
       "enpin",
       "enpin-convert",
@@ -242,6 +249,25 @@ describe("discoverAndLoadExtensions 加载器集成", () => {
     const result = await discoverAndLoadExtensions([extPath], root, root);
     expect(result.errors).toEqual([]);
     expect(result.extensions.length).toBeGreaterThan(0);
+
+    // Verify loaded extension tools and before_agent_start handler carry enpin identity.
+    const ext = result.extensions[0] as {
+      tools?: Map<string, { definition?: { description?: string; promptSnippet?: string } }>;
+      handlers?: Map<string, ((event: any, ctx?: any) => Promise<any>)[]>;
+    };
+    if (ext?.tools instanceof Map) {
+      for (const name of ["read", "write", "edit", "apply_patch", "grep"]) {
+        const def = ext.tools.get(name)?.definition;
+        expect(def?.description?.startsWith("[enpin] "), `loaded ${name}.description`).toBe(true);
+        expect(def?.promptSnippet, `loaded ${name}.promptSnippet`).toMatch(/\benpin\b/i);
+      }
+    }
+    const startHandlers = ext?.handlers?.get("before_agent_start");
+    if (Array.isArray(startHandlers) && startHandlers.length > 0) {
+      const out = await startHandlers[0]({ type: "before_agent_start", systemPrompt: "Base" }, { cwd: root });
+      expect(out?.systemPrompt).toMatch(/native extension/i);
+      expect(out?.systemPrompt).toMatch(/do not search for MCP tools/i);
+    }
   });
 });
 

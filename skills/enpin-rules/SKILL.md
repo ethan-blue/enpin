@@ -8,9 +8,17 @@ license: MIT
 
 Follow these rules whenever working in a repository with non-UTF-8 files (`GBK`, `GB18030`, `Big5`, `Shift_JIS`, `EUC-KR`, `ISO-8859-1`, `UTF-16`) or strict `CRLF` / `LF` conventions.
 
-## 1. File Tool Boundaries
+## 1. File Tool Boundaries & Host Mapping
 
-- **Always read, edit, and write source files via Pi's `read`, `edit`, `apply_patch`, and `write` tools**, and search via `grep`. When running through `enpin-mcp`, `tools/list` exposes the short names `read`, `write`, `edit`, `grep`, `patch` (`apply_patch`), `check`, and `fix` (for example `mcp__enpin__read` in host permission rules; migrate legacy `mcp__enpin__enpin_*` / `mcp__charset__*` rules and reconnect if cached), while Pi's built-in tools remain unchanged. On large files, prefer `read(outline=true)` / `read(ranges=[[a,b],...])` and `grep(filesOnly=true)` / `grep(hashlines=true)` paired with `edit(hashlines=...)` or `apply_patch` (`*** Hashline File:`) to minimize tokens and round-trips.
+- **Pi native extension (`~/.pi/agent/settings.json` `packages`)**: Pi's built-in `read`, `write`, `edit`, `apply_patch`, and `grep` **ARE** `enpin` (each description starts with `[enpin]`, and no separate `enpin` entry belongs in `mcp.json`). When a prompt or shared rule asks to use `enpin`, `enpin MCP`, or `mcp__enpin__*`, call Pi's built-in tools directly—never run `tool_search("enpin")` or claim `enpin` is unloaded.
+- **MCP clients (Codex, Antigravity, Claude Code, Cursor, or Pi direct MCP)**: `enpin-mcp` exposes the short tool names `read`, `write`, `edit`, `grep`, `patch` (`apply_patch`), `check`, and `fix` in `tools/list` (for example `mcp__enpin__read` in host prefixes/permission rules; migrate legacy `mcp__enpin__enpin_*` / `mcp__charset__*` rules and reconnect if cached).
+
+| Host / Integration | File & Search Tools | Maintenance / Undo |
+| --- | --- | --- |
+| Pi native extension | Built-in `read`, `write`, `edit`, `apply_patch`, `grep` (`[enpin]`) | `/enpin`, `/enpin-explain`, `/enpin-normalize-eol`, `/enpin-convert`, `/enpin-undo` |
+| MCP clients (`enpin-mcp`) | MCP `read`, `write`, `edit`, `patch`, `grep` (e.g. `mcp__enpin__*`) | MCP `check`, `fix` (includes `undo`) |
+
+- **Prefer bounded reads and anchored edits on large files**: use `read(outline=true)` / `read(ranges=[[a,b],...])` and `grep(filesOnly=true)` / `grep(hashlines=true)` paired with `edit(hashlines=...)` or `apply_patch` / `patch` (`*** Hashline File:`) to minimize tokens and round-trips.
 - **Never write or rewrite source files through shell commands** (`echo >`, `cat <<EOF >`, `sed -i`, `perl -pi`, `Set-Content`, `Out-File`, or one-off Python/Node scripts). Shell writes bypass `enpin`'s byte classifier, line-ending preservation, and write safety gates, silently converting `GBK` files to `UTF-8` or corrupting non-ASCII bytes.
 - **Never run `iconv` or manually convert file encodings** unless the user explicitly asks to migrate a file's encoding.
 

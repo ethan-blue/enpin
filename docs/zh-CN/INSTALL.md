@@ -111,9 +111,10 @@ node <PKG_DIR>/tools/scan-encoding.mjs . --init
 
 ## 4. 安装后验证
 
-1. **状态检查**：在 Pi 会话中输入 `/enpin-status`，确认显示 当前安装的 Enpin 版本 及生效的模式或 `.enpin.json` 路径。
-2. **读写验证**：修改工程内一个 GBK 文件的中文注释，执行 `/enpin-scan`（或 `node <PKG_DIR>/tools/scan-encoding.mjs <文件路径>`），确认编码仍为 `cjk/GBK`。
-3. **历史受损文件排查（可选）**：
+1. **状态检查**：在 Pi 会话中输入 `/enpin-status`，确认显示当前安装的 Enpin 版本及生效的模式或 `.enpin.json` 路径。
+2. **确认 Pi 工具路由**：以 Pi 原生扩展形式安装（`~/.pi/agent/settings.json` 的 `packages`）时，`enpin` 直接接管 Pi 内置的 `read`、`write`、`edit`、`apply_patch` 与 `grep`（各工具描述均以 `[enpin]` 开头，且即使在零配置模式下也会注入常驻身份提示）。请勿同时在 `~/.pi/agent/mcp.json` 中重复注册 `enpin`。在多客户端协同场景下，当提示要求使用 `enpin` 或 `enpin MCP` 时，Pi 直接调用上述内置文件工具即可，无需通过 `tool_search("enpin")` 查找 `mcp__enpin__*`；完整的 Pi 原生扩展与 MCP 客户端工具映射见 [MCP 与多智能体](./MCP-AND-MULTI-AGENT.md)。
+3. **读写验证**：修改工程内一个 GBK 文件的中文注释，执行 `/enpin-scan`（或 `node <PKG_DIR>/tools/scan-encoding.mjs <文件路径>`），确认编码仍为 `cjk/GBK`。
+4. **历史受损文件排查（可选）**：
    ```text
    /enpin-scan --damaged
    ```
