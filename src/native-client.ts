@@ -142,10 +142,18 @@ export class NativeCharsetClient {
     registerGlobalExitHook();
   }
 
+  private isCircuitBreakerOpen(now = Date.now()): boolean {
+    this.crashTimestamps = this.crashTimestamps.filter((t) => now - t < MAX_CRASHES_WINDOW_MS);
+    return this.crashTimestamps.length >= MAX_CRASHES_IN_WINDOW;
+  }
+
   status(): NativeClientStatus {
+    const breakerReason = !this.disabledReason && !this.closed && this.isCircuitBreakerOpen()
+      ? "disabled after repeated child exits"
+      : null;
     const fallback = this.disabledReason ?? (this.closed
       ? "client closed"
-      : this.lastNativeFailed ? "last native attempt failed; eligible calls may retry" : null);
+      : breakerReason ?? (this.lastNativeFailed ? "last native attempt failed; eligible calls may retry" : null));
     const running = this.proc !== null && this.proc.exitCode === null
       && this.proc.signalCode === null && this.verifiedVersion === PLUGIN_VERSION;
     return {
@@ -176,10 +184,7 @@ export class NativeCharsetClient {
 
   private async startAndHandshake(): Promise<boolean> {
     if (this.closed || this.disabledReason || !this.binaryPath) return false;
-    const now = Date.now();
-    this.crashTimestamps = this.crashTimestamps.filter((t) => now - t < MAX_CRASHES_WINDOW_MS);
-    if (this.crashTimestamps.length >= MAX_CRASHES_IN_WINDOW) {
-      this.disabledReason = "disabled after repeated child exits";
+    if (this.isCircuitBreakerOpen()) {
       return false;
     }
 

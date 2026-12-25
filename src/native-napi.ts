@@ -86,6 +86,7 @@ export interface NapiWriteOutcome {
   readonly bom: boolean;
   readonly eol: string;
   readonly bytesOnDisk: number;
+  readonly key?: string;
   readonly undoId?: number;
 }
 
@@ -110,26 +111,57 @@ export interface NapiJournalSummary {
   readonly afterBytes?: number | null;
 }
 
+export interface NapiGrepCursor {
+  readonly afterPath?: string;
+  readonly afterLine?: number;
+}
+
 export interface NapiGrepResult {
   readonly text: string;
   readonly filesSearched: number;
   readonly matchCount: number;
   readonly truncated: boolean;
   readonly matchLimitReached: boolean;
+  readonly bytesLimitReached?: boolean;
   readonly usedIndex: boolean;
+  readonly mode?: string;
+  readonly nextCursor?: NapiGrepCursor | null;
 }
 
 export interface NapiApplyPatchResult {
   readonly applied: boolean;
+  readonly changed?: boolean;
   readonly summary: string;
   readonly batchId?: number | null;
   readonly changedFiles: readonly {
     readonly op: string;
+    readonly action?: string;
     readonly path: string;
+    readonly movedTo?: string | null;
+    readonly key?: string;
     readonly version?: string | null;
     readonly encoding?: string | null;
     readonly eol?: string | null;
   }[];
+}
+
+export interface NapiCheckResult {
+  readonly path: string;
+  readonly key: string;
+  readonly version: string;
+  readonly encoding: string;
+  readonly bom: boolean;
+  readonly eol: string;
+  readonly bytes: number;
+  readonly candidates: readonly string[];
+  readonly differentGbkText: boolean;
+}
+
+export interface NapiFixResult {
+  readonly changed?: boolean;
+  readonly message?: string;
+  readonly files?: readonly string[];
+  readonly batchId?: number | null;
 }
 
 export interface NapiSessionStatus {
@@ -191,8 +223,17 @@ function loadRawAddon(packageRoot?: string): { path: string; addon: RawNapiAddon
     return null;
   }
   try {
-    const req = createRequire(import.meta.url);
-    const loaded = req(binPath) as Partial<RawNapiAddon>;
+    let loaded: Partial<RawNapiAddon>;
+    if (binPath.toLowerCase().endsWith(".node")) {
+      const req = createRequire(import.meta.url);
+      loaded = req(binPath) as Partial<RawNapiAddon>;
+    } else {
+      // Node's `require()` only invokes dlopen for `.node` extensions; `.dll`/`.so`/`.dylib`
+      // from `rust/target/release` or explicit `ENPIN_NAPI_BIN` must be loaded via `process.dlopen`.
+      const mod = { exports: {} as Partial<RawNapiAddon> };
+      process.dlopen(mod as unknown as NodeModule, binPath);
+      loaded = mod.exports;
+    }
     if (
       typeof loaded?.version !== "function" ||
       typeof loaded?.createSession !== "function" ||
@@ -306,12 +347,23 @@ export function mapRustCoreError(rawMessage: string): Error {
   });
 }
 
-function parseEnvelope<T>(rawJson: string): T {
+function parseEnvelope<T>(rawJson: unknown, mayHaveMutated = false): T {
+  if (typeof rawJson !== "string") {
+    throw mapRustCoreError(
+      mayHaveMutated
+        ? "[ENGINE_ERROR; uncertain] Native bridge returned a non-string response. Re-read the target before retrying."
+        : "[ENGINE_ERROR; not_applied] Native bridge returned a non-string response.",
+    );
+  }
   const parsed = JSON.parse(rawJson) as { ok?: boolean; data?: T; error?: string };
   if (!parsed || parsed.ok !== true) {
     throw mapRustCoreError(parsed?.error || "[ENGINE_ERROR; not_applied] Native N-API call failed.");
   }
   return parsed.data as T;
+}
+
+function isForceAsyncEnabled(): boolean {
+  return ((process.env.ENPIN_NAPI_FORCE_ASYNC ?? process.env.PI_CHARSET_NAPI_FORCE_ASYNC) ?? "").trim() === "1";
 }
 
 const LIVE_SESSIONS = new Set<NapiCoreSession>();
@@ -374,15 +426,16 @@ export class NapiCoreSession {
     if (!this.isAvailable() || !this.loaded || this.sessionId === null) return null;
     if (signal?.aborted) throw makeAbortError();
     const raw = await this.loaded.addon.invokeAsync(this.sessionId, op, JSON.stringify(payload));
+    const readOnly = op === "pi_read" || op === "pi_grep" || op === "pi_check";
     // A dispatched mutation may already be durable. Preserve its outcome and undo state.
-    if (signal?.aborted && (op === "pi_read" || op === "pi_grep")) throw makeAbortError();
-    return parseEnvelope<T>(raw);
+    if (signal?.aborted && readOnly) throw makeAbortError();
+    return parseEnvelope<T>(raw, !readOnly);
   }
 
-  private invokeSync<T>(op: string, payload: unknown): T | null {
+  private invokeSync<T>(op: string, payload: unknown, mayHaveMutated = false): T | null {
     if (!this.isAvailable() || !this.loaded || this.sessionId === null) return null;
     const raw = this.loaded.addon.invokeSync(this.sessionId, op, JSON.stringify(payload));
-    return parseEnvelope<T>(raw);
+    return parseEnvelope<T>(raw, mayHaveMutated);
   }
 
   async read(
@@ -403,8 +456,22 @@ export class NapiCoreSession {
     },
     signal?: AbortSignal,
   ): Promise<NapiReadResult | null> {
-    const res = await this.invokeAsync<NapiReadResult>("pi_read", req, signal);
-    if (res && !req.callerId) {
+    if (!this.isAvailable() || !this.loaded || this.sessionId === null) return null;
+    if (signal?.aborted) throw makeAbortError();
+    const payloadJson = JSON.stringify(req);
+    if (!isForceAsyncEnabled()) {
+      const fastRaw = this.loaded.addon.invokeSync(this.sessionId, "pi_read_try_fast", payloadJson);
+      const fastData = parseEnvelope<NapiReadResult | { asyncRequired: true }>(fastRaw, false);
+      if (!("asyncRequired" in fastData && fastData.asyncRequired === true)) {
+        const res = fastData as NapiReadResult;
+        if (!req.callerId) this.knownBaselines.set(res.key, res.version);
+        return res;
+      }
+    }
+    const raw = await this.loaded.addon.invokeAsync(this.sessionId, "pi_read", payloadJson);
+    if (signal?.aborted) throw makeAbortError();
+    const res = parseEnvelope<NapiReadResult>(raw, false);
+    if (!req.callerId) {
       this.knownBaselines.set(res.key, res.version);
     }
     return res;
@@ -424,24 +491,7 @@ export class NapiCoreSession {
     },
     signal?: AbortSignal,
   ): Promise<NapiReadResult | null> {
-    if (!this.isAvailable() || !this.loaded || this.sessionId === null) return null;
-    if (signal?.aborted) throw makeAbortError();
-    const payload = { ...req, piFormat: true };
-    const payloadJson = JSON.stringify(payload);
-    if (((process.env.ENPIN_NAPI_FORCE_ASYNC ?? process.env.PI_CHARSET_NAPI_FORCE_ASYNC) ?? "").trim() !== "1") {
-      const fastRaw = this.loaded.addon.invokeSync(this.sessionId, "pi_read_try_fast", payloadJson);
-      const fastData = parseEnvelope<NapiReadResult | { asyncRequired: true }>(fastRaw);
-      if (!("asyncRequired" in fastData && fastData.asyncRequired === true)) {
-        const res = fastData as NapiReadResult;
-        if (!req.callerId) this.knownBaselines.set(res.key, res.version);
-        return res;
-      }
-    }
-    const raw = await this.loaded.addon.invokeAsync(this.sessionId, "pi_read", payloadJson);
-    if (signal?.aborted) throw makeAbortError();
-    const res = parseEnvelope<NapiReadResult>(raw);
-    if (!req.callerId) this.knownBaselines.set(res.key, res.version);
-    return res;
+    return this.read({ ...req, piFormat: true }, signal);
   }
 
   /** Try executing a <=64 KiB uncontended cached edit synchronously; returns null if async dispatch is needed. */
@@ -458,9 +508,9 @@ export class NapiCoreSession {
   ): NapiPiEditOutcome | null {
     if (!this.isAvailable() || !this.loaded || this.sessionId === null) return null;
     if (signal?.aborted) throw makeAbortError();
-    if (((process.env.ENPIN_NAPI_FORCE_ASYNC ?? process.env.PI_CHARSET_NAPI_FORCE_ASYNC) ?? "").trim() === "1") return null;
+    if (isForceAsyncEnabled()) return null;
     const fastRaw = this.loaded.addon.invokeSync(this.sessionId, "pi_edit_try_fast", JSON.stringify(req));
-    const fastData = parseEnvelope<NapiPiEditOutcome | { busy: true }>(fastRaw);
+    const fastData = parseEnvelope<NapiPiEditOutcome | { busy: true }>(fastRaw, true);
     if ("busy" in fastData && fastData.busy === true) return null;
     const out = fastData as NapiPiEditOutcome;
     if (!req.callerId) this.knownBaselines.set(out.key, out.version);
@@ -484,7 +534,7 @@ export class NapiCoreSession {
     if (fast) return fast;
     const raw = await this.loaded.addon.invokeAsync(this.sessionId, "pi_edit", JSON.stringify(req));
     // Report the actual commit result even if cancellation raced the worker.
-    const out = parseEnvelope<NapiPiEditOutcome>(raw);
+    const out = parseEnvelope<NapiPiEditOutcome>(raw, true);
     if (!req.callerId) this.knownBaselines.set(out.key, out.version);
     return out;
   }
@@ -497,18 +547,58 @@ export class NapiCoreSession {
       patch?: string;
       wholeFile?: string;
       expectedVersion?: string;
+      expectedPlanVersion?: string;
+      dryRun?: boolean;
       callerId?: string;
     },
     signal?: AbortSignal,
   ): Promise<NapiWriteOutcome | null> {
-    return this.invokeAsync<NapiWriteOutcome>("pi_edit", req, signal);
+    if (!this.isAvailable() || !this.loaded || this.sessionId === null) return null;
+    if (signal?.aborted) throw makeAbortError();
+    const payloadJson = JSON.stringify(req);
+    if (!isForceAsyncEnabled()) {
+      const fastRaw = this.loaded.addon.invokeSync(this.sessionId, "pi_edit_general_try_fast", payloadJson);
+      const fastData = parseEnvelope<NapiWriteOutcome | { asyncRequired: true }>(fastRaw, req.dryRun !== true);
+      if (!("asyncRequired" in fastData && fastData.asyncRequired === true)) {
+        const out = fastData as NapiWriteOutcome;
+        if (!req.callerId && req.dryRun !== true && out.key && out.version) {
+          this.knownBaselines.set(out.key, out.version);
+        }
+        return out;
+      }
+    }
+    const raw = await this.loaded.addon.invokeAsync(this.sessionId, "pi_edit", payloadJson);
+    const out = parseEnvelope<NapiWriteOutcome>(raw, req.dryRun !== true);
+    if (!req.callerId && req.dryRun !== true && out.key && out.version) {
+      this.knownBaselines.set(out.key, out.version);
+    }
+    return out;
   }
 
   async write(
     req: { absPath: string; content: string; expectedVersion?: string; callerId?: string },
     signal?: AbortSignal,
   ): Promise<NapiWriteOutcome | null> {
-    return this.invokeAsync<NapiWriteOutcome>("pi_write", req, signal);
+    if (!this.isAvailable() || !this.loaded || this.sessionId === null) return null;
+    if (signal?.aborted) throw makeAbortError();
+    const payloadJson = JSON.stringify(req);
+    if (!isForceAsyncEnabled() && req.content.length <= 64 * 1024) {
+      const fastRaw = this.loaded.addon.invokeSync(this.sessionId, "pi_write_try_fast", payloadJson);
+      const fastData = parseEnvelope<NapiWriteOutcome | { asyncRequired: true }>(fastRaw, true);
+      if (!("asyncRequired" in fastData && fastData.asyncRequired === true)) {
+        const out = fastData as NapiWriteOutcome;
+        if (!req.callerId && out.key && out.version) {
+          this.knownBaselines.set(out.key, out.version);
+        }
+        return out;
+      }
+    }
+    const raw = await this.loaded.addon.invokeAsync(this.sessionId, "pi_write", payloadJson);
+    const out = parseEnvelope<NapiWriteOutcome>(raw, true);
+    if (!req.callerId && out.key && out.version) {
+      this.knownBaselines.set(out.key, out.version);
+    }
+    return out;
   }
 
   async undo(
@@ -551,17 +641,41 @@ export class NapiCoreSession {
       filesOnly?: boolean;
       hashlines?: boolean;
       bypassIndex?: boolean;
+      page?: NapiGrepCursor;
     },
     signal?: AbortSignal,
   ): Promise<NapiGrepResult | null> {
     return this.invokeAsync<NapiGrepResult>("pi_grep", req, signal);
   }
 
+  async check(absPath: string, signal?: AbortSignal): Promise<NapiCheckResult | null> {
+    return this.invokeAsync<NapiCheckResult>("pi_check", { absPath }, signal);
+  }
+
+  async fix(
+    req: { action: "normalize_eol" | "convert" | "auto_fix_eol"; absPath: string; to?: string; bom?: boolean; dryRun?: boolean },
+    signal?: AbortSignal,
+  ): Promise<NapiFixResult | null> {
+    const res = await this.invokeAsync<NapiFixResult>("pi_fix", req, signal);
+    if (res && !req.dryRun && (res.changed || (res.files && res.files.length > 0))) {
+      this.knownBaselines.clear();
+    }
+    return res;
+  }
+
   async applyPatch(
     req: { cwd: string; patch: string; expectedVersions?: Record<string, string>; callerId?: string },
     signal?: AbortSignal,
   ): Promise<NapiApplyPatchResult | null> {
-    return this.invokeAsync<NapiApplyPatchResult>("pi_apply_patch", req, signal);
+    const res = await this.invokeAsync<NapiApplyPatchResult>("pi_apply_patch", req, signal);
+    if (res && !req.callerId) {
+      for (const f of res.changedFiles) {
+        if (!f.key) continue;
+        if (f.version) this.knownBaselines.set(f.key, f.version);
+        else this.knownBaselines.delete(f.key);
+      }
+    }
+    return res;
   }
 
   syncBaselineIfNeeded(key: string, version: string, callerId?: string): void {
@@ -578,6 +692,8 @@ export class NapiCoreSession {
   }
 
   invalidatePath(absPath: string): void {
+    const norm = process.platform === "win32" ? path.resolve(absPath).toLowerCase() : path.resolve(absPath);
+    this.knownBaselines.delete(norm);
     if (!this.isAvailable()) return;
     try {
       this.invokeSync("pi_invalidate_path", { absPath });

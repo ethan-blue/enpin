@@ -13,7 +13,7 @@
 //! - Automatically elects a single daemon instance on concurrent launch, auto-exits when idle,
 //!   and fails open transparently to standalone in-process execution if local IPC is unavailable.
 
-use crate::{serve_session, Pools, ServerState, SERVER_VERSION};
+use crate::{read_next_frame_into, serve_session, Pools, ServerState, SERVER_VERSION};
 use enpin_core::encoding::{normalize_encoding, LineEndingKind};
 use enpin_core::lock::os_user_digest16;
 use enpin_core::search::SearchEngine;
@@ -27,6 +27,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const DEFAULT_IDLE_SECS: u64 = 600;
+const MAX_HANDSHAKE_LINE_BYTES: u64 = 64 * 1024;
+#[cfg(windows)]
+const PIPE_LISTEN_BACKLOG: usize = 8;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -39,12 +42,36 @@ pub struct SessionHandshake {
     pub prefer_legacy_over_utf8: bool,
 }
 
-// The daemon cannot change process-wide write settings per session.
+// The daemon cannot change process-wide write, diagnostics, thread-budget, or binary-identity
+// settings per session; clients with a different policy digest cleanly run isolated/standalone.
 fn policy_digest() -> String {
     let mut policy = SERVER_VERSION.as_bytes().to_vec();
+    policy.push(0);
+    // Include canonical executable identity so rebuilt binaries of the same version never collide
+    // with an older running daemon binary.
+    if let Ok(exe) = std::env::current_exe() {
+        let canon = std::fs::canonicalize(&exe).unwrap_or(exe);
+        policy.extend_from_slice(canon.as_os_str().as_encoded_bytes());
+        policy.push(0);
+        if let Ok(meta) = std::fs::metadata(&canon) {
+            policy.extend_from_slice(&meta.len().to_le_bytes());
+            if let Ok(mtime) = meta.modified() {
+                if let Ok(dur) = mtime.duration_since(UNIX_EPOCH) {
+                    policy.extend_from_slice(&dur.as_nanos().to_le_bytes());
+                }
+            }
+        }
+    }
+    policy.push(0);
     for key in [
-        "ENPIN_DURABILITY", "ENPIN_LOCK_DIR", "ENPIN_LOCK_TIMEOUT_MS",
-        "ENPIN_RECOVERY_ROOT", "ENPIN_RECOVERY_WAL", "ENPIN_RESCUE_LATE_ADS",
+        "ENPIN_DURABILITY",
+        "ENPIN_LOCK_DIR",
+        "ENPIN_LOCK_TIMEOUT_MS",
+        "ENPIN_RECOVERY_ROOT",
+        "ENPIN_RECOVERY_WAL",
+        "ENPIN_RESCUE_LATE_ADS",
+        "ENPIN_DIAGNOSTICS",
+        "ENPIN_DIAGNOSTICS_DIR",
     ] {
         let value = std::env::var_os(key).or_else(|| std::env::var_os(key.replacen("ENPIN_", "PI_CHARSET_", 1)));
         policy.push(u8::from(value.is_some()));
@@ -52,6 +79,11 @@ fn policy_digest() -> String {
             policy.extend_from_slice(value.as_encoded_bytes());
         }
         policy.push(0);
+    }
+    let rayon_threads = std::env::var_os("RAYON_NUM_THREADS");
+    policy.push(u8::from(rayon_threads.is_some()));
+    if let Some(value) = rayon_threads {
+        policy.extend_from_slice(value.as_encoded_bytes());
     }
     enpin_core::store::sha1_hex(&policy)
 }
@@ -123,6 +155,7 @@ mod transport {
     use std::ffi::c_void;
     use std::io::{self, Read, Write};
     use std::os::windows::ffi::OsStrExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
     const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
@@ -137,11 +170,16 @@ mod transport {
     const GENERIC_READ: u32 = 0x8000_0000;
     const GENERIC_WRITE: u32 = 0x4000_0000;
     const OPEN_EXISTING: u32 = 3;
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
     const ERROR_IO_PENDING: u32 = 997;
     const ERROR_PIPE_CONNECTED: u32 = 535;
     const ERROR_BROKEN_PIPE: u32 = 109;
     const ERROR_PIPE_BUSY: u32 = 231;
+    const ERROR_NO_DATA: u32 = 232;
+    const ERROR_PIPE_NOT_CONNECTED: u32 = 233;
     const ERROR_ACCESS_DENIED: u32 = 5;
+    const WAIT_OBJECT_0: u32 = 0;
+    const WAIT_ABANDONED: u32 = 0x0000_0080;
     const WAIT_TIMEOUT: u32 = 258;
     const INFINITE: u32 = 0xFFFF_FFFF;
 
@@ -199,7 +237,11 @@ mod transport {
         ) -> i32;
         fn CreateEventW(sec: *const c_void, manual_reset: i32, initial: i32, name: *const u16) -> *mut c_void;
         fn ResetEvent(handle: *mut c_void) -> i32;
+        fn SetEvent(handle: *mut c_void) -> i32;
+        fn CreateMutexW(sec: *const c_void, initial_owner: i32, name: *const u16) -> *mut c_void;
+        fn ReleaseMutex(handle: *mut c_void) -> i32;
         fn WaitForSingleObject(handle: *mut c_void, ms: u32) -> u32;
+        fn WaitForMultipleObjects(count: u32, handles: *const *mut c_void, wait_all: i32, ms: u32) -> u32;
         fn CancelIoEx(handle: *mut c_void, ov: *mut Overlapped) -> i32;
         fn CancelSynchronousIo(thread: *mut c_void) -> i32;
         fn FlushFileBuffers(handle: *mut c_void) -> i32;
@@ -212,9 +254,46 @@ mod transport {
         std::ffi::OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
     }
 
+    pub struct SpawnGuard {
+        handle: *mut c_void,
+        acquired: bool,
+    }
+
+    impl SpawnGuard {
+        /// Serialize concurrent daemon auto-spawns per endpoint so an 8-client burst spawns one
+        /// daemon instead of 8 competing processes.
+        pub fn acquire(endpoint: &str, timeout_ms: u32) -> Option<Self> {
+            let digest = &enpin_core::store::sha1_hex(endpoint.as_bytes())[..16];
+            let name = to_wide(&format!(r"Local\enpin-daemon-spawn-{digest}"));
+            let h = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+            if h.is_null() {
+                return None;
+            }
+            let wait = unsafe { WaitForSingleObject(h, timeout_ms) };
+            let acquired = wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED;
+            if !acquired {
+                unsafe { CloseHandle(h) };
+                return None;
+            }
+            Some(Self { handle: h, acquired })
+        }
+    }
+
+    impl Drop for SpawnGuard {
+        fn drop(&mut self) {
+            unsafe {
+                if self.acquired {
+                    let _ = ReleaseMutex(self.handle);
+                }
+                CloseHandle(self.handle);
+            }
+        }
+    }
+
     pub struct OwnedPipe {
         handle: *mut c_void,
         is_server: bool,
+        connected: AtomicBool,
     }
     unsafe impl Send for OwnedPipe {}
     unsafe impl Sync for OwnedPipe {}
@@ -247,7 +326,7 @@ mod transport {
         fn drop(&mut self) {
             use std::os::windows::io::AsRawHandle;
             unsafe {
-                if self.is_server {
+                if self.is_server && self.connected.load(Ordering::Acquire) {
                     // The drain blocks on the client, so it runs on a helper that owns the handle
                     // from here to `CloseHandle`. The raw handle crosses threads as a `usize`
                     // because pointers are `!Send`.
@@ -300,6 +379,32 @@ mod transport {
         }
     }
 
+    /// Manual-reset Win32 event shared across daemon threads to wake the overlapped acceptor
+    /// immediately on `--daemon-stop` or idle timeout without racing against `PIPE_LISTEN_BACKLOG`.
+    pub struct ShutdownEvent(*mut c_void);
+    unsafe impl Send for ShutdownEvent {}
+    unsafe impl Sync for ShutdownEvent {}
+    impl ShutdownEvent {
+        pub fn new() -> io::Result<Self> {
+            let h = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+            if h.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self(h))
+        }
+
+        pub fn signal(&self) {
+            unsafe {
+                let _ = SetEvent(self.0);
+            }
+        }
+    }
+    impl Drop for ShutdownEvent {
+        fn drop(&mut self) {
+            unsafe { CloseHandle(self.0); }
+        }
+    }
+
     /// One pipe end with a reusable completion event. Creating an event per overlapped call costs two kernel
     /// transitions per read or write; the event is reset before each call instead.
     pub struct PipeReader {
@@ -335,6 +440,11 @@ mod transport {
         }
     }
 
+    #[inline]
+    fn is_pipe_eof(err: u32) -> bool {
+        matches!(err, ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED | ERROR_NO_DATA)
+    }
+
     impl Read for PipeReader {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             if buf.is_empty() {
@@ -355,19 +465,19 @@ mod transport {
                 return Ok(got as usize);
             }
             let err = unsafe { GetLastError() };
-            if err == ERROR_BROKEN_PIPE {
+            if is_pipe_eof(err) {
                 return Ok(0);
             }
             if err != ERROR_IO_PENDING {
                 return Err(io::Error::from_raw_os_error(err as i32));
             }
-            unsafe { WaitForSingleObject(ev, INFINITE) };
+            // GetOverlappedResult(..., bWait = TRUE) waits on ov.h_event internally.
             let ok2 = unsafe { GetOverlappedResult(self.pipe.handle, &mut ov, &mut got, 1) };
             if ok2 != 0 {
                 return Ok(got as usize);
             }
             let err2 = unsafe { GetLastError() };
-            if err2 == ERROR_BROKEN_PIPE {
+            if is_pipe_eof(err2) {
                 return Ok(0);
             }
             Err(io::Error::from_raw_os_error(err2 as i32))
@@ -397,7 +507,6 @@ mod transport {
             if err != ERROR_IO_PENDING {
                 return Err(io::Error::from_raw_os_error(err as i32));
             }
-            unsafe { WaitForSingleObject(ev, INFINITE) };
             let ok2 = unsafe { GetOverlappedResult(self.pipe.handle, &mut ov, &mut wrote, 1) };
             if ok2 != 0 {
                 return Ok(wrote as usize);
@@ -435,10 +544,14 @@ mod transport {
             }
             return Err(io::Error::from_raw_os_error(err as i32));
         }
-        Ok(OwnedPipe { handle: h, is_server: true })
+        Ok(OwnedPipe {
+            handle: h,
+            is_server: true,
+            connected: AtomicBool::new(false),
+        })
     }
 
-    pub fn wait_for_client(pipe: &OwnedPipe) -> io::Result<()> {
+    pub fn wait_for_client(pipe: &OwnedPipe, shutdown: Option<&ShutdownEvent>) -> io::Result<bool> {
         let ev = AutoEvent::new()?;
         let mut ov = Overlapped {
             internal: 0,
@@ -449,19 +562,42 @@ mod transport {
         };
         let ok = unsafe { ConnectNamedPipe(pipe.handle, &mut ov) };
         if ok != 0 {
-            return Ok(());
+            pipe.connected.store(true, Ordering::Release);
+            return Ok(true);
         }
         let err = unsafe { GetLastError() };
         if err == ERROR_PIPE_CONNECTED {
-            return Ok(());
+            pipe.connected.store(true, Ordering::Release);
+            return Ok(true);
         }
         if err != ERROR_IO_PENDING {
             return Err(io::Error::from_raw_os_error(err as i32));
         }
-        unsafe { WaitForSingleObject(ev.0, INFINITE) };
+        if let Some(sd) = shutdown {
+            let handles = [ev.0, sd.0];
+            let waited = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
+            if waited == WAIT_OBJECT_0 + 1 {
+                // Cancel the overlapped ConnectNamedPipe and drain it before `ov` leaves the stack.
+                let mut dummy = 0u32;
+                unsafe {
+                    let _ = CancelIoEx(pipe.handle, &mut ov);
+                    let _ = GetOverlappedResult(pipe.handle, &mut ov, &mut dummy, 1);
+                }
+                return Ok(false);
+            }
+            if waited != WAIT_OBJECT_0 {
+                let mut dummy = 0u32;
+                unsafe {
+                    let _ = CancelIoEx(pipe.handle, &mut ov);
+                    let _ = GetOverlappedResult(pipe.handle, &mut ov, &mut dummy, 1);
+                }
+                return Err(io::Error::last_os_error());
+            }
+        }
         let mut dummy = 0u32;
         if unsafe { GetOverlappedResult(pipe.handle, &mut ov, &mut dummy, 1) } != 0 {
-            return Ok(());
+            pipe.connected.store(true, Ordering::Release);
+            return Ok(true);
         }
         Err(io::Error::last_os_error())
     }
@@ -482,7 +618,11 @@ mod transport {
                 )
             };
             if h != INVALID_HANDLE_VALUE && !h.is_null() {
-                let arc = Arc::new(OwnedPipe { handle: h, is_server: false });
+                let arc = Arc::new(OwnedPipe {
+                    handle: h,
+                    is_server: false,
+                    connected: AtomicBool::new(true),
+                });
                 return Ok((
                     PipeReader { pipe: Arc::clone(&arc), event: None },
                     PipeWriter { pipe: arc, event: None },
@@ -494,7 +634,14 @@ mod transport {
                 if rem == 0 {
                     return Err(io::Error::new(io::ErrorKind::TimedOut, "Named pipe busy"));
                 }
-                unsafe { WaitNamedPipeW(wide.as_ptr(), rem.min(100)) };
+                let waited = unsafe { WaitNamedPipeW(wide.as_ptr(), rem.min(50)) };
+                if waited == 0 {
+                    let wait_err = unsafe { GetLastError() };
+                    if wait_err == ERROR_FILE_NOT_FOUND {
+                        return Err(io::Error::from_raw_os_error(wait_err as i32));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
                 continue;
             }
             return Err(io::Error::from_raw_os_error(err as i32));
@@ -583,6 +730,18 @@ mod transport {
         let stream = UnixStream::connect(endpoint)?;
         let writer = stream.try_clone()?;
         Ok((stream, writer))
+    }
+
+    pub struct SpawnGuard {
+        _file: std::fs::File,
+    }
+
+    impl SpawnGuard {
+        pub fn acquire(endpoint: &str, _timeout_ms: u32) -> Option<Self> {
+            acquire_bind_lock(&PathBuf::from(format!("{endpoint}.spawn.lock")))
+                .ok()
+                .map(|file| Self { _file: file })
+        }
     }
 
     pub fn split_stream(stream: UnixStream) -> io::Result<(PipeReader, PipeWriter)> {
@@ -691,6 +850,12 @@ fn spawn_detached_daemon(endpoint: &str) -> io::Result<()> {
             .chain(std::iter::once(0))
             .collect();
 
+        let cwd_wide: Vec<u16> = std::env::temp_dir()
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
         let mut si: StartupInfoW = unsafe { std::mem::zeroed() };
         si.cb = std::mem::size_of::<StartupInfoW>() as u32;
         let mut pi: ProcessInformation = unsafe { std::mem::zeroed() };
@@ -704,7 +869,7 @@ fn spawn_detached_daemon(endpoint: &str) -> io::Result<()> {
                 0, // bInheritHandles = FALSE (never inherit client stdout/stderr pipes!)
                 CREATE_NO_WINDOW | DETACHED_PROCESS,
                 std::ptr::null(),
-                std::ptr::null(),
+                cwd_wide.as_ptr(), // Never pin the spawning client's workspace/temp directory.
                 &si,
                 &mut pi,
             )
@@ -733,6 +898,7 @@ fn spawn_detached_daemon(endpoint: &str) -> io::Result<()> {
         cmd.arg("--daemon")
             .arg("--daemon-endpoint")
             .arg(endpoint)
+            .current_dir(std::env::temp_dir())
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
@@ -770,56 +936,125 @@ pub fn control_daemon(command: &str, endpoint_override: Option<&str>) -> io::Res
     let mut line = String::new();
     let mut br = BufReader::new(reader);
     br.read_line(&mut line)?;
-    serde_json::from_str(line.trim()).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    drop(br);
+    drop(writer);
+    let val: Value = serde_json::from_str(line.trim())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    if command == "stop" {
+        // Wait briefly for the daemon acceptor to drop its listening endpoint so callers can
+        // immediately restart or remove watched temporary directories without racing shutdown.
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline {
+            match transport::connect_client(&ep, 10) {
+                Ok(_) => std::thread::sleep(Duration::from_millis(15)),
+                Err(_) => break,
+            }
+        }
+    }
+    Ok(val)
 }
 
-/// Attach a stdio MCP client to the shared local daemon (auto-spawning the daemon on demand).
-/// Returns `Ok(())` when the proxied session finishes cleanly on stdin EOF, or `Err` if local
-/// daemon attachment failed so the caller can fall back seamlessly to standalone mode.
-pub fn run_shared_client_proxy(
+fn connect_or_spawn_daemon(ep: &str, allow_spawn: bool) -> io::Result<(transport::PipeReader, transport::PipeWriter)> {
+    // Fast path: warm daemon already accepting connections.
+    match transport::connect_client(ep, 80) {
+        Ok(pair) => return Ok(pair),
+        Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+            // Pipe is busy -> a live daemon is already running; wait instead of spawning another.
+            return transport::connect_client(ep, 2500);
+        }
+        Err(e) if !allow_spawn => return Err(e),
+        Err(_) => {}
+    }
+
+    // Serialize cold auto-spawn per endpoint so an 8-client burst spawns one daemon instead of 8.
+    let _spawn_guard = transport::SpawnGuard::acquire(ep, 2500);
+    match transport::connect_client(ep, 60) {
+        Ok(pair) => return Ok(pair),
+        Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+            return transport::connect_client(ep, 2500);
+        }
+        Err(_) => {}
+    }
+
+    let _ = spawn_detached_daemon(ep);
+    let deadline = Instant::now() + Duration::from_millis(3000);
+    loop {
+        match transport::connect_client(ep, 100) {
+            Ok(pair) => return Ok(pair),
+            Err(e) => {
+                if Instant::now() >= deadline {
+                    return Err(e);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+}
+
+fn connect_and_handshake(
+    ep: &str,
     handshake: &SessionHandshake,
-    endpoint_override: Option<&str>,
-) -> io::Result<()> {
-    let ep = daemon_endpoint(endpoint_override);
-    let (mut pipe_reader, mut pipe_writer) = match transport::connect_client(&ep, 100) {
-        Ok(pair) => pair,
-        Err(_) => {
-            let _ = spawn_detached_daemon(&ep);
-            let deadline = Instant::now() + Duration::from_millis(2500);
-            loop {
-                match transport::connect_client(&ep, 100) {
-                    Ok(pair) => break pair,
-                    Err(e) => {
-                        if Instant::now() >= deadline {
-                            return Err(e);
-                        }
-                        std::thread::sleep(Duration::from_millis(15));
-                    }
+    allow_spawn: bool,
+) -> io::Result<(transport::PipeReader, transport::PipeWriter)> {
+    let init_line = json!({ "__enpin_session_v2__": handshake, "policy": policy_digest() }).to_string();
+    let max_attempts = if allow_spawn { 3 } else { 1 };
+    let mut last_err: Option<io::Error> = None;
+
+    for attempt in 0..max_attempts {
+        let (mut pipe_reader, mut pipe_writer) = connect_or_spawn_daemon(ep, allow_spawn)?;
+        let send_ok = writeln!(pipe_writer, "{init_line}").and_then(|_| pipe_writer.flush());
+        if let Err(e) = send_ok {
+            last_err = Some(e);
+            if attempt + 1 < max_attempts {
+                std::thread::sleep(Duration::from_millis(15));
+                continue;
+            }
+            return Err(last_err.unwrap());
+        }
+        // Do not consume stdin until the daemon accepts the client's write policy.
+        let mut ack = [0u8; 1];
+        match pipe_reader.read_exact(&mut ack) {
+            Ok(()) if ack == [1] => return Ok((pipe_reader, pipe_writer)),
+            Ok(()) => {
+                // Policy mismatch is permanent for this daemon; fail open immediately to standalone.
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "incompatible daemon policy",
+                ));
+            }
+            Err(e) => {
+                // Transient EOF/BrokenPipe can occur if an idle daemon exited right as we connected.
+                last_err = Some(e);
+                if attempt + 1 < max_attempts {
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
                 }
             }
         }
-    };
-
-    // Send 1-line session configuration header so the daemon forks an isolated CharsetStore session.
-    let init_line = json!({ "__enpin_session_v2__": handshake, "policy": policy_digest() }).to_string();
-    writeln!(pipe_writer, "{init_line}")?;
-    pipe_writer.flush()?;
-    // Do not consume stdin until the daemon accepts the client's write policy.
-    let mut ack = [0u8; 1];
-    pipe_reader.read_exact(&mut ack)?;
-    if ack != [1] {
-        return Err(io::Error::other("incompatible daemon policy"));
     }
+    Err(last_err.unwrap_or_else(|| io::Error::other("daemon handshake failed")))
+}
 
-    // Full-duplex zero-reparse byte proxy:
-    // - Thread 1 copies daemon responses -> process stdout.
-    // - Main thread copies process stdin -> daemon pipe, then signals half-close via an
-    //   in-band EOF sentinel so the daemon drains all in-flight responses before disconnecting.
-    // 64 KiB copy buffers match the pipe's kernel buffer, so a burst of responses crosses in a few reads.
-    let out_thread = std::thread::Builder::new()
+fn spawn_proxy_out_thread(
+    mut br: BufReader<transport::PipeReader>,
+    pipe_dead: Arc<AtomicBool>,
+) -> io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
         .name("enpin-proxy-out".into())
         .spawn(move || {
             let mut stdout = io::stdout().lock();
+            // Flush any bytes already buffered while draining a replayed initialize reply.
+            let buffered = br.buffer();
+            if !buffered.is_empty() {
+                if stdout.write_all(buffered).is_err() {
+                    pipe_dead.store(true, Ordering::Release);
+                    return;
+                }
+                let len = buffered.len();
+                br.consume(len);
+                let _ = stdout.flush();
+            }
+            let mut pipe_reader = br.into_inner();
             let mut buf = [0u8; 65536];
             while let Ok(n) = pipe_reader.read(&mut buf) {
                 if n == 0 {
@@ -830,25 +1065,156 @@ pub fn run_shared_client_proxy(
                 }
                 let _ = stdout.flush();
             }
-        })?;
+            pipe_dead.store(true, Ordering::Release);
+        })
+}
 
-    let mut stdin = io::stdin().lock();
-    let mut buf = [0u8; 65536];
-    while let Ok(n) = stdin.read(&mut buf) {
-        if n == 0 {
-            break;
+fn encode_proxy_frame(body: &[u8], framed: bool, wire: &mut Vec<u8>) {
+    wire.clear();
+    if framed {
+        let _ = write!(wire, "Content-Length: {}\r\n\r\n", body.len());
+        wire.extend_from_slice(body);
+    } else {
+        wire.extend_from_slice(body);
+        wire.push(b'\n');
+    }
+}
+
+fn is_initialize_request_frame(body: &[u8]) -> bool {
+    // Cheap pre-check so non-initialize frames skip JSON parsing completely.
+    if body.len() > 16 * 1024 || !body.windows(10).any(|w| w == b"initialize") {
+        return false;
+    }
+    serde_json::from_slice::<Value>(body)
+        .ok()
+        .is_some_and(|v| {
+            v.get("method").and_then(Value::as_str) == Some("initialize") && v.get("id").is_some()
+        })
+}
+
+/// Attach a stdio MCP client to the shared local daemon (auto-spawning the daemon on demand when
+/// `allow_spawn` is true). Reconnects transparently if the daemon restarts while the client is idle.
+/// Returns `Ok(())` when the proxied session finishes cleanly on stdin EOF, or `Err` if initial
+/// daemon attachment failed so the caller can fall back seamlessly to standalone mode.
+pub fn run_shared_client_proxy(
+    handshake: &SessionHandshake,
+    endpoint_override: Option<&str>,
+    allow_spawn: bool,
+) -> io::Result<()> {
+    let ep = daemon_endpoint(endpoint_override);
+    let (pipe_reader, mut pipe_writer) = connect_and_handshake(&ep, handshake, allow_spawn)?;
+
+    let mut pipe_dead = Arc::new(AtomicBool::new(false));
+    let mut out_thread = Some(spawn_proxy_out_thread(
+        BufReader::with_capacity(64 * 1024, pipe_reader),
+        Arc::clone(&pipe_dead),
+    )?);
+
+    let mut stdin_reader = BufReader::with_capacity(64 * 1024, io::stdin().lock());
+    let mut frame_buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut wire_buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut saved_init: Option<Vec<u8>> = None;
+    let mut saw_content_length = false;
+
+    let reconnect = |out_thread: &mut Option<std::thread::JoinHandle<()>>,
+                     pipe_writer: &mut transport::PipeWriter,
+                     pipe_dead: &mut Arc<AtomicBool>,
+                     saved_init: &Option<Vec<u8>>|
+     -> io::Result<()> {
+        if let Some(handle) = out_thread.take() {
+            let _ = handle.join();
         }
-        if pipe_writer.write_all(&buf[..n]).is_err() {
-            break;
+        let (new_reader, mut new_writer) = connect_and_handshake(&ep, handshake, true)?;
+        let mut br = BufReader::with_capacity(64 * 1024, new_reader);
+        // Replay cached `initialize` so the fresh daemon session restores client profile before
+        // serving the next tool request, absorbing the duplicate initialize reply.
+        if let Some(init_wire) = saved_init.as_deref() {
+            new_writer.write_all(init_wire)?;
+            new_writer.flush()?;
+            let mut discard = Vec::new();
+            let _ = read_next_frame_into(&mut br, &mut discard)?;
         }
+        let next_dead = Arc::new(AtomicBool::new(false));
+        *out_thread = Some(spawn_proxy_out_thread(br, Arc::clone(&next_dead))?);
+        *pipe_writer = new_writer;
+        *pipe_dead = next_dead;
+        Ok(())
+    };
+
+    loop {
+        let (raw_len, framed) = match read_next_frame_into(&mut stdin_reader, &mut frame_buf) {
+            Ok(Some(f)) => f,
+            Ok(None) => break,
+            Err(e) => {
+                crate::incidents::record(
+                    crate::effective_incident_client(&handshake.client),
+                    "MCP_PROTOCOL_ERROR",
+                    "unknown",
+                    "not_applied",
+                );
+                if !pipe_dead.load(Ordering::Acquire) {
+                    let _ = pipe_writer.write_all(b"\n{\"__enpin_eof__\":true}\n");
+                    let _ = pipe_writer.flush();
+                }
+                drop(pipe_writer);
+                if let Some(handle) = out_thread.take() {
+                    let _ = handle.join();
+                }
+                let err_payload = json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": { "code": -32600, "message": e.to_string() }
+                })
+                .to_string();
+                let mut stdout = io::stdout().lock();
+                if saw_content_length {
+                    let _ = write!(stdout, "Content-Length: {}\r\n\r\n{err_payload}", err_payload.len());
+                } else {
+                    let _ = writeln!(stdout, "{err_payload}");
+                }
+                let _ = stdout.flush();
+                return Ok(());
+            }
+        };
+        if framed {
+            saw_content_length = true;
+        }
+        encode_proxy_frame(&frame_buf[..raw_len], framed, &mut wire_buf);
+        if saved_init.is_none() && is_initialize_request_frame(&frame_buf[..raw_len]) {
+            saved_init = Some(wire_buf.clone());
+        }
+
+        // Self-heal transparently if the shared daemon restarted while this proxy was idle.
+        if pipe_dead.load(Ordering::Acquire) {
+            if reconnect(&mut out_thread, &mut pipe_writer, &mut pipe_dead, &saved_init).is_err() {
+                break;
+            }
+        }
+        if pipe_writer.write_all(&wire_buf).and_then(|_| pipe_writer.flush()).is_err() {
+            if reconnect(&mut out_thread, &mut pipe_writer, &mut pipe_dead, &saved_init).is_err() {
+                break;
+            }
+            if pipe_writer.write_all(&wire_buf).and_then(|_| pipe_writer.flush()).is_err() {
+                break;
+            }
+        }
+        if frame_buf.capacity() > 1024 * 1024 {
+            frame_buf = Vec::new();
+            wire_buf = Vec::new();
+        }
+    }
+
+    // Windows Named Pipes lack TCP/Unix half-close (`shutdown(Write)`), so send an explicit
+    // session EOF frame at a clean frame boundary; `serve_session` drains all queued work and
+    // closes the server end cleanly.
+    if !pipe_dead.load(Ordering::Acquire) {
+        let _ = pipe_writer.write_all(b"\n{\"__enpin_eof__\":true}\n");
         let _ = pipe_writer.flush();
     }
-    // Windows Named Pipes lack TCP/Unix half-close (`shutdown(Write)`), so send an explicit
-    // session EOF frame; `serve_session` drains all queued work and closes the server end cleanly.
-    let _ = pipe_writer.write_all(b"\n{\"__enpin_eof__\":true}\n");
-    let _ = pipe_writer.flush();
     drop(pipe_writer);
-    let _ = out_thread.join();
+    if let Some(handle) = out_thread.take() {
+        let _ = handle.join();
+    }
     Ok(())
 }
 
@@ -858,25 +1224,82 @@ struct DaemonContext {
     shared_search: Arc<SearchEngine>,
     pools: Arc<Pools>,
     active_clients: AtomicUsize,
+    in_flight_conns: AtomicUsize,
     total_sessions: AtomicU64,
     last_activity_ms: AtomicU64,
     shutdown: AtomicBool,
+    #[cfg(windows)]
+    shutdown_event: transport::ShutdownEvent,
     endpoint: String,
 }
 
+impl DaemonContext {
+    fn request_shutdown(&self) {
+        self.shutdown.store(true, Ordering::Release);
+        #[cfg(windows)]
+        self.shutdown_event.signal();
+        #[cfg(unix)]
+        {
+            let ep = self.endpoint.clone();
+            std::thread::spawn(move || wake_acceptor(&ep));
+        }
+    }
+}
+
+struct ConnGuard {
+    ctx: Arc<DaemonContext>,
+}
+
+impl ConnGuard {
+    fn new(ctx: &Arc<DaemonContext>) -> Self {
+        ctx.in_flight_conns.fetch_add(1, Ordering::AcqRel);
+        ctx.last_activity_ms.store(now_ms(), Ordering::Relaxed);
+        Self { ctx: Arc::clone(ctx) }
+    }
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.ctx.in_flight_conns.fetch_sub(1, Ordering::AcqRel);
+        self.ctx.last_activity_ms.store(now_ms(), Ordering::Relaxed);
+    }
+}
+
+struct ActiveClientGuard<'a> {
+    ctx: &'a DaemonContext,
+}
+
+impl<'a> ActiveClientGuard<'a> {
+    fn new(ctx: &'a DaemonContext) -> Self {
+        ctx.active_clients.fetch_add(1, Ordering::AcqRel);
+        ctx.total_sessions.fetch_add(1, Ordering::Relaxed);
+        ctx.last_activity_ms.store(now_ms(), Ordering::Relaxed);
+        Self { ctx }
+    }
+}
+
+impl Drop for ActiveClientGuard<'_> {
+    fn drop(&mut self) {
+        self.ctx.active_clients.fetch_sub(1, Ordering::AcqRel);
+        self.ctx.last_activity_ms.store(now_ms(), Ordering::Relaxed);
+    }
+}
+
+#[cfg(unix)]
 fn wake_acceptor(endpoint: &str) {
     let _ = transport::connect_client(endpoint, 50);
 }
 
 fn handle_daemon_connection(
     ctx: Arc<DaemonContext>,
+    _conn_guard: ConnGuard,
     reader: transport::PipeReader,
     mut writer: transport::PipeWriter,
 ) {
     // A 64 KiB read buffer matches the pipe's kernel buffer so large requests cross in fewer overlapped reads.
     let mut br = BufReader::with_capacity(64 * 1024, reader);
     let mut first_line = String::new();
-    match br.read_line(&mut first_line) {
+    match io::Read::take(&mut br, MAX_HANDSHAKE_LINE_BYTES).read_line(&mut first_line) {
         Ok(0) | Err(_) => return,
         Ok(_) => {}
     }
@@ -900,12 +1323,11 @@ fn handle_daemon_connection(
                     let _ = writer.flush();
                 }
                 "stop" => {
-                    ctx.shutdown.store(true, Ordering::Release);
                     let resp = json!({ "ok": true, "stopping": true, "pid": std::process::id() });
                     let _ = writeln!(writer, "{resp}");
                     let _ = writer.flush();
-                    let ep = ctx.endpoint.clone();
-                    std::thread::spawn(move || wake_acceptor(&ep));
+                    drop(writer);
+                    ctx.request_shutdown();
                 }
                 _ => {
                     let _ = writeln!(writer, "{}", json!({ "ok": false, "error": "Unknown daemon command" }));
@@ -918,14 +1340,13 @@ fn handle_daemon_connection(
             if let Ok(hs) = serde_json::from_value::<SessionHandshake>(hs_val.clone()) {
                 if val.get("policy").and_then(Value::as_str) != Some(policy_digest().as_str()) {
                     let _ = writer.write_all(&[0]);
+                    let _ = writer.flush();
                     return;
                 }
                 if writer.write_all(&[1]).and_then(|_| writer.flush()).is_err() {
                     return;
                 }
-                ctx.active_clients.fetch_add(1, Ordering::AcqRel);
-                ctx.total_sessions.fetch_add(1, Ordering::Relaxed);
-                ctx.last_activity_ms.store(now_ms(), Ordering::Relaxed);
+                let _active_guard = ActiveClientGuard::new(&ctx);
 
                 let enc = hs
                     .default_encoding
@@ -948,9 +1369,6 @@ fn handle_daemon_connection(
                     client: hs.client,
                 });
                 serve_session(br, Box::new(writer), state, Arc::clone(&ctx.pools));
-
-                ctx.active_clients.fetch_sub(1, Ordering::AcqRel);
-                ctx.last_activity_ms.store(now_ms(), Ordering::Relaxed);
             }
         }
     }
@@ -982,26 +1400,35 @@ pub fn run_daemon_server(total_threads: usize, endpoint_override: Option<&str>) 
         shared_search,
         pools,
         active_clients: AtomicUsize::new(0),
+        in_flight_conns: AtomicUsize::new(0),
         total_sessions: AtomicU64::new(0),
         last_activity_ms: AtomicU64::new(now_ms()),
         shutdown: AtomicBool::new(false),
+        #[cfg(windows)]
+        shutdown_event: transport::ShutdownEvent::new()?,
         endpoint: endpoint.clone(),
     });
 
-    // Idle auto-shutdown watchdog thread.
+    // Idle auto-shutdown watchdog thread. Never terminates while any connection is active or
+    // handshaking (`in_flight_conns > 0`).
     {
         let watch_ctx = Arc::clone(&ctx);
         let idle_ms = idle_timeout_secs() * 1000;
+        let poll_ms = (idle_ms / 4).clamp(200, 5000);
         let _ = std::thread::Builder::new()
             .name("enpin-daemon-idle".into())
             .spawn(move || {
                 while !watch_ctx.shutdown.load(Ordering::Acquire) {
-                    std::thread::sleep(Duration::from_secs(5));
-                    if watch_ctx.active_clients.load(Ordering::Acquire) == 0 {
+                    std::thread::sleep(Duration::from_millis(poll_ms));
+                    if watch_ctx.active_clients.load(Ordering::Acquire) == 0
+                        && watch_ctx.in_flight_conns.load(Ordering::Acquire) == 0
+                    {
                         let idle = now_ms().saturating_sub(watch_ctx.last_activity_ms.load(Ordering::Relaxed));
-                        if idle >= idle_ms {
-                            watch_ctx.shutdown.store(true, Ordering::Release);
-                            wake_acceptor(&watch_ctx.endpoint);
+                        if idle >= idle_ms
+                            && watch_ctx.active_clients.load(Ordering::Acquire) == 0
+                            && watch_ctx.in_flight_conns.load(Ordering::Acquire) == 0
+                        {
+                            watch_ctx.request_shutdown();
                             break;
                         }
                     }
@@ -1011,38 +1438,59 @@ pub fn run_daemon_server(total_threads: usize, endpoint_override: Option<&str>) 
 
     #[cfg(windows)]
     {
-        // Pre-allocate the first pipe instance exclusively, then keep a spare listening instance
-        // ready immediately after each accept so 32+ simultaneous client bursts avoid ERROR_PIPE_BUSY.
-        let mut next_pipe = match transport::create_server_instance(&endpoint, true) {
-            Ok(p) => p,
+        use std::collections::VecDeque;
+        // Pre-allocate the first pipe instance exclusively, then maintain a backlog of ready
+        // listening instances so 8-32 simultaneous client bursts connect without ERROR_PIPE_BUSY.
+        let mut backlog: VecDeque<transport::OwnedPipe> = VecDeque::with_capacity(PIPE_LISTEN_BACKLOG);
+        match transport::create_server_instance(&endpoint, true) {
+            Ok(p) => backlog.push_back(p),
             Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
                 // Another daemon instance won the startup race — exit cleanly.
                 return Ok(());
             }
             Err(e) => return Err(e),
-        };
+        }
+        while backlog.len() < PIPE_LISTEN_BACKLOG {
+            match transport::create_server_instance(&endpoint, false) {
+                Ok(p) => backlog.push_back(p),
+                Err(_) => break,
+            }
+        }
         while !ctx.shutdown.load(Ordering::Acquire) {
-            let connected = next_pipe;
-            if let Err(_) = transport::wait_for_client(&connected) {
-                match transport::create_server_instance(&endpoint, false) {
-                    Ok(p) => {
-                        next_pipe = p;
-                        continue;
+            let connected = match backlog.pop_front() {
+                Some(p) => p,
+                None => transport::create_server_instance(&endpoint, false)?,
+            };
+            match transport::wait_for_client(&connected, Some(&ctx.shutdown_event)) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(_) => {
+                    while backlog.len() < PIPE_LISTEN_BACKLOG {
+                        match transport::create_server_instance(&endpoint, false) {
+                            Ok(p) => backlog.push_back(p),
+                            Err(_) => break,
+                        }
                     }
-                    Err(e) => return Err(e),
+                    continue;
                 }
             }
             if ctx.shutdown.load(Ordering::Acquire) {
                 break;
             }
-            // Create the next listening instance BEFORE spawning the handler thread so waiting
-            // clients can immediately attach without hitting ERROR_PIPE_BUSY.
-            next_pipe = transport::create_server_instance(&endpoint, false)?;
+            // Replenish the listening backlog BEFORE spawning the handler thread so concurrent
+            // burst clients attach immediately without hitting ERROR_PIPE_BUSY.
+            while backlog.len() < PIPE_LISTEN_BACKLOG {
+                match transport::create_server_instance(&endpoint, false) {
+                    Ok(p) => backlog.push_back(p),
+                    Err(_) => break,
+                }
+            }
+            let conn_guard = ConnGuard::new(&ctx);
             let (reader, writer) = transport::split_server(connected);
             let conn_ctx = Arc::clone(&ctx);
             let _ = std::thread::Builder::new()
                 .name("enpin-daemon-conn".into())
-                .spawn(move || handle_daemon_connection(conn_ctx, reader, writer));
+                .spawn(move || handle_daemon_connection(conn_ctx, conn_guard, reader, writer));
         }
         Ok(())
     }
@@ -1060,10 +1508,11 @@ pub fn run_daemon_server(total_threads: usize, endpoint_override: Option<&str>) 
             }
             let Ok(stream) = incoming else { continue };
             let Ok((reader, writer)) = transport::split_stream(stream) else { continue };
+            let conn_guard = ConnGuard::new(&ctx);
             let conn_ctx = Arc::clone(&ctx);
             let _ = std::thread::Builder::new()
                 .name("enpin-daemon-conn".into())
-                .spawn(move || handle_daemon_connection(conn_ctx, reader, writer));
+                .spawn(move || handle_daemon_connection(conn_ctx, conn_guard, reader, writer));
         }
         let _ = std::fs::remove_file(&endpoint);
         Ok(())
@@ -1098,7 +1547,7 @@ mod windows_pipe_tests {
         let server = transport::create_server_instance(endpoint, true).expect("first pipe instance");
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            transport::wait_for_client(&server).expect("client connects");
+            assert!(transport::wait_for_client(&server, None).expect("client connects"));
             let (reader, mut writer) = transport::split_server(server);
             writer.write_all(&vec![b'x'; payload]).expect("buffered write");
             let started = Instant::now();

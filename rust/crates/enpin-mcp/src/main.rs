@@ -792,6 +792,10 @@ fn is_sha1_hex(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+fn may_have_mutated_error(msg: &str) -> bool {
+    msg.contains("; uncertain]") || msg.contains("; unknown]")
+}
+
 fn has_trustworthy_post_write_version(out: &enpin_core::store::WriteOutcome) -> bool {
     out.verified && (out.applied || !out.changed) && is_sha1_hex(&out.version)
 }
@@ -1403,7 +1407,12 @@ fn handle_tool_call_for_client(
                     }
                     tool_ok(msg, write_outcome_content(&out, &abs))
                 }
-                Err(msg) => tool_err(msg, "WRITE_FAILED"),
+                Err(msg) => {
+                    if may_have_mutated_error(&msg) {
+                        state.search.invalidate_path(&abs);
+                    }
+                    tool_err(msg, "WRITE_FAILED")
+                }
             }
         }
 
@@ -1485,7 +1494,9 @@ fn handle_tool_call_for_client(
                 expected_plan,
             ) {
                 Ok(out) => {
-                    state.search.invalidate_path(&abs);
+                    if out.changed {
+                        state.search.invalidate_path(&abs);
+                    }
                     let mut msg = if !out.applied && !out.changed {
                         format!("No changes made to {p} ({}B, {}, {})", out.bytes_on_disk, out.encoding, out.eol)
                     } else {
@@ -1496,7 +1507,12 @@ fn handle_tool_call_for_client(
                     }
                     tool_ok(msg, write_outcome_content(&out, &abs))
                 }
-                Err(msg) => tool_err(msg, "EDIT_FAILED"),
+                Err(msg) => {
+                    if may_have_mutated_error(&msg) {
+                        state.search.invalidate_path(&abs);
+                    }
+                    tool_err(msg, "EDIT_FAILED")
+                }
             }
         }
 
@@ -1530,7 +1546,9 @@ fn handle_tool_call_for_client(
                     tool_ok(summary, serde_json::to_value(&res).unwrap_or(json!({})))
                 }
                 Err(error) => {
-                    if error.receipt.is_some() { state.search.clear(); }
+                    if error.receipt.is_some() || may_have_mutated_error(&error.message) {
+                        state.search.clear();
+                    }
                     patch_tool_err(error)
                 },
             }
@@ -1766,7 +1784,12 @@ fn handle_tool_call_for_client(
                             if changed && !dry_run { state.search.invalidate_path(&abs); }
                             tool_ok(text, json!({ "ok": true, "action": "normalize_eol", "changed": changed, "dryRun": dry_run }))
                         }
-                        Err(msg) => tool_err(msg, "FIX_FAILED"),
+                        Err(msg) => {
+                            if !dry_run && may_have_mutated_error(&msg) {
+                                state.search.invalidate_path(&abs);
+                            }
+                            tool_err(msg, "FIX_FAILED")
+                        }
                     }
                 }
                 "convert" => {
@@ -1782,7 +1805,12 @@ fn handle_tool_call_for_client(
                             if changed && !dry_run { state.search.invalidate_path(&abs); }
                             tool_ok(text, json!({ "ok": true, "action": "convert", "changed": changed, "dryRun": dry_run }))
                         }
-                        Err(msg) => tool_err(msg, "FIX_FAILED"),
+                        Err(msg) => {
+                            if !dry_run && may_have_mutated_error(&msg) {
+                                state.search.invalidate_path(&abs);
+                            }
+                            tool_err(msg, "FIX_FAILED")
+                        }
                     }
                 }
                 "auto_fix_eol" => {
@@ -2055,23 +2083,37 @@ fn read_header_framed_body<R: BufRead>(reader: &mut R, first_bytes: usize, first
         }
     })?;
     std::str::from_utf8(body).map_err(|e| framing_error(format!("Invalid UTF-8 frame: {e}")))?;
+    if body.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        body.drain(..3);
+    }
     Ok(())
 }
 
 /// Read the next JSON-RPC frame into `body`, transparently supporting both NDJSON and `Content-Length`
 /// headers with strict header (8 KiB) and body (32 MiB) bounds. Blank lines are skipped; any other
 /// non-header line is returned unframed (trimmed, as NDJSON) so the caller reports a parse error and keeps
-/// reading. Malformed framing is an `Err`. Returns `Ok(Some((valid_bytes, header_framed)))` or `Ok(None)`
-/// at clean EOF. The buffer is reused across frames so steady-state parsing allocates nothing beyond the
-/// `Value` itself.
-fn read_next_frame_into<R: BufRead>(reader: &mut R, body: &mut Vec<u8>) -> io::Result<Option<(usize, bool)>> {
+/// reading. Clean peer disconnect (`BrokenPipe` / `ConnectionReset` / `ConnectionAborted`) between frames
+/// yields `Ok(None)` instead of a spurious framing error. Malformed framing is an `Err`. Returns
+/// `Ok(Some((valid_bytes, header_framed)))` or `Ok(None)` at clean EOF. The buffer is reused across frames
+/// so steady-state parsing allocates nothing beyond the `Value` itself.
+pub(crate) fn read_next_frame_into<R: BufRead>(reader: &mut R, body: &mut Vec<u8>) -> io::Result<Option<(usize, bool)>> {
     loop {
-        let Some(n) = read_bounded_line_into(reader, MAX_FRAME_BODY_BYTES, body)? else {
+        let Some(n) = (match read_bounded_line_into(reader, MAX_FRAME_BODY_BYTES, body) {
+            Ok(v) => v,
+            Err(e) if matches!(
+                e.kind(),
+                io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+            ) => return Ok(None),
+            Err(e) => return Err(e),
+        }) else {
             return Ok(None);
         };
-        // The NDJSON payload is trimmed in place instead of copied into a String; header frames keep their bytes.
+        // The NDJSON payload is trimmed in place (including an optional leading UTF-8 BOM from Windows pipes)
+        // instead of copied into a String; header frames keep their exact Content-Length body bytes.
         let raw = std::str::from_utf8(&body[..n]).map_err(|e| framing_error(format!("Invalid UTF-8 line: {e}")))?;
-        let trimmed = raw.trim();
+        let trimmed = raw.trim().trim_start_matches('\u{FEFF}').trim();
         if trimmed.is_empty() {
             continue;
         }
@@ -2113,22 +2155,75 @@ enum PoolKind {
     Bulk,
 }
 
+type WorkerJob = Box<dyn FnOnce() + Send + 'static>;
+
+/// Dedicated non-work-stealing RPC worker pool.
+///
+/// Top-level MCP requests MUST NOT execute directly on a Rayon work-stealing pool shared with inner
+/// `.par_iter()` calls (such as `SearchEngine`'s `docs_are_current` or index builds): otherwise Rayon
+/// can steal a sibling `grep` acquiring `RwLock::write()` onto a thread already holding `RwLock::read()`,
+/// self-deadlocking the pool. Running RPC tasks on plain FIFO workers keeps Rayon strictly for inner
+/// lock-free data parallelism while preserving interactive-vs-bulk isolation.
+struct WorkerPool {
+    queue: Arc<(Mutex<(std::collections::VecDeque<WorkerJob>, bool)>, Condvar)>,
+}
+
+impl WorkerPool {
+    fn new(num_threads: usize, prefix: &'static str) -> Self {
+        let queue = Arc::new((
+            Mutex::new((std::collections::VecDeque::<WorkerJob>::new(), false)),
+            Condvar::new(),
+        ));
+        for i in 0..num_threads {
+            let q = Arc::clone(&queue);
+            let _ = std::thread::Builder::new()
+                .name(format!("{prefix}-{i}"))
+                .spawn(move || {
+                    loop {
+                        let job = {
+                            let (lock, cv) = &*q;
+                            let mut guard = lock.lock();
+                            while guard.0.is_empty() && !guard.1 {
+                                cv.wait(&mut guard);
+                            }
+                            if let Some(job) = guard.0.pop_front() {
+                                job
+                            } else {
+                                break;
+                            }
+                        };
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                    }
+                });
+        }
+        Self { queue }
+    }
+
+    fn spawn(&self, f: impl FnOnce() + Send + 'static) {
+        let (lock, cv) = &*self.queue;
+        lock.lock().0.push_back(Box::new(f));
+        cv.notify_one();
+    }
+}
+
+impl Drop for WorkerPool {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.queue;
+        lock.lock().1 = true;
+        cv.notify_all();
+    }
+}
+
 pub(crate) struct Pools {
-    interactive: Arc<rayon::ThreadPool>,
-    bulk: Arc<rayon::ThreadPool>,
+    interactive: Arc<WorkerPool>,
+    bulk: Arc<WorkerPool>,
 }
 
 impl Pools {
-    fn new(total_threads: usize) -> Self {
+    pub(crate) fn new(total_threads: usize) -> Self {
         let total = total_threads.clamp(1, 16);
         if total == 1 {
-            let shared = Arc::new(
-                rayon::ThreadPoolBuilder::new()
-                    .num_threads(1)
-                    .thread_name(|i| format!("enpin-worker-{i}"))
-                    .build()
-                    .expect("failed building worker pool"),
-            );
+            let shared = Arc::new(WorkerPool::new(1, "enpin-worker"));
             return Self {
                 interactive: Arc::clone(&shared),
                 bulk: shared,
@@ -2138,20 +2233,8 @@ impl Pools {
         // so heavy searches NEVER starve short interactive reads!
         let interactive_n = (total / 2).max(1);
         let bulk_n = (total - interactive_n).max(1);
-        let interactive = Arc::new(
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(interactive_n)
-                .thread_name(|i| format!("enpin-io-{i}"))
-                .build()
-                .expect("failed building interactive pool"),
-        );
-        let bulk = Arc::new(
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(bulk_n)
-                .thread_name(|i| format!("enpin-bulk-{i}"))
-                .build()
-                .expect("failed building bulk pool"),
-        );
+        let interactive = Arc::new(WorkerPool::new(interactive_n, "enpin-io"));
+        let bulk = Arc::new(WorkerPool::new(bulk_n, "enpin-bulk"));
         Self { interactive, bulk }
     }
 
@@ -2277,43 +2360,62 @@ fn spawn_ready_node(
     pools.spawn(kind, move || {
         let payload = node.payload.lock().take();
         if let Some(mut parsed) = payload {
-            if node.cancelled.load(Ordering::Acquire) {
-                if let Some(id_val) = parsed.get("id") {
-                    let is_tool_call = parsed.get("method").and_then(|v| v.as_str()) == Some("tools/call");
-                    let resp = if is_tool_call {
-                        json!({
-                            "jsonrpc": "2.0",
-                            "id": id_val,
-                            "result": tool_err("[CANCELLED; not_applied] Request cancelled while queued before execution.".into(), "CANCELLED")
+            let req_id_for_panic = parsed.get("id").cloned();
+            let exec_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if node.cancelled.load(Ordering::Acquire) {
+                    if let Some(id_val) = parsed.get("id") {
+                        let is_tool_call = parsed.get("method").and_then(|v| v.as_str()) == Some("tools/call");
+                        let resp = if is_tool_call {
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id_val,
+                                "result": tool_err("[CANCELLED; not_applied] Request cancelled while queued before execution.".into(), "CANCELLED")
+                            })
+                        } else {
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id_val,
+                                "error": { "code": -32800, "message": "Request cancelled while queued." }
+                            })
+                        };
+                        write_frame(&stdout, use_cl.load(Ordering::Relaxed), &resp);
+                    }
+                } else if let Some(arr) = parsed.as_array_mut() {
+                    let responses: Vec<Value> = arr
+                        .iter_mut()
+                        .filter_map(|item| {
+                            if item.get("id").is_some() {
+                                if let Some(result) = check_tool_call_in_place(item) {
+                                    return Some(json!({
+                                        "jsonrpc": "2.0",
+                                        "id": item.get("id").unwrap_or(&Value::Null),
+                                        "result": result
+                                    }));
+                                }
+                            }
+                            handle_jsonrpc_for_client(&state, &session_client, item, Some(Arc::clone(&node.cancelled)))
                         })
-                    } else {
-                        json!({
-                            "jsonrpc": "2.0",
-                            "id": id_val,
-                            "error": { "code": -32800, "message": "Request cancelled while queued." }
-                        })
-                    };
+                        .collect();
+                    if !responses.is_empty() {
+                        write_frame(&stdout, use_cl.load(Ordering::Relaxed), &Value::Array(responses));
+                    }
+                } else if let Some(resp) = handle_jsonrpc_for_client(&state, &session_client, &parsed, Some(Arc::clone(&node.cancelled))) {
                     write_frame(&stdout, use_cl.load(Ordering::Relaxed), &resp);
                 }
-            } else if let Some(arr) = parsed.as_array_mut() {
-                let responses: Vec<Value> = arr
-                    .iter_mut()
-                    .filter_map(|item| {
-                        if let Some(result) = check_tool_call_in_place(item) {
-                            return Some(json!({
-                                "jsonrpc": "2.0",
-                                "id": item.get("id").unwrap_or(&Value::Null),
-                                "result": result
-                            }));
-                        }
-                        handle_jsonrpc_for_client(&state, &session_client, item, Some(Arc::clone(&node.cancelled)))
-                    })
-                    .collect();
-                if !responses.is_empty() {
-                    write_frame(&stdout, use_cl.load(Ordering::Relaxed), &Value::Array(responses));
+            }));
+            if exec_res.is_err() {
+                incidents::record(effective_incident_client(&session_client), "INTERNAL", "unknown", "uncertain");
+                if let Some(id_val) = req_id_for_panic {
+                    write_frame(
+                        &stdout,
+                        use_cl.load(Ordering::Relaxed),
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": id_val,
+                            "error": { "code": -32603, "message": "Internal error: worker panicked while handling request." }
+                        }),
+                    );
                 }
-            } else if let Some(resp) = handle_jsonrpc_for_client(&state, &session_client, &parsed, Some(Arc::clone(&node.cancelled))) {
-                write_frame(&stdout, use_cl.load(Ordering::Relaxed), &resp);
             }
         }
 
@@ -2575,6 +2677,21 @@ pub(crate) fn serve_session<R: BufRead>(
             continue;
         }
 
+        // Ignore all other JSON-RPC notifications inline (never stall the server with a WriteGlobal barrier).
+        if parsed.get("method").and_then(|v| v.as_str()).is_some_and(|m| m.starts_with("notifications/")) {
+            continue;
+        }
+
+        // Reject empty JSON-RPC batches per JSON-RPC 2.0 (matching Node server.ts).
+        if parsed.as_array().is_some_and(|a| a.is_empty()) {
+            write_frame(
+                &stdout,
+                use_cl.load(Ordering::Relaxed),
+                &json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32600, "message": "Invalid Request: empty batch." } }),
+            );
+            continue;
+        }
+
         // Reject duplicate active request IDs before any lane, including the inline fast-metadata path,
         // without breaking the original owner's cancellation key.
         let cancel_key = parsed.get("id").and_then(id_to_cancel_key);
@@ -2612,6 +2729,11 @@ pub(crate) fn serve_session<R: BufRead>(
             if let Some(resp) = handle_jsonrpc_for_client(&state, &session_client, &parsed, None) {
                 write_frame(&stdout, use_cl.load(Ordering::Relaxed), &resp);
             }
+            continue;
+        }
+
+        // Fire-and-forget non-array notifications (no `id`) never execute tools or send replies.
+        if parsed.is_object() && parsed.get("id").is_none() {
             continue;
         }
 
@@ -2812,9 +2934,22 @@ fn main() {
     let mut store = CharsetStore::new();
     let mut default_hashlines = false;
     let mut client = String::new();
-    let mut shared_mode = std::env::var("ENPIN_SHARED_DAEMON").or_else(|_| std::env::var("PI_CHARSET_SHARED_DAEMON"))
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum SharedMode {
+        Disabled,
+        AttachOnly,
+        Enabled,
+    }
+    let mut shared_mode = match std::env::var("ENPIN_SHARED_DAEMON")
+        .or_else(|_| std::env::var("PI_CHARSET_SHARED_DAEMON"))
         .ok()
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
+        .map(|v| v.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("1" | "true" | "yes" | "on") => SharedMode::Enabled,
+        Some("auto") => SharedMode::AttachOnly,
+        _ => SharedMode::Disabled,
+    };
 
     let mut i = 1;
     while i < args.len() {
@@ -2824,11 +2959,11 @@ fn main() {
                 return;
             }
             "--shared" => {
-                shared_mode = true;
+                shared_mode = SharedMode::Enabled;
                 i += 1;
             }
             "--standalone" => {
-                shared_mode = false;
+                shared_mode = SharedMode::Disabled;
                 i += 1;
             }
             "--daemon-endpoint" if i + 1 < args.len() => {
@@ -2870,7 +3005,7 @@ fn main() {
         }
     }
 
-    if shared_mode {
+    if shared_mode != SharedMode::Disabled {
         let hs = daemon::SessionHandshake {
             cwd: cwd.to_string_lossy().into_owned(),
             client: client.clone(),
@@ -2879,7 +3014,13 @@ fn main() {
             default_eol: store.default_eol.map(|e| e.as_str().to_string()),
             prefer_legacy_over_utf8: store.prefer_legacy_over_utf8,
         };
-        if daemon::run_shared_client_proxy(&hs, daemon_endpoint_override.as_deref()).is_ok() {
+        if daemon::run_shared_client_proxy(
+            &hs,
+            daemon_endpoint_override.as_deref(),
+            shared_mode == SharedMode::Enabled,
+        )
+        .is_ok()
+        {
             return;
         }
         // Fail open transparently to standalone in-process execution if local daemon IPC is unavailable.
@@ -4463,5 +4604,37 @@ mod tool_err_outcome_tests {
         });
         assert_eq!(res["structuredContent"]["applied"], true);
         assert_eq!(res["structuredContent"]["completedCount"], 1);
+    }
+
+    #[test]
+    fn bom_prefixed_frames_and_abrupt_pipe_disconnect_between_frames_do_not_trigger_protocol_errors() {
+        let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let bom_ndjson = format!("\u{FEFF}{ping}\n");
+        assert_eq!(
+            read_next_frame(&mut std::io::Cursor::new(bom_ndjson.into_bytes())).unwrap(),
+            Some((ping.to_string(), false))
+        );
+
+        let bom_body = format!("\u{FEFF}{ping}");
+        let framed = format!("Content-Length: {}\r\n\r\n{bom_body}", bom_body.len());
+        assert_eq!(
+            read_next_frame(&mut std::io::Cursor::new(framed.into_bytes())).unwrap(),
+            Some((ping.to_string(), true))
+        );
+
+        struct AbruptPipeReader;
+        impl std::io::Read for AbruptPipeReader {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "client pipe closed abruptly"))
+            }
+        }
+        impl std::io::BufRead for AbruptPipeReader {
+            fn fill_buf(&mut self) -> io::Result<&[u8]> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "client pipe closed abruptly"))
+            }
+            fn consume(&mut self, _amt: usize) {}
+        }
+        let mut buf = Vec::new();
+        assert_eq!(read_next_frame_into(&mut AbruptPipeReader, &mut buf).unwrap(), None);
     }
 }

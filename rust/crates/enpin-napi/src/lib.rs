@@ -14,21 +14,23 @@
 use parking_lot::Mutex;
 use enpin_core::edit::{
     execute_apply_patch_with_receipt, execute_pi_exact_edit, execute_pi_exact_edit_try_fast,
-    execute_single_edit, ExactEdit, HashlineEditOp,
+    execute_single_edit_with_expected_plan_version, preview_single_edit_with_expected_plan_version,
+    ExactEdit, HashlineEditOp,
 };
-use enpin_core::encoding::LineEndingKind;
+use enpin_core::encoding::{normalize_encoding, LineEndingKind};
+use enpin_core::lock::normalize_path_key;
 use enpin_core::read_view::{
     build_file_outline_from_symbols, extract_symbol_view_from_symbols, format_line_ranges,
     format_pi_read_view, slice_lines_bounded,
 };
 use enpin_core::search::{SearchCursor, SearchEngine, SearchQuery};
-use enpin_core::store::{CharsetStore, FileSnapshot};
+use enpin_core::store::{CharsetStore, FileSnapshot, WriteOutcome};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::borrow::Cow;
 use std::ffi::{c_char, c_void};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -354,6 +356,9 @@ struct PiEditReq<'a> {
     #[serde(borrow)]
     expected_version: Option<Cow<'a, str>>,
     #[serde(borrow)]
+    expected_plan_version: Option<Cow<'a, str>>,
+    dry_run: Option<bool>,
+    #[serde(borrow)]
     caller_id: Option<Cow<'a, str>>,
     window_pad: Option<usize>,
 }
@@ -568,6 +573,96 @@ fn execute_pi_read(session: &NapiSession, req: &PiReadReq<'_>) -> Result<Value, 
     Ok(read_envelope(text, truncated, None, &snap))
 }
 
+fn may_have_mutated_error(msg: &str) -> bool {
+    msg.contains("; uncertain]") || msg.contains("; unknown]")
+}
+
+fn write_outcome_json(out: &WriteOutcome, path: &Path) -> Value {
+    let key = normalize_path_key(path);
+    let mut obj = serde_json::Map::with_capacity(12);
+    obj.insert("applied".into(), Value::Bool(out.applied));
+    obj.insert("changed".into(), Value::Bool(out.changed));
+    obj.insert("verified".into(), Value::Bool(out.verified));
+    obj.insert("committed".into(), Value::Bool(out.committed));
+    obj.insert("version".into(), Value::String(out.version.clone()));
+    obj.insert("encoding".into(), Value::String(out.encoding.clone()));
+    obj.insert("bom".into(), Value::Bool(out.bom));
+    obj.insert("eol".into(), Value::String(out.eol.clone()));
+    obj.insert("bytesOnDisk".into(), Value::Number(out.bytes_on_disk.into()));
+    obj.insert("key".into(), Value::String(key));
+    if let Some(undo_id) = out.undo_id {
+        obj.insert("undoId".into(), Value::Number(undo_id.into()));
+    }
+    Value::Object(obj)
+}
+
+fn execute_pi_write(session: &NapiSession, req: &PiWriteReq<'_>) -> Result<Value, String> {
+    let path = PathBuf::from(req.abs_path.as_ref());
+    match session.store.write_file_safe(
+        &path,
+        req.content.as_ref(),
+        req.expected_version.as_deref(),
+        req.caller_id.as_deref(),
+        None,
+        "write",
+    ) {
+        Ok(out) => {
+            if out.changed {
+                session.search.invalidate_path(&path);
+            }
+            Ok(write_outcome_json(&out, &path))
+        }
+        Err(msg) => {
+            if may_have_mutated_error(&msg) {
+                session.search.invalidate_path(&path);
+            }
+            Err(msg)
+        }
+    }
+}
+
+fn execute_pi_general_edit(session: &NapiSession, req: &PiEditReq<'_>) -> Result<Value, String> {
+    let path = PathBuf::from(req.abs_path.as_ref());
+    if req.dry_run == Some(true) {
+        let plan = preview_single_edit_with_expected_plan_version(
+            &session.store,
+            &path,
+            req.edits.as_deref(),
+            req.hashlines.as_deref(),
+            req.patch.as_deref(),
+            req.whole_file.as_deref(),
+            req.expected_version.as_deref(),
+            req.caller_id.as_deref(),
+            req.expected_plan_version.as_deref(),
+        )?;
+        return serde_json::to_value(plan).map_err(|e| e.to_string());
+    }
+    match execute_single_edit_with_expected_plan_version(
+        &session.store,
+        &path,
+        req.edits.as_deref(),
+        req.hashlines.as_deref(),
+        req.patch.as_deref(),
+        req.whole_file.as_deref(),
+        req.expected_version.as_deref(),
+        req.caller_id.as_deref(),
+        req.expected_plan_version.as_deref(),
+    ) {
+        Ok(out) => {
+            if out.changed {
+                session.search.invalidate_path(&path);
+            }
+            Ok(write_outcome_json(&out, &path))
+        }
+        Err(msg) => {
+            if may_have_mutated_error(&msg) {
+                session.search.invalidate_path(&path);
+            }
+            Err(msg)
+        }
+    }
+}
+
 fn dispatch_inner(session: &NapiSession, op: &str, payload: &str) -> Result<Value, String> {
     match op {
         "pi_read_try_fast" => {
@@ -588,6 +683,9 @@ fn dispatch_inner(session: &NapiSession, op: &str, payload: &str) -> Result<Valu
         "pi_edit_try_fast" => {
             let req: PiEditReq = serde_json::from_str(payload)
                 .map_err(|e| format!("[INVALID_INPUT; not_applied] Invalid pi_edit_try_fast payload: {e}"))?;
+            if req.dry_run == Some(true) || req.expected_plan_version.is_some() {
+                return Ok(json!({ "busy": true }));
+            }
             let Some(ref edits) = req.edits else {
                 return Ok(json!({ "busy": true }));
             };
@@ -603,53 +701,89 @@ fn dispatch_inner(session: &NapiSession, op: &str, payload: &str) -> Result<Valu
                 req.expected_version.as_deref(),
                 req.caller_id.as_deref(),
                 req.window_pad.unwrap_or(6),
-            )? {
-                Some(out) => serde_json::to_value(out).map_err(|e| e.to_string()),
-                None => Ok(json!({ "busy": true })),
+            ) {
+                Ok(Some(out)) => {
+                    if out.changed {
+                        session.search.invalidate_path(&path);
+                    }
+                    serde_json::to_value(out).map_err(|e| e.to_string())
+                }
+                Ok(None) => Ok(json!({ "busy": true })),
+                Err(msg) => {
+                    if may_have_mutated_error(&msg) {
+                        session.search.invalidate_path(&path);
+                    }
+                    Err(msg)
+                }
             }
+        }
+        "pi_edit_general_try_fast" => {
+            const SYNC_EDIT_MAX_BYTES: u64 = 64 * 1024;
+            let req: PiEditReq = serde_json::from_str(payload)
+                .map_err(|e| format!("[INVALID_INPUT; not_applied] Invalid pi_edit_general_try_fast payload: {e}"))?;
+            let path = PathBuf::from(req.abs_path.as_ref());
+            let payload_len = req.patch.as_ref().map_or(0, |s| s.len())
+                + req.whole_file.as_ref().map_or(0, |s| s.len());
+            if payload_len > SYNC_EDIT_MAX_BYTES as usize
+                || !CharsetStore::is_small_regular_for_sync_read(&path, SYNC_EDIT_MAX_BYTES)
+            {
+                return Ok(json!({ "asyncRequired": true }));
+            }
+            execute_pi_general_edit(session, &req)
         }
         "pi_edit" => {
             let req: PiEditReq = serde_json::from_str(payload)
                 .map_err(|e| format!("[INVALID_INPUT; not_applied] Invalid pi_edit payload: {e}"))?;
             let path = PathBuf::from(req.abs_path.as_ref());
-            if let Some(ref edits) = req.edits {
-                if req.hashlines.is_none() && req.patch.is_none() && req.whole_file.is_none() {
-                    let out = execute_pi_exact_edit(
-                        &session.store,
-                        &path,
-                        req.display_path.as_deref(),
-                        edits,
-                        req.expected_version.as_deref(),
-                        req.caller_id.as_deref(),
-                        req.window_pad.unwrap_or(6),
-                    )?;
-                    return serde_json::to_value(out).map_err(|e| e.to_string());
+            if req.dry_run != Some(true) && req.expected_plan_version.is_none() {
+                if let Some(ref edits) = req.edits {
+                    if req.hashlines.is_none() && req.patch.is_none() && req.whole_file.is_none() {
+                        match execute_pi_exact_edit(
+                            &session.store,
+                            &path,
+                            req.display_path.as_deref(),
+                            edits,
+                            req.expected_version.as_deref(),
+                            req.caller_id.as_deref(),
+                            req.window_pad.unwrap_or(6),
+                        ) {
+                            Ok(out) => {
+                                if out.changed {
+                                    session.search.invalidate_path(&path);
+                                }
+                                return serde_json::to_value(out).map_err(|e| e.to_string());
+                            }
+                            Err(msg) => {
+                                if may_have_mutated_error(&msg) {
+                                    session.search.invalidate_path(&path);
+                                }
+                                return Err(msg);
+                            }
+                        }
+                    }
                 }
             }
-            let out = execute_single_edit(
-                &session.store,
-                &path,
-                req.edits.as_deref(),
-                req.hashlines.as_deref(),
-                req.patch.as_deref(),
-                req.whole_file.as_deref(),
-                req.expected_version.as_deref(),
-                req.caller_id.as_deref(),
-            )?;
-            serde_json::to_value(out).map_err(|e| e.to_string())
+            execute_pi_general_edit(session, &req)
+        }
+        "pi_write_try_fast" => {
+            const SYNC_WRITE_MAX_BYTES: usize = 64 * 1024;
+            let req: PiWriteReq = serde_json::from_str(payload)
+                .map_err(|e| format!("[INVALID_INPUT; not_applied] Invalid pi_write_try_fast payload: {e}"))?;
+            let path = PathBuf::from(req.abs_path.as_ref());
+            if req.content.len() > SYNC_WRITE_MAX_BYTES {
+                return Ok(json!({ "asyncRequired": true }));
+            }
+            if let Ok(meta) = std::fs::symlink_metadata(&path) {
+                if !meta.file_type().is_file() || meta.len() > SYNC_WRITE_MAX_BYTES as u64 {
+                    return Ok(json!({ "asyncRequired": true }));
+                }
+            }
+            execute_pi_write(session, &req)
         }
         "pi_write" => {
             let req: PiWriteReq = serde_json::from_str(payload)
                 .map_err(|e| format!("[INVALID_INPUT; not_applied] Invalid pi_write payload: {e}"))?;
-            let out = session.store.write_file_safe(
-                &PathBuf::from(req.abs_path.as_ref()),
-                req.content.as_ref(),
-                req.expected_version.as_deref(),
-                req.caller_id.as_deref(),
-                None,
-                "write",
-            )?;
-            serde_json::to_value(out).map_err(|e| e.to_string())
+            execute_pi_write(session, &req)
         }
         "pi_undo" => {
             let req: PiUndoReq = serde_json::from_str(payload)
@@ -660,17 +794,30 @@ fn dispatch_inner(session: &NapiSession, op: &str, payload: &str) -> Result<Valu
                 .into_iter()
                 .map(|s| (s.id, (s.batch_id, s.before_bytes, s.after_bytes)))
                 .collect();
-            let items = session.store.undo_last(
+            let dry_run = req.dry_run.unwrap_or(false);
+            let items = match session.store.undo_last(
                 req.target.as_deref(),
                 &PathBuf::from(req.cwd.as_ref()),
-                req.dry_run.unwrap_or(false),
-            )?;
+                dry_run,
+            ) {
+                Ok(items) => items,
+                Err(msg) => {
+                    if !dry_run && may_have_mutated_error(&msg) {
+                        session.search.clear();
+                    }
+                    return Err(msg);
+                }
+            };
             let enriched: Vec<Value> = items
                 .into_iter()
                 .map(|item| {
                     let (batch_id, before_bytes, after_bytes) =
                         before_meta.get(&item.id).copied().unwrap_or((None, None, None));
-                    let key = enpin_core::lock::normalize_path_key(&PathBuf::from(&item.path));
+                    let abs = PathBuf::from(&item.path);
+                    if !dry_run {
+                        session.search.invalidate_path(&abs);
+                    }
+                    let key = normalize_path_key(&abs);
                     let restored_version = if item.action == "restored" {
                         session.store.lookup_baseline(&key, None)
                     } else {
@@ -698,15 +845,57 @@ fn dispatch_inner(session: &NapiSession, op: &str, payload: &str) -> Result<Valu
         "pi_apply_patch" => {
             let req: PiApplyPatchReq = serde_json::from_str(payload)
                 .map_err(|e| format!("[INVALID_INPUT; not_applied] Invalid pi_apply_patch payload: {e}"))?;
-            let res = execute_apply_patch_with_receipt(
+            let cwd = PathBuf::from(req.cwd.as_ref());
+            let res = match execute_apply_patch_with_receipt(
                 &session.store,
-                &PathBuf::from(req.cwd.as_ref()),
+                &cwd,
                 req.patch.as_ref(),
                 req.expected_versions.as_ref(),
                 req.caller_id.as_deref(),
-            )
-            .map_err(|e| e.message)?;
-            serde_json::to_value(res).map_err(|e| e.to_string())
+            ) {
+                Ok(res) => res,
+                Err(err) => {
+                    if err.receipt.is_some() || may_have_mutated_error(&err.message) {
+                        session.search.clear();
+                    }
+                    return Err(err.message);
+                }
+            };
+            let any_changed = res.files.iter().any(|f| f.action != "unchanged");
+            let mut changed_files = Vec::with_capacity(res.files.len());
+            for f in &res.files {
+                let target_abs = cwd.join(&f.path);
+                session.search.invalidate_path(&target_abs);
+                let final_abs = if let Some(ref moved) = f.moved_to {
+                    let m_abs = cwd.join(moved);
+                    session.search.invalidate_path(&m_abs);
+                    m_abs
+                } else {
+                    target_abs
+                };
+                let key = normalize_path_key(&final_abs);
+                let version = if f.action == "delete" || f.action == "deleted" {
+                    None
+                } else {
+                    session.store.lookup_baseline(&key, req.caller_id.as_deref())
+                };
+                changed_files.push(json!({
+                    "op": f.action,
+                    "action": f.action,
+                    "path": f.path,
+                    "movedTo": f.moved_to,
+                    "key": key,
+                    "version": version,
+                }));
+            }
+            Ok(json!({
+                "applied": any_changed,
+                "changed": any_changed,
+                "summary": res.summary,
+                "batchId": res.batch_id,
+                "changedFiles": changed_files,
+                "files": res.files,
+            }))
         }
         "pi_grep" => {
             let req: PiGrepReq = serde_json::from_str(payload)
@@ -762,6 +951,23 @@ fn dispatch_inner(session: &NapiSession, op: &str, payload: &str) -> Result<Valu
                 "nextCursor": out.next_cursor,
             }))
         }
+        "pi_check" => {
+            let req: PiPathReq = serde_json::from_str(payload)
+                .map_err(|e| format!("[INVALID_INPUT; not_applied] Invalid pi_check payload: {e}"))?;
+            let path = PathBuf::from(req.abs_path.as_ref());
+            let (snap, different_gbk_text) = session.store.inspect_snapshot_for_explain(&path)?;
+            Ok(json!({
+                "path": snap.abs_path.to_string_lossy(),
+                "key": snap.key,
+                "version": snap.sha1,
+                "encoding": snap.verdict.encoding,
+                "bom": snap.bom,
+                "eol": snap.eol.as_str(),
+                "bytes": snap.raw.len(),
+                "candidates": snap.verdict.candidates,
+                "differentGbkText": different_gbk_text,
+            }))
+        }
         "pi_fix" => {
             let req: PiFixReq = serde_json::from_str(payload)
                 .map_err(|e| format!("[INVALID_INPUT; not_applied] Invalid pi_fix payload: {e}"))?;
@@ -774,18 +980,54 @@ fn dispatch_inner(session: &NapiSession, op: &str, payload: &str) -> Result<Valu
                         Some(ref s) if s == "LF" => LineEndingKind::LF,
                         _ => return Err("[INVALID_INPUT; not_applied] normalize_eol requires to='CRLF'|'LF'.".into()),
                     };
-                    let (changed, message) = session.store.normalize_eol(&path, target, dry)?;
-                    Ok(json!({ "changed": changed, "message": message }))
+                    match session.store.normalize_eol(&path, target, dry) {
+                        Ok((changed, message)) => {
+                            if changed && !dry {
+                                session.search.invalidate_path(&path);
+                            }
+                            Ok(json!({ "changed": changed, "message": message }))
+                        }
+                        Err(msg) => {
+                            if !dry && may_have_mutated_error(&msg) {
+                                session.search.invalidate_path(&path);
+                            }
+                            Err(msg)
+                        }
+                    }
                 }
                 "convert" => {
                     let to = req.to.as_deref().ok_or("[INVALID_INPUT; not_applied] convert requires target encoding.")?;
-                    let (changed, message) = session.store.convert_encoding(&path, to, req.bom, dry)?;
-                    Ok(json!({ "changed": changed, "message": message }))
+                    match session.store.convert_encoding(&path, to, req.bom, dry) {
+                        Ok((changed, message)) => {
+                            if changed && !dry {
+                                session.search.invalidate_path(&path);
+                            }
+                            Ok(json!({ "changed": changed, "message": message }))
+                        }
+                        Err(msg) => {
+                            if !dry && may_have_mutated_error(&msg) {
+                                session.search.invalidate_path(&path);
+                            }
+                            Err(msg)
+                        }
+                    }
                 }
                 "auto_fix_eol" => {
-                    let out = session.store.auto_fix_mixed_eol(&path, dry).map_err(|e| e.message)?;
-                    let labels: Vec<String> = out.files.iter().map(|f| f.label()).collect();
-                    Ok(json!({ "files": labels, "batchId": out.batch_id }))
+                    match session.store.auto_fix_mixed_eol(&path, dry) {
+                        Ok(out) => {
+                            if !dry && !out.files.is_empty() {
+                                session.search.clear();
+                            }
+                            let labels: Vec<String> = out.files.iter().map(|f| f.label()).collect();
+                            Ok(json!({ "files": labels, "batchId": out.batch_id }))
+                        }
+                        Err(err) => {
+                            if !dry && (!err.completed.files.is_empty() || err.failed_operation_may_have_mutated) {
+                                session.search.clear();
+                            }
+                            Err(err.message)
+                        }
+                    }
                 }
                 other => Err(format!("[INVALID_INPUT; not_applied] Unknown pi_fix action: {other}")),
             }
@@ -799,11 +1041,14 @@ fn dispatch_inner(session: &NapiSession, op: &str, payload: &str) -> Result<Valu
         "pi_invalidate_path" => {
             let req: PiPathReq = serde_json::from_str(payload)
                 .map_err(|e| format!("[INVALID_INPUT; not_applied] Invalid invalidate payload: {e}"))?;
-            session.store.invalidate_path(&PathBuf::from(req.abs_path.as_ref()));
+            let path = PathBuf::from(req.abs_path.as_ref());
+            session.store.invalidate_path(&path);
+            session.search.invalidate_path(&path);
             Ok(json!({ "invalidated": true }))
         }
         "pi_clear_session" => {
             session.store.clear_session_state();
+            session.search.clear();
             Ok(json!({ "cleared": true }))
         }
         "pi_clear_journal" => {
@@ -819,13 +1064,40 @@ unsafe extern "C" fn js_version(env: napi_env, _info: napi_callback_info) -> nap
     js_string_or_false(api, env, PKG_VERSION)
 }
 
-unsafe extern "C" fn js_create_session(env: napi_env, _info: napi_callback_info) -> napi_value {
+thread_local! {
+    /// Reusable scratch buffer for synchronous N-API JSON responses.
+    static SYNC_OUT: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+unsafe extern "C" fn js_create_session(env: napi_env, info: napi_callback_info) -> napi_value {
     let Some(api) = API.get() else { return std::ptr::null_mut(); };
+    let mut argc = 2usize;
+    let mut argv = [std::ptr::null_mut(); 2];
+    (api.get_cb_info)(env, info, &mut argc, argv.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut());
+
+    let mut store = CharsetStore::new();
+    if argc >= 2 {
+        if let Some(raw_enc) = read_js_string(api, env, argv[1]) {
+            let trimmed = raw_enc.trim();
+            if !trimmed.is_empty() {
+                if let Ok(norm) = normalize_encoding(trimmed) {
+                    store.default_encoding = Some(norm.to_string());
+                }
+            }
+        }
+    }
+    let scan_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 16);
+    let search = SearchEngine::new(64 * 1024 * 1024, scan_threads);
+    let warm_store = store.fork_session(store.default_encoding.clone(), store.default_eol);
+    search.enable_warm_prefetch(Arc::new(move |path| {
+        let _ = warm_store.warm_refresh_if_cached(path);
+    }));
+
     let id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
-    let session = Arc::new(NapiSession {
-        store: CharsetStore::new(),
-        search: SearchEngine::default(),
-    });
+    let session = Arc::new(NapiSession { store, search });
     sessions().lock().insert(id, session);
     let mut out = std::ptr::null_mut();
     (api.create_f64)(env, id as f64, &mut out);
@@ -854,6 +1126,7 @@ unsafe extern "C" fn js_clear_session(env: napi_env, info: napi_callback_info) -
         .and_then(get_session)
         .map(|s| {
             s.store.clear_session_state();
+            s.search.clear();
             true
         })
         .unwrap_or(false);
@@ -876,11 +1149,18 @@ unsafe extern "C" fn js_invoke_sync(env: napi_env, info: napi_callback_info) -> 
         (None, _, _) => json!({ "ok": false, "error": "[INVALID_INPUT; not_applied] Unknown N-API sessionId." }),
         _ => json!({ "ok": false, "error": "[INVALID_INPUT; not_applied] invokeSync requires (sessionId, op, payloadJson)." }),
     };
-    let mut out = Vec::new();
-    if !value_to_bytes(&resp, &mut out) {
-        return js_string_or_false(api, env, UNENCODABLE_RESPONSE_JSON);
-    }
-    js_bytes_or_false(api, env, &out)
+    SYNC_OUT.with(|cell| {
+        let mut out = cell.borrow_mut();
+        let ret = if !value_to_bytes(&resp, &mut out) {
+            js_string_or_false(api, env, UNENCODABLE_RESPONSE_JSON)
+        } else {
+            js_bytes_or_false(api, env, &out)
+        };
+        if out.capacity() > 1024 * 1024 {
+            *out = Vec::new();
+        }
+        ret
+    })
 }
 
 struct AsyncJob {
@@ -1185,5 +1465,61 @@ mod tests {
             F64_VALUE.store(7.0f64.to_bits(), SeqCst);
             assert_eq!(read_js_u64(&api, env, value), Some(7));
         }
+    }
+
+    #[test]
+    fn write_edit_patch_emit_camel_case_contracts_and_invalidate_search_immediately() {
+        let dir = std::env::temp_dir().join(format!(
+            "enpin-napi-unit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let file = dir.join("unit.c");
+        std::fs::write(&file, "int alpha = 1;\n").expect("seed file");
+
+        let session = NapiSession {
+            store: CharsetStore::new(),
+            search: SearchEngine::new(8 * 1024 * 1024, 2),
+        };
+        let cwd = dir.to_string_lossy().into_owned();
+        let abs = file.to_string_lossy().into_owned();
+
+        // Warm search index
+        let g0 = dispatch_op(&session, "pi_grep", &json!({ "cwd": cwd, "pattern": "alpha = 1", "literal": true }).to_string());
+        assert_eq!(g0["ok"], true);
+        assert_eq!(g0["data"]["matchCount"], 1);
+
+        // pi_write_try_fast returns camelCase bytesOnDisk + key + undoId and invalidates SearchEngine
+        let w = dispatch_op(&session, "pi_write_try_fast", &json!({ "absPath": abs, "content": "int alpha = 77;\n" }).to_string());
+        assert_eq!(w["ok"], true);
+        assert_eq!(w["data"]["applied"], true);
+        assert!(w["data"]["bytesOnDisk"].as_u64().unwrap() > 0);
+        assert!(w["data"]["key"].is_string());
+        assert!(w["data"]["undoId"].is_u64());
+
+        let g1 = dispatch_op(&session, "pi_grep", &json!({ "cwd": cwd, "pattern": "alpha = 77", "literal": true }).to_string());
+        assert_eq!(g1["data"]["matchCount"], 1);
+
+        // pi_apply_patch (multi-file) returns applied + batchId + changedFiles and invalidates SearchEngine
+        let file2 = dir.join("unit2.c");
+        std::fs::write(&file2, "int beta = 2;\n").expect("seed second file");
+        let patch = "*** Begin Patch\n*** Update File: unit.c\n@@\n-int alpha = 77;\n+int alpha = 88;\n*** Update File: unit2.c\n@@\n-int beta = 2;\n+int beta = 99;\n*** End Patch";
+        let p = dispatch_op(&session, "pi_apply_patch", &json!({ "cwd": cwd, "patch": patch }).to_string());
+        assert_eq!(p["ok"], true);
+        assert_eq!(p["data"]["applied"], true);
+        assert!(p["data"]["batchId"].is_u64());
+        assert_eq!(p["data"]["changedFiles"][0]["path"], "unit.c");
+        assert_eq!(p["data"]["changedFiles"][1]["path"], "unit2.c");
+
+        let g2 = dispatch_op(&session, "pi_grep", &json!({ "cwd": cwd, "pattern": "alpha = 88", "literal": true }).to_string());
+        assert_eq!(g2["data"]["matchCount"], 1);
+        let g3 = dispatch_op(&session, "pi_grep", &json!({ "cwd": cwd, "pattern": "beta = 99", "literal": true }).to_string());
+        assert_eq!(g3["data"]["matchCount"], 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

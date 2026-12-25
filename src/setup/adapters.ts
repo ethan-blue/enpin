@@ -70,6 +70,8 @@ export interface SetupOptions {
   readonly preferLegacy?: boolean;
   readonly hashlines?: boolean;
   readonly autoCommit?: boolean;
+  /** Optional shared local daemon flag (`--shared`) for native Rust MCP registrations. */
+  readonly shared?: boolean;
   readonly homeDir?: string;
   readonly stateDir?: string;
   readonly nodePath?: string;
@@ -191,7 +193,7 @@ function atomicWriteText(targetPath: string, content: string): void {
 
 function buildMcpArgs(mcpEntryPath: string | null, client: HostClientId, opts: SetupOptions, prevArgs?: readonly string[]): string[] {
   const args = mcpEntryPath ? [mcpEntryPath, "--client", client] : ["--client", client];
-  // When repairing/updating an existing registration without explicit caller flag overrides, preserve existing encoding/project flags.
+  // When repairing/updating an existing registration without explicit caller flag overrides, preserve existing encoding/project/daemon flags.
   // Works seamlessly when migrating between Node (`[".../enpin-mcp.mjs", "--client", ...]`) and native (`["--client", ...]`) args.
   const preserved: string[] = [];
   if (Array.isArray(prevArgs) && prevArgs.length > 0) {
@@ -209,6 +211,14 @@ function buildMcpArgs(mcpEntryPath: string | null, client: HostClientId, opts: S
         preserved.push(tok, prevArgs[++i]);
         continue;
       }
+      if (!mcpEntryPath && tok === "--daemon-endpoint" && i + 1 < prevArgs.length) {
+        preserved.push(tok, prevArgs[++i]);
+        continue;
+      }
+      if (!mcpEntryPath && opts.shared === undefined && (tok === "--shared" || tok === "--standalone")) {
+        preserved.push(tok);
+        continue;
+      }
       if (!hasExplicit) {
         if ((tok === "--encoding" || tok === "--eol") && i + 1 < prevArgs.length) {
           preserved.push(tok, prevArgs[++i]);
@@ -219,6 +229,8 @@ function buildMcpArgs(mcpEntryPath: string | null, client: HostClientId, opts: S
     }
   }
   args.push(...preserved);
+  if (!mcpEntryPath && opts.shared === true) args.push("--shared");
+  if (!mcpEntryPath && opts.shared === false) args.push("--standalone");
   if (opts.encoding) args.push("--encoding", opts.encoding);
   if (opts.eol) args.push("--eol", opts.eol);
   if (opts.preferLegacy) args.push("--prefer-legacy");
@@ -1467,7 +1479,11 @@ export function verifyMcpSmoke(commandPath: string, mcpEntryPath?: string | null
       sourceEncoding: "GBK", preferSourceOverUtf8: true, newFileLineEnding: "CRLF",
     }));
 
-    const spawnArgs = useNative ? ["--cwd", tmp, "--client", "generic"] : [mcpEntryPath!, "--cwd", tmp, "--client", "generic"];
+    // Always pass `--standalone` to native package smoke so it verifies the selected binary directly
+    // even when `ENPIN_SHARED_DAEMON=1` is set in the caller's environment.
+    const spawnArgs = useNative
+      ? ["--standalone", "--cwd", tmp, "--client", "generic"]
+      : [mcpEntryPath!, "--cwd", tmp, "--client", "generic"];
     const runRpc = (lines: unknown[]) =>
       spawnSync(commandPath, spawnArgs, {
         input: lines.map((l) => JSON.stringify(l)).join("\n") + "\n",

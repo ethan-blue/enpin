@@ -5,10 +5,12 @@ use std::fs::{self, OpenOptions};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const SLOTS: usize = 64;
 const RETENTION_DAYS: u64 = 14;
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Maps a raw `--client` value or `initialize.clientInfo.name` onto a canonical client bucket.
 /// The bucket set is identical to the TypeScript recorder's `CLIENTS` list
@@ -135,17 +137,46 @@ pub fn record(client: &str, code: &str, operation: &str, outcome: &str) {
     let mut hasher = DefaultHasher::new();
     payload.hash(&mut hasher);
     let start = (hasher.finish() % SLOTS as u64) as usize;
+    // Stage to a sibling temp file and publish atomically via hard_link so concurrent
+    // readers (`enpin feedback list`) never observe a half-written or empty slot file.
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dir.join(format!(".tmp-{}-{seq}.json", std::process::id()));
+    let mut tmp_opts = OpenOptions::new();
+    tmp_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        tmp_opts.mode(0o600);
+    }
+    let staged = match tmp_opts.open(&tmp_path) {
+        Ok(mut f) => f.write_all(payload.as_bytes()).is_ok(),
+        Err(_) => false,
+    };
+
     for offset in 0..SLOTS {
         let path = dir.join(format!("slot-{:03}.json", (start + offset) % SLOTS));
         if let Ok(meta) = fs::symlink_metadata(&path) {
             if !meta.is_file() || meta.len() > 4096 { continue; }
             if let Ok(previous) = fs::read_to_string(&path) {
-                if previous == payload { return; }
+                if previous == payload {
+                    if staged { let _ = fs::remove_file(&tmp_path); }
+                    return;
+                }
                 let expired = serde_json::from_str::<Value>(&previous).ok()
                     .and_then(|v| v["day"].as_u64()).is_some_and(|d| day.saturating_sub(d) >= RETENTION_DAYS);
                 if !expired || fs::remove_file(&path).is_err() { continue; }
             } else {
                 continue;
+            }
+        }
+        if staged {
+            match fs::hard_link(&tmp_path, &path) {
+                Ok(()) => {
+                    let _ = fs::remove_file(&tmp_path);
+                    return;
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(_) => {}
             }
         }
         let mut opts = OpenOptions::new();
@@ -157,8 +188,12 @@ pub fn record(client: &str, code: &str, operation: &str, outcome: &str) {
         }
         if let Ok(mut file) = opts.open(&path) {
             let _ = file.write_all(payload.as_bytes());
+            if staged { let _ = fs::remove_file(&tmp_path); }
             return;
         }
+    }
+    if staged {
+        let _ = fs::remove_file(&tmp_path);
     }
 }
 
