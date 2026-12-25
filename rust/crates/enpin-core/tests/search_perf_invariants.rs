@@ -522,3 +522,127 @@ fn bench_probe() {
     print_table("FORMATTING (indexed)", &fmt);
     print_table("BYPASS INDEX (live scan)", &bypass);
 }
+
+fn write_scaled_corpus(root: &Path, count: usize) -> usize {
+    let dirs = [
+        "src/core", "src/net", "src/ui", "src/util", "legacy/cn",
+        "legacy/tools", "docs", "res/strings", "web/client", "web/server",
+    ];
+    let mut rng = Rng(0x71A2_3B4C_5D6E_7F80);
+    let mut total_bytes = 0usize;
+    for i in 0..count {
+        let dir = dirs[i % dirs.len()];
+        let enc = match i % 20 {
+            19 => Enc::Binary,
+            8 | 18 => Enc::Utf16Le,
+            6 | 7 | 16 | 17 => Enc::Gbk,
+            _ => Enc::Utf8,
+        };
+        let ext = match enc {
+            Enc::Binary => "bin",
+            Enc::Gbk => "c",
+            Enc::Utf16Le | Enc::Utf16Be => "txt",
+            Enc::Utf8 if dir == "docs" => "md",
+            Enc::Utf8 if dir.starts_with("web/") => "ts",
+            Enc::Utf8 => "c",
+        };
+        let mut needles = Vec::new();
+        if enc != Enc::Binary {
+            if i % 500 == 7 {
+                needles.push((RARE_ASCII, 2));
+            }
+            if i % 3 == 0 {
+                needles.push((COMMON_ASCII, 3));
+            }
+            if i % 5 == 1 {
+                needles.push((FILES_ONLY_NEEDLE, 2));
+            }
+        }
+        let spec = Spec {
+            rel: format!("{dir}/file_{i:05}.{ext}"),
+            enc,
+            target_bytes: 2_400 + rng.below(4_000) as usize,
+            needles,
+        };
+        let path = root.join(&spec.rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        let bytes = if enc == Enc::Binary {
+            let mut buf = vec![0x7F];
+            while buf.len() < spec.target_bytes {
+                buf.extend_from_slice(&rng.next_u64().to_le_bytes());
+            }
+            buf
+        } else {
+            let text = build_text(&spec, 0xCAFE_BABE + i as u64, &mut rng);
+            encode_text(&text, enc)
+        };
+        fs::write(&path, &bytes).unwrap();
+        total_bytes += bytes.len();
+    }
+    total_bytes
+}
+
+#[test]
+#[ignore]
+fn bench_probe_scale_and_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo5k");
+    let cache_dir = tmp.path().join("idx_cache");
+    fs::create_dir_all(&root).unwrap();
+    let total_bytes = write_scaled_corpus(&root, 5_000);
+    println!(
+        "5k corpus: 5000 files, {:.1} MiB total",
+        total_bytes as f64 / (1024.0 * 1024.0)
+    );
+
+    // Seed OS page cache + persistent index cache once.
+    {
+        let seed = SearchEngine::default().with_index_cache_dir(Some(cache_dir.clone()));
+        let r = seed.search(&root, &q(RARE_ASCII)).unwrap();
+        assert_eq!(r.stats.mode, "trigram_index");
+        seed.flush_index_cache();
+    }
+
+    let mut rows = Vec::new();
+    rows.push(run_scenario("5k_cold_build_no_cache", 5, || {
+        SearchEngine::default()
+            .with_index_cache_dir(None)
+            .search(&root, &q(RARE_ASCII))
+            .unwrap()
+    }));
+    rows.push(run_scenario("5k_warm_restart_cached", 5, || {
+        SearchEngine::default()
+            .with_index_cache_dir(Some(cache_dir.clone()))
+            .search(&root, &q(RARE_ASCII))
+            .unwrap()
+    }));
+
+    let warm = SearchEngine::default().with_index_cache_dir(Some(cache_dir.clone()));
+    let _ = warm.search(&root, &q(RARE_ASCII)).unwrap();
+    std::thread::sleep(Duration::from_millis(60));
+    rows.push(run_scenario("5k_bypass_rare_ascii", 5, || {
+        let mut query = q(RARE_ASCII);
+        query.bypass_index = true;
+        warm.search(&root, &query).unwrap()
+    }));
+    rows.push(run_scenario("5k_hot_rare_ascii", 30, || {
+        warm.search(&root, &q(RARE_ASCII)).unwrap()
+    }));
+    rows.push(run_scenario("5k_hot_common_ascii", 30, || {
+        warm.search(&root, &q(COMMON_ASCII)).unwrap()
+    }));
+    rows.push(run_scenario("5k_hot_regex_no_literal", 30, || {
+        let mut query = q(REGEX_COMPLEX);
+        query.literal = false;
+        warm.search(&root, &query).unwrap()
+    }));
+    rows.push(run_scenario("5k_hot_files_only_500", 30, || {
+        let mut query = q(FILES_ONLY_NEEDLE);
+        query.files_only = true;
+        query.limit = Some(500);
+        warm.search(&root, &query).unwrap()
+    }));
+    print_table("5,000-FILE SCALE & CACHED RESTART", &rows);
+}
