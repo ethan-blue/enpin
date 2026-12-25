@@ -534,3 +534,94 @@ fn concurrent_edit_invalidate_and_grep_inside_rayon_pool_never_deadlocks() {
     // Verify clean final state matches bypass scan.
     let _ = Path::new(&root);
 }
+
+#[test]
+fn unsettled_fallback_always_live_validates_across_settle_boundary() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let target = root.join("edge.c");
+    for i in 0..8usize {
+        let old_tok = format!("SETTLE_OLD_{i:02}");
+        let new_tok = format!("SETTLE_NEW_{i:02}_EXTENDED_LEN");
+        fs::write(&target, format!("int {old_tok} = 1;\n")).unwrap();
+        let engine = SearchEngine::default();
+        // Build index (watcher now in unsettled startup window).
+        assert_eq!(engine.search(root, &q_lit(&old_tok)).unwrap().match_count, 1);
+
+        // Sleep close to the settle boundary, externally mutate with different size, and query
+        // immediately across trigram, no-literal regex, and paged modes without sleeping.
+        thread::sleep(Duration::from_millis((i as u64 * 4).min(24)));
+        fs::write(&target, format!("int {new_tok} = 2;\n")).unwrap();
+
+        let r_lit = engine.search(root, &q_lit(&old_tok)).unwrap();
+        assert_eq!(r_lit.match_count, 0, "round {i} stale trigram hit: {}", r_lit.text);
+
+        let mut q_pg = q_lit(&old_tok);
+        q_pg.page = Some(SearchCursor::default());
+        let r_pg = engine.search(root, &q_pg).unwrap();
+        assert_eq!(r_pg.match_count, 0, "round {i} stale paged hit: {}", r_pg.text);
+
+        let r_rx = engine.search(root, &q_regex(&format!(r"SETTLE_OLD_0?{i}\b"))).unwrap();
+        assert_eq!(r_rx.match_count, 0, "round {i} stale regex hit: {}", r_rx.text);
+    }
+}
+
+#[test]
+fn persistent_cache_refuses_symlinks_and_sets_private_unix_permissions() {
+    let repo_dir = tempdir().unwrap();
+    let cache_root = tempdir().unwrap();
+    let root = repo_dir.path();
+    fs::write(root.join("secret.c"), "const char *api_secret = \"TOP_SECRET_VALUE\";\n").unwrap();
+
+    // 1. Writing into a fresh private cache directory succeeds and (on Unix) enforces 0o700 / 0o600.
+    let private_dir = cache_root.path().join("private_cache");
+    {
+        let e = SearchEngine::default().with_index_cache_dir(Some(private_dir.clone()));
+        assert_eq!(e.search(root, &q_lit("TOP_SECRET_VALUE")).unwrap().match_count, 1);
+        e.flush_index_cache();
+    }
+    let idx_files: Vec<_> = fs::read_dir(&private_dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("enpinidx"))
+        .collect();
+    assert_eq!(idx_files.len(), 1);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(&private_dir).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(fs::metadata(idx_files[0].path()).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    // 2. A pre-placed file or symlink at the cache dir/file path must never overwrite external targets.
+    let outside_victim = cache_root.path().join("victim.txt");
+    fs::write(&outside_victim, b"UNTOUCHED_VICTIM").unwrap();
+    let link_dir = cache_root.path().join("sym_cache_dir");
+    #[cfg(unix)]
+    let link_created = std::os::unix::fs::symlink(cache_root.path(), &link_dir).is_ok();
+    #[cfg(windows)]
+    let link_created = std::os::windows::fs::symlink_dir(cache_root.path(), &link_dir).is_ok();
+    #[cfg(not(any(unix, windows)))]
+    let link_created = false;
+    if link_created {
+        let e = SearchEngine::default().with_index_cache_dir(Some(link_dir.clone()));
+        assert_eq!(e.search(root, &q_lit("TOP_SECRET_VALUE")).unwrap().match_count, 1);
+        e.flush_index_cache();
+        // No `.enpinidx` file should be written through the symlinked cache directory.
+        let leaked: Vec<_> = fs::read_dir(cache_root.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("enpinidx"))
+            .collect();
+        assert!(leaked.is_empty(), "wrote cache through symlinked dir: {leaked:?}");
+        assert_eq!(fs::read(&outside_victim).unwrap(), b"UNTOUCHED_VICTIM");
+    }
+
+    // Non-directory file at cache dir path is safely ignored without failing search.
+    let blocked_dir = cache_root.path().join("not_a_dir");
+    fs::write(&blocked_dir, b"REGULAR_FILE").unwrap();
+    let e_blocked = SearchEngine::default().with_index_cache_dir(Some(blocked_dir.clone()));
+    assert_eq!(e_blocked.search(root, &q_lit("TOP_SECRET_VALUE")).unwrap().match_count, 1);
+    e_blocked.flush_index_cache();
+    assert_eq!(fs::read(&blocked_dir).unwrap(), b"REGULAR_FILE");
+}
