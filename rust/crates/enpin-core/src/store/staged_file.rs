@@ -6,10 +6,7 @@ use std::io::{self, Write};
 use std::path::Path;
 
 #[cfg(windows)]
-use std::os::windows::{
-    ffi::OsStrExt,
-    io::{AsRawHandle, FromRawHandle},
-};
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 #[cfg(windows)]
 use windows_sys::Win32::{
     Foundation::{
@@ -48,35 +45,10 @@ impl StagedFile {
         #[cfg(windows)]
         let writer = {
             // Strict mode flushes explicitly. Write-through mode requests synchronous writes.
-            let mut stack_wide = [0u16; 512];
-            let mut heap_wide: Vec<u16> = Vec::new();
-            let mut len = 0usize;
-            for u in path.as_os_str().encode_wide() {
-                if u == 0 {
-                    return Err(io::Error::from(io::ErrorKind::InvalidInput));
-                }
-                if heap_wide.is_empty() && len + 1 < stack_wide.len() {
-                    stack_wide[len] = u;
-                    len += 1;
-                } else {
-                    if heap_wide.is_empty() {
-                        heap_wide.extend_from_slice(&stack_wide[..len]);
-                    }
-                    heap_wide.push(u);
-                    len += 1;
-                }
-            }
-            let ptr = if heap_wide.is_empty() {
-                stack_wide[len] = 0;
-                stack_wide.as_ptr()
-            } else {
-                heap_wide.push(0);
-                heap_wide.as_ptr()
-            };
             let flags = if strict { FILE_ATTRIBUTE_NORMAL } else { FILE_FLAG_WRITE_THROUGH };
-            let handle = unsafe {
+            let handle = crate::lock::with_windows_wide_path(path, |wide| unsafe {
                 CreateFileW(
-                    ptr,
+                    wide.as_ptr(),
                     GENERIC_READ | GENERIC_WRITE | DELETE,
                     FILE_SHARE_READ,
                     std::ptr::null(),
@@ -84,7 +56,8 @@ impl StagedFile {
                     flags,
                     std::ptr::null_mut(),
                 )
-            };
+            })
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
             if handle == INVALID_HANDLE_VALUE || handle.is_null() {
                 return Err(io::Error::last_os_error());
             }
@@ -197,46 +170,58 @@ impl StagedFile {
             owned_abs = std::path::absolute(dest)?;
             &owned_abs
         };
-        let mut name_stack = [0u16; 512];
-        let mut name_heap: Vec<u16> = Vec::new();
-        let mut name_len = 0usize;
-        for u in target.as_os_str().encode_wide() {
-            if u == 0 {
+        crate::lock::with_windows_wide_path(target, |wide_nul| -> io::Result<()> {
+            let name_slice = &wide_nul[..wide_nul.len().saturating_sub(1)];
+            let name_len = name_slice.len();
+            if name_len > 32767 {
                 return Err(io::Error::from(io::ErrorKind::InvalidInput));
             }
-            if name_heap.is_empty() && name_len < name_stack.len() {
-                name_stack[name_len] = u;
-                name_len += 1;
+            let bytes = name_len * 2;
+            let info_size = std::mem::size_of::<FILE_RENAME_INFO>() + bytes;
+            let words = info_size.div_ceil(std::mem::size_of::<usize>());
+            let mut stack_storage = [0usize; 144];
+            let mut heap_storage: Vec<usize> = Vec::new();
+            let info_ptr: *mut FILE_RENAME_INFO = if words <= stack_storage.len() {
+                stack_storage.as_mut_ptr().cast::<FILE_RENAME_INFO>()
             } else {
-                if name_heap.is_empty() {
-                    name_heap.extend_from_slice(&name_stack[..name_len]);
-                }
-                name_heap.push(u);
-                name_len += 1;
-            }
-        }
-        if name_len > 32767 {
-            return Err(io::Error::from(io::ErrorKind::InvalidInput));
-        }
-        let name_slice: &[u16] = if name_heap.is_empty() { &name_stack[..name_len] } else { &name_heap };
-        let bytes = name_len * 2;
-        let info_size = std::mem::size_of::<FILE_RENAME_INFO>() + bytes;
-        let words = info_size.div_ceil(std::mem::size_of::<usize>());
-        let mut stack_storage = [0usize; 144];
-        let mut heap_storage: Vec<usize> = Vec::new();
-        let info_ptr: *mut FILE_RENAME_INFO = if words <= stack_storage.len() {
-            stack_storage.as_mut_ptr().cast::<FILE_RENAME_INFO>()
-        } else {
-            heap_storage.resize(words, 0);
-            heap_storage.as_mut_ptr().cast::<FILE_RENAME_INFO>()
-        };
+                heap_storage.resize(words, 0);
+                heap_storage.as_mut_ptr().cast::<FILE_RENAME_INFO>()
+            };
 
-        // On NTFS (Windows 10 1607+), FileRenameInfoEx with POSIX semantics atomically unlinks
-        // the replaced destination even while our write-exclusive source fence handle stays open.
-        if replace {
-            let ok = unsafe {
-                (*info_ptr).Anonymous.Flags =
-                    FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
+            // On NTFS (Windows 10 1607+), FileRenameInfoEx with POSIX semantics atomically unlinks
+            // the replaced destination even while our write-exclusive source fence handle stays open.
+            if replace {
+                let ok = unsafe {
+                    (*info_ptr).Anonymous.Flags =
+                        FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
+                    (*info_ptr).RootDirectory = std::ptr::null_mut();
+                    (*info_ptr).FileNameLength = bytes as u32;
+                    std::ptr::copy_nonoverlapping(
+                        name_slice.as_ptr(),
+                        std::ptr::addr_of_mut!((*info_ptr).FileName).cast::<u16>(),
+                        name_len,
+                    );
+                    SetFileInformationByHandle(
+                        self.file.as_raw_handle(),
+                        FileRenameInfoEx,
+                        info_ptr.cast(),
+                        info_size as u32,
+                    )
+                };
+                if ok != 0 {
+                    return Ok(());
+                }
+                let err = io::Error::last_os_error();
+                let raw = err.raw_os_error().map(|c| c as u32);
+                if !matches!(raw, Some(ERROR_INVALID_FUNCTION | ERROR_INVALID_PARAMETER | ERROR_NOT_SUPPORTED)) {
+                    return Err(err);
+                }
+            }
+
+            // Pointer-aligned storage includes the variable UTF-16 tail. RootDirectory stays null.
+            unsafe {
+                (*info_ptr).Anonymous.Flags = 0;
+                (*info_ptr).Anonymous.ReplaceIfExists = replace.into();
                 (*info_ptr).RootDirectory = std::ptr::null_mut();
                 (*info_ptr).FileNameLength = bytes as u32;
                 std::ptr::copy_nonoverlapping(
@@ -244,39 +229,13 @@ impl StagedFile {
                     std::ptr::addr_of_mut!((*info_ptr).FileName).cast::<u16>(),
                     name_len,
                 );
-                SetFileInformationByHandle(
-                    self.file.as_raw_handle(),
-                    FileRenameInfoEx,
-                    info_ptr.cast(),
-                    info_size as u32,
-                )
-            };
-            if ok != 0 {
-                return Ok(());
+                if SetFileInformationByHandle(self.file.as_raw_handle(), FileRenameInfo, info_ptr.cast(), info_size as u32) == 0 {
+                    return Err(io::Error::last_os_error());
+                }
             }
-            let err = io::Error::last_os_error();
-            let raw = err.raw_os_error().map(|c| c as u32);
-            if !matches!(raw, Some(ERROR_INVALID_FUNCTION | ERROR_INVALID_PARAMETER | ERROR_NOT_SUPPORTED)) {
-                return Err(err);
-            }
-        }
-
-        // Pointer-aligned storage includes the variable UTF-16 tail. RootDirectory stays null.
-        unsafe {
-            (*info_ptr).Anonymous.Flags = 0;
-            (*info_ptr).Anonymous.ReplaceIfExists = replace.into();
-            (*info_ptr).RootDirectory = std::ptr::null_mut();
-            (*info_ptr).FileNameLength = bytes as u32;
-            std::ptr::copy_nonoverlapping(
-                name_slice.as_ptr(),
-                std::ptr::addr_of_mut!((*info_ptr).FileName).cast::<u16>(),
-                name_len,
-            );
-            if SetFileInformationByHandle(self.file.as_raw_handle(), FileRenameInfo, info_ptr.cast(), info_size as u32) == 0 {
-                return Err(io::Error::last_os_error());
-            }
-        }
-        Ok(())
+            Ok(())
+        })
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?
     }
 }
 

@@ -125,6 +125,24 @@ fn read_target(workspace: &Path, target: &Path) -> io::Result<Option<Vec<u8>>> {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid recovery target or ancestor"));
         }
     }
+    #[cfg(windows)]
+    {
+        let mut last_err = None;
+        for &delay in &[0u64, 2, 5, 10, 20] {
+            if delay > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+            }
+            match fs::read(target) {
+                Ok(bytes) => return Ok(Some(bytes)),
+                Err(e) if crate::lock::is_windows_transient_io_err(&e) => {
+                    last_err = Some(e);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| io::Error::other("transient read failure")))
+    }
+    #[cfg(not(windows))]
     fs::read(target).map(Some)
 }
 
@@ -211,7 +229,32 @@ impl ActiveWalGuard {
             return Err(e);
         }
         drop(f);
-        if let Err(e) = fs::rename(&tmp, &self.meta_path) {
+        #[cfg(windows)]
+        let rename_res = {
+            let mut res = Ok(());
+            for &delay in &[0u64, 2, 5, 10, 20] {
+                if delay > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(delay));
+                }
+                match fs::rename(&tmp, &self.meta_path) {
+                    Ok(()) => {
+                        res = Ok(());
+                        break;
+                    }
+                    Err(e) if crate::lock::is_windows_transient_io_err(&e) => {
+                        res = Err(e);
+                    }
+                    Err(e) => {
+                        res = Err(e);
+                        break;
+                    }
+                }
+            }
+            res
+        };
+        #[cfg(not(windows))]
+        let rename_res = fs::rename(&tmp, &self.meta_path);
+        if let Err(e) = rename_res {
             let _ = fs::remove_file(&tmp);
             return Err(e);
         }

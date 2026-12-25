@@ -16,7 +16,10 @@ use crate::encoding::{
     restore_line_endings_cow, EncodeError, FileKind, LineEndingKind, Verdict,
 };
 #[cfg(windows)]
-use crate::lock::{canonical_path_from_handle, canonical_path_from_handle_fast};
+use crate::lock::{
+    canonical_path_from_handle, canonical_path_from_handle_fast, is_windows_transient_code,
+    is_windows_transient_io_err, with_windows_wide_path,
+};
 use crate::lock::{
     canonical_lock_key, canonical_lock_path, file_identity_for_file, file_identity_for_path,
     normalize_path_key, validate_writable_path, with_path_locks, FileIdentity,
@@ -39,7 +42,7 @@ use std::time::UNIX_EPOCH;
 
 const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CACHE_ENTRIES: usize = 4096;
-const MAX_SINGLE_CACHE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SINGLE_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const CONFIG_CACHE_TTL: Duration = Duration::from_millis(250);
 pub const MAX_UNDO_ENTRIES: usize = 128;
 const RECOVERY_ROOT_ENV: &str = "ENPIN_RECOVERY_ROOT";
@@ -215,7 +218,9 @@ pub struct FileSnapshot {
     pub bom: bool,
     pub eol: LineEndingKind,
     pub config_hint: DecodePolicy,
-    /// NTFS change journal hint. Always validate cached bytes against the live handle.
+    /// NTFS change journal USN captured under a write-exclusive handle (`FILE_SHARE_READ | FILE_SHARE_DELETE`).
+    /// Only populated when zero external writers held the file open at snapshot time, so a matching live
+    /// `(identity, stamp, usn > 0)` under a fresh write-exclusive handle proves unchanged bytes.
     #[cfg(windows)]
     pub usn: Option<i64>,
     /// Lazily populated symbol table validated against this exact snapshot's `stamp` & `sha1`.
@@ -561,77 +566,8 @@ pub fn assert_writable_regular_target(abs_path: &Path) -> Result<(fs::Metadata, 
 pub fn open_writable_regular_handle(abs_path: &Path) -> Result<(fs::File, FileStamp, Option<FileIdentity>), String> {
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
-        use std::os::windows::io::FromRawHandle;
-        use windows_sys::Win32::Foundation::{
-            GetLastError, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, INVALID_HANDLE_VALUE,
-        };
-        use windows_sys::Win32::Storage::FileSystem::{
-            CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
-            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
-            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
-            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
-        };
-
-        let wide: Vec<u16> = abs_path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-        let handle = unsafe {
-            CreateFileW(
-                wide.as_ptr(),
-                FILE_GENERIC_READ,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                std::ptr::null(),
-                OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-                std::ptr::null_mut(),
-            )
-        };
-        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
-            let err = unsafe { GetLastError() };
-            if err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND {
-                return Err(format!("[NOT_FOUND; not_applied] File not found: {}", abs_path.display()));
-            }
-            let _ = assert_writable_regular_target(abs_path)?;
-            let os_err = std::io::Error::from_raw_os_error(err as i32);
-            return Err(format!("[READ_FAILED; not_applied] Cannot open {}: {os_err}", abs_path.display()));
-        }
-        let file = unsafe { fs::File::from_raw_handle(handle as _) };
-        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-        if unsafe { GetFileInformationByHandle(handle as _, &mut info) } == 0 {
-            let os_err = std::io::Error::last_os_error();
-            return Err(format!("[READ_FAILED; not_applied] Cannot inspect {}: {os_err}", abs_path.display()));
-        }
-        if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            if let Ok(meta) = fs::symlink_metadata(abs_path) {
-                if meta.file_type().is_symlink() {
-                    return Err(format!("[UNSUPPORTED_FILE; not_applied] Refused to modify symbolic link: {}", abs_path.display()));
-                }
-                if !meta.is_file() {
-                    return Err(format!("[UNSUPPORTED_FILE; not_applied] Not a regular file: {}", abs_path.display()));
-                }
-            } else {
-                return Err(format!("[UNSUPPORTED_FILE; not_applied] Refused to modify symbolic link: {}", abs_path.display()));
-            }
-        }
-        if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
-            return Err(format!("[UNSUPPORTED_FILE; not_applied] Not a regular file: {}", abs_path.display()));
-        }
-        if (info.dwFileAttributes & FILE_ATTRIBUTE_READONLY) != 0 {
-            return Err(format!("[PERMISSION_DENIED; not_applied] Refused to modify read-only file: {}", abs_path.display()));
-        }
-        if info.nNumberOfLinks > 1 {
-            return Err(format!(
-                "[UNSUPPORTED_FILE; not_applied] Refused to modify multi-hardlink file (nlink={}): {}",
-                info.nNumberOfLinks,
-                abs_path.display()
-            ));
-        }
-        let stamp = FileStamp::from_win_handle_info(&info);
-        let id = FileIdentity {
-            dev: info.dwVolumeSerialNumber as u64,
-            ino: ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64),
-            nlink: info.nNumberOfLinks as u64,
-        };
-        Ok((file, stamp, Some(id)))
+        let (file, stamp, id, _) = open_writable_regular_fenced_status(abs_path, false)?;
+        Ok((file, stamp, id))
     }
     #[cfg(not(windows))]
     {
@@ -688,6 +624,113 @@ pub fn open_writable_regular_handle(abs_path: &Path) -> Result<(fs::File, FileSt
 }
 
 /// Obtain the read stamp and identity from the same handle as the content.
+/// On Windows, prefers a write-exclusive share mode (`FILE_SHARE_READ | FILE_SHARE_DELETE`) so the
+/// kernel proves zero open writers (preventing NTFS same-handle USN coalescing), automatically
+/// falling back to full sharing if an external writer holds the file open.
+#[cfg(windows)]
+fn open_read_snapshot(path: &Path) -> Result<(fs::File, FileStamp, Option<FileIdentity>, bool), String> {
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Foundation::{
+        GetLastError, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION,
+        INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, SYNCHRONIZE,
+    };
+
+    let access = FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    let mut write_exclusive = true;
+    let mut handle = INVALID_HANDLE_VALUE;
+    let mut last_err: u32 = 0;
+
+    let open_res = with_windows_wide_path(path, |wide| {
+        // Attempt write-exclusive open first (follows symlinks cleanly without OPEN_REPARSE_POINT).
+        let h = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                access,
+                FILE_SHARE_READ | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                std::ptr::null_mut(),
+            )
+        };
+        if h != INVALID_HANDLE_VALUE && !h.is_null() {
+            handle = h;
+            return;
+        }
+        let err = unsafe { GetLastError() };
+        last_err = err;
+        if err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND {
+            return;
+        }
+        // An external writer or transient scanner holds a conflicting share mode: fall back to
+        // shared read mode with bounded retry on transient Windows sharing/delete-pending errors.
+        if err == ERROR_SHARING_VIOLATION || is_windows_transient_code(err) {
+            write_exclusive = false;
+            for &delay in &[0u64, 2, 5, 10, 20] {
+                if delay > 0 {
+                    std::thread::sleep(Duration::from_millis(delay));
+                }
+                let h2 = unsafe {
+                    CreateFileW(
+                        wide.as_ptr(),
+                        access,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                        std::ptr::null(),
+                        OPEN_EXISTING,
+                        FILE_FLAG_BACKUP_SEMANTICS,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if h2 != INVALID_HANDLE_VALUE && !h2.is_null() {
+                    handle = h2;
+                    return;
+                }
+                let e2 = unsafe { GetLastError() };
+                last_err = e2;
+                if !is_windows_transient_code(e2) {
+                    return;
+                }
+            }
+        }
+    });
+    if open_res.is_none() {
+        return Err(format!("[READ_FAILED; not_applied] Invalid path containing NUL: {}", path.display()));
+    }
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        let os_err = std::io::Error::from_raw_os_error(last_err as i32);
+        let code = if last_err == ERROR_FILE_NOT_FOUND || last_err == ERROR_PATH_NOT_FOUND {
+            "NOT_FOUND"
+        } else if path.is_dir() {
+            "UNSUPPORTED_FILE"
+        } else {
+            "READ_FAILED"
+        };
+        return Err(format!("[{code}; not_applied] Cannot open {}: {os_err}", path.display()));
+    }
+    let file = unsafe { fs::File::from_raw_handle(handle as _) };
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(handle as _, &mut info) } == 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(format!("[READ_FAILED; not_applied] Cannot inspect {}: {err}", path.display()));
+    }
+    if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        return Err(format!("[UNSUPPORTED_FILE; not_applied] Not a regular file: {}", path.display()));
+    }
+    let id = FileIdentity {
+        dev: info.dwVolumeSerialNumber as u64,
+        ino: ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64,
+        nlink: info.nNumberOfLinks as u64,
+    };
+    Ok((file, FileStamp::from_win_handle_info(&info), Some(id), write_exclusive))
+}
+
+/// Obtain the read stamp and identity from the same handle as the content.
+#[cfg(not(windows))]
 fn open_read_snapshot(path: &Path) -> Result<(fs::File, FileStamp, Option<FileIdentity>), String> {
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
@@ -706,44 +749,19 @@ fn open_read_snapshot(path: &Path) -> Result<(fs::File, FileStamp, Option<FileId
         };
         format!("[{code}; not_applied] Cannot open {}: {e}", path.display())
     })?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Storage::FileSystem::{
-            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
-        };
-        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-        // The file owns the handle and info remains writable for this call.
-        if unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) } == 0 {
-            let err = std::io::Error::last_os_error();
-            return Err(format!("[READ_FAILED; not_applied] Cannot inspect {}: {err}", path.display()));
-        }
-        if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
-            return Err(format!("[UNSUPPORTED_FILE; not_applied] Not a regular file: {}", path.display()));
-        }
-        let id = FileIdentity {
-            dev: info.dwVolumeSerialNumber as u64,
-            ino: ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64,
-            nlink: info.nNumberOfLinks as u64,
-        };
-        Ok((file, FileStamp::from_win_handle_info(&info), Some(id)))
+    let meta = file.metadata().map_err(|e| format!("[READ_FAILED; not_applied] Cannot inspect {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("[UNSUPPORTED_FILE; not_applied] Not a regular file: {}", path.display()));
     }
-    #[cfg(not(windows))]
-    {
-        let meta = file.metadata().map_err(|e| format!("[READ_FAILED; not_applied] Cannot inspect {}: {e}", path.display()))?;
-        if !meta.is_file() {
-            return Err(format!("[UNSUPPORTED_FILE; not_applied] Not a regular file: {}", path.display()));
-        }
-        let stamp = FileStamp::from_meta(&meta);
-        #[cfg(unix)]
-        let id = {
-            use std::os::unix::fs::MetadataExt;
-            Some(FileIdentity { dev: stamp.dev, ino: stamp.ino, nlink: meta.nlink() })
-        };
-        #[cfg(not(unix))]
-        let id = file_identity_for_file(&file);
-        Ok((file, stamp, id))
-    }
+    let stamp = FileStamp::from_meta(&meta);
+    #[cfg(unix)]
+    let id = {
+        use std::os::unix::fs::MetadataExt;
+        Some(FileIdentity { dev: stamp.dev, ino: stamp.ino, nlink: meta.nlink() })
+    };
+    #[cfg(not(unix))]
+    let id = file_identity_for_file(&file);
+    Ok((file, stamp, id))
 }
 
 fn read_snapshot_bytes(file: &mut fs::File, stamp: FileStamp, path: &Path) -> Result<Vec<u8>, String> {
@@ -1082,17 +1100,36 @@ impl CharsetStore {
         // Metadata alone cannot establish byte equality.
 
         // Bind metadata and bytes to the same object, even if the path changes mid-read.
+        #[cfg(windows)]
+        let (mut file, stamp, id, write_exclusive) = phase::scope("load:open", || open_read_snapshot(abs_path))?;
+        #[cfg(not(windows))]
         let (mut file, stamp, id) = phase::scope("load:open", || open_read_snapshot(abs_path))?;
         if let Some(hit) = cached {
             let _pg = phase::Guard::new("snap:cache_validate");
+            // NTFS USN fast path: when both the cached snapshot and this live handle excluded
+            // `FILE_SHARE_WRITE` (eliminating same-handle USN coalescing), an identical kernel
+            // `(identity, stamp, usn > 0)` proves bytes are unchanged without reading the file.
+            #[cfg(windows)]
+            if write_exclusive
+                && hit.config_hint == cfg
+                && hit.identity == id
+                && hit.stamp == stamp
+            {
+                if let Some(cached_usn) = hit.usn.filter(|&u| u > 0) {
+                    if read_ntfs_usn(&file) == Some(cached_usn) {
+                        observe(&file);
+                        return Ok(hit);
+                    }
+                }
+            }
             let live = read_snapshot_bytes(&mut file, stamp, abs_path)?;
             observe(&file);
             if hit.config_hint == cfg && hit.identity == id && hit.stamp == stamp && live == *hit.raw {
                 // Post-commit snapshots carry no USN (CloseHandle advances it); the first live
-                // validation attaches the kernel hint. Verdict, text, EOL, and SHA-1 are pure
-                // functions of the raw bytes and policy just proven equal, so they are reused.
+                // write-exclusive validation attaches the kernel USN. Verdict, text, EOL, symbols,
+                // and SHA-1 are pure functions of the raw bytes and policy just proven equal.
                 #[cfg(windows)]
-                if hit.usn.is_none() {
+                if hit.usn.is_none() && write_exclusive {
                     if let Some(live_usn) = read_ntfs_usn(&file) {
                         let handle_canon = canonical_path_from_handle_fast(&file, abs_path, id)
                             .unwrap_or_else(|| canonical_lock_path(abs_path));
@@ -1108,7 +1145,7 @@ impl CharsetStore {
             #[cfg(not(windows))]
             let handle_canon: Option<PathBuf> = None;
             #[cfg(windows)]
-            let live_usn = read_ntfs_usn(&file);
+            let live_usn = if write_exclusive { read_ntfs_usn(&file) } else { None };
             let snap = self.build_snapshot_from_raw_with_canon(
                 abs_path,
                 handle_canon,
@@ -1125,7 +1162,7 @@ impl CharsetStore {
         #[cfg(windows)]
         let handle_canon = canonical_path_from_handle_fast(&file, abs_path, id);
         #[cfg(windows)]
-        let live_usn = read_ntfs_usn(&file);
+        let live_usn = if write_exclusive { read_ntfs_usn(&file) } else { None };
         #[cfg(not(windows))]
         let handle_canon: Option<PathBuf> = None;
 
@@ -1211,24 +1248,51 @@ impl CharsetStore {
         let cfg = self.config_hint_for_file(abs_path);
         let norm_key = normalize_path_key(abs_path);
 
-        // Bind mutation planning to actual bytes, even on a metadata cache hit.
-
+        // Always prefer write-exclusive open so NTFS USN validation proves zero concurrent writers.
         let (mut file, stamp, id, write_exclusive) = phase::scope("live:open_read", || {
-            open_writable_regular_fenced_status(abs_path, pin_for_commit)
+            open_writable_regular_fenced_status(abs_path, true)
         })?;
+        let attached = plain_stream_verdict(&file)
+            .ok_or("[STREAM_CHECK_FAILED; not_applied] Incomplete Windows stream list.")?;
+        let cached = self.cache.lock().get(&norm_key).cloned();
+        if let Some(ref hit) = cached {
+            if write_exclusive
+                && hit.identity == id
+                && hit.stamp == stamp
+                && hit.config_hint == cfg
+            {
+                if let Some(cached_usn) = hit.usn.filter(|&u| u > 0) {
+                    if read_ntfs_usn(&file) == Some(cached_usn) {
+                        let pinned = if pin_for_commit { Some(file) } else { None };
+                        return Ok((Arc::clone(hit), attached, pinned));
+                    }
+                }
+            }
+        }
         let mut raw = Vec::with_capacity(stamp.size as usize);
         file.read_to_end(&mut raw)
             .map_err(|e| format!("[READ_FAILED; not_applied] Cannot read {}: {e}", abs_path.display()))?;
-        let attached = plain_stream_verdict(&file)
-            .ok_or("[STREAM_CHECK_FAILED; not_applied] Incomplete Windows stream list.")?;
-        if let Some(hit) = self.cache.lock().get(&norm_key).cloned() {
+        let live_usn = if write_exclusive { read_ntfs_usn(&file) } else { None };
+        if let Some(hit) = cached {
             if hit.identity == id && hit.stamp == stamp && *hit.raw == raw && hit.config_hint == cfg {
+                let out = if hit.usn.is_none() {
+                    if let Some(u) = live_usn {
+                        let handle_canon = canonical_path_from_handle_fast(&file, abs_path, id)
+                            .unwrap_or_else(|| canonical_lock_path(abs_path));
+                        let upgraded = self.rebind_snapshot_with_usn(&hit, handle_canon, u);
+                        self.insert_cache(norm_key, Arc::clone(&upgraded));
+                        upgraded
+                    } else {
+                        hit
+                    }
+                } else {
+                    hit
+                };
                 let pinned = if pin_for_commit && write_exclusive { Some(file) } else { None };
-                return Ok((hit, attached, pinned));
+                return Ok((out, attached, pinned));
             }
         }
         let handle_canon = canonical_path_from_handle_fast(&file, abs_path, id);
-        let live_usn = read_ntfs_usn(&file);
         let pinned = if pin_for_commit && write_exclusive { Some(file) } else { None };
         let snap = phase::scope("live:build", || {
             self.build_snapshot_from_raw_with_canon(abs_path, handle_canon, raw, stamp, id, live_usn, cfg)
@@ -1252,53 +1316,76 @@ impl CharsetStore {
         observe: impl FnOnce(&fs::File),
     ) -> Result<Arc<FileSnapshot>, String> {
         use crate::phase;
-        #[cfg(windows)]
-        let mut handle_canon: Option<PathBuf> = None;
-        #[cfg(windows)]
-        let mut live_usn: Option<i64> = None;
-        #[cfg(not(windows))]
-        let handle_canon: Option<PathBuf> = None;
-        let (raw, stamp, id) = phase::scope("live:open_read", || {
-            open_and_read_writable_regular_observed(abs_path, |file, id| {
-                #[cfg(windows)]
-                {
-                    handle_canon = canonical_path_from_handle_fast(file, abs_path, id);
-                    live_usn = read_ntfs_usn(file);
-                }
-                #[cfg(not(windows))]
-                let _ = id;
-                observe(file);
-            })
-        })?;
         let norm_key = normalize_path_key(abs_path);
-
-        // The Windows stamp omits the filesystem identity; the freshly opened handle supplies it.
-        // Reuse cached mutation data only for the same object, bytes, stamp, and policy.
-        if let Some(hit) = self.cache.lock().get(&norm_key).cloned() {
-            if hit.identity == id && hit.stamp == stamp && *hit.raw == raw && hit.config_hint == cfg {
-                return Ok(hit);
+        #[cfg(windows)]
+        {
+            let (mut file, stamp, id, write_exclusive) = phase::scope("live:open_read", || {
+                open_writable_regular_fenced_status(abs_path, true)
+            })?;
+            let cached = self.cache.lock().get(&norm_key).cloned();
+            if let Some(ref hit) = cached {
+                if write_exclusive
+                    && hit.identity == id
+                    && hit.stamp == stamp
+                    && hit.config_hint == cfg
+                {
+                    if let Some(cached_usn) = hit.usn.filter(|&u| u > 0) {
+                        if read_ntfs_usn(&file) == Some(cached_usn) {
+                            observe(&file);
+                            return Ok(Arc::clone(hit));
+                        }
+                    }
+                }
             }
+            let mut raw = Vec::with_capacity(stamp.size as usize);
+            file.read_to_end(&mut raw)
+                .map_err(|e| format!("[READ_FAILED; not_applied] Cannot read {}: {e}", abs_path.display()))?;
+            let live_usn = if write_exclusive { read_ntfs_usn(&file) } else { None };
+            observe(&file);
+            if let Some(hit) = cached {
+                if hit.identity == id && hit.stamp == stamp && *hit.raw == raw && hit.config_hint == cfg {
+                    if hit.usn.is_none() {
+                        if let Some(u) = live_usn {
+                            let handle_canon = canonical_path_from_handle_fast(&file, abs_path, id)
+                                .unwrap_or_else(|| canonical_lock_path(abs_path));
+                            let upgraded = self.rebind_snapshot_with_usn(&hit, handle_canon, u);
+                            self.insert_cache(norm_key, Arc::clone(&upgraded));
+                            return Ok(upgraded);
+                        }
+                    }
+                    return Ok(hit);
+                }
+            }
+            let handle_canon = canonical_path_from_handle_fast(&file, abs_path, id);
+            let snap = phase::scope("live:build", || {
+                self.build_snapshot_from_raw_with_canon(abs_path, handle_canon, raw, stamp, id, live_usn, cfg)
+            })?;
+            self.insert_cache(norm_key, Arc::clone(&snap));
+            Ok(snap)
         }
-
-        let snap = phase::scope("live:build", || {
-            self.build_snapshot_from_raw_with_canon(
-                abs_path,
-                handle_canon,
-                raw,
-                stamp,
-                id,
-                #[cfg(windows)]
-                live_usn,
-                cfg,
-            )
-        })?;
-        self.insert_cache(norm_key, Arc::clone(&snap));
-        Ok(snap)
+        #[cfg(not(windows))]
+        {
+            let (raw, stamp, id) = phase::scope("live:open_read", || {
+                open_and_read_writable_regular_observed(abs_path, |file, _id| {
+                    observe(file);
+                })
+            })?;
+            if let Some(hit) = self.cache.lock().get(&norm_key).cloned() {
+                if hit.identity == id && hit.stamp == stamp && *hit.raw == raw && hit.config_hint == cfg {
+                    return Ok(hit);
+                }
+            }
+            let snap = phase::scope("live:build", || {
+                self.build_snapshot_from_raw_with_canon(abs_path, None, raw, stamp, id, cfg)
+            })?;
+            self.insert_cache(norm_key, Arc::clone(&snap));
+            Ok(snap)
+        }
     }
 
     /// Re-key an exact-match snapshot under a freshly resolved canonical path and attach `usn`.
     /// Only valid after the caller proved live bytes, stamp, identity, and policy equal the
-    /// cached snapshot's; derived fields are shared, never recomputed.
+    /// cached snapshot's; derived fields (including cached symbols) are shared, never recomputed.
     #[cfg(windows)]
     fn rebind_snapshot_with_usn(&self, hit: &FileSnapshot, canon: PathBuf, usn: i64) -> Arc<FileSnapshot> {
         let key = normalize_path_key(&canon);
@@ -1316,7 +1403,7 @@ impl CharsetStore {
             eol: hit.eol,
             config_hint: hit.config_hint.clone(),
             usn: Some(usn),
-            symbols: Arc::new(Mutex::new(None)),
+            symbols: Arc::clone(&hit.symbols),
         })
     }
 
@@ -1424,44 +1511,19 @@ impl CharsetStore {
     /// process already modified the file on disk. Never used to skip live byte verification.
     #[cfg(windows)]
     pub(crate) fn matches_live_fast_metadata(path: &Path, expected: FileStamp) -> bool {
-        use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::Storage::FileSystem::{
             GetFileAttributesExW, GetFileExInfoStandard, FILE_ATTRIBUTE_DIRECTORY,
             FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, WIN32_FILE_ATTRIBUTE_DATA,
         };
-        let mut stack = [0u16; 512];
-        let mut heap: Vec<u16> = Vec::new();
-        let mut len = 0usize;
-        for u in path.as_os_str().encode_wide() {
-            if u == 0 {
-                return false;
-            }
-            if heap.is_empty() && len + 1 < stack.len() {
-                stack[len] = u;
-                len += 1;
-            } else {
-                if heap.is_empty() {
-                    heap.extend_from_slice(&stack[..len]);
-                }
-                heap.push(u);
-                len += 1;
-            }
-        }
-        let ptr = if heap.is_empty() {
-            stack[len] = 0;
-            stack.as_ptr()
-        } else {
-            heap.push(0);
-            heap.as_ptr()
-        };
         let mut data: WIN32_FILE_ATTRIBUTE_DATA = unsafe { std::mem::zeroed() };
-        let ok = unsafe {
+        let ok = with_windows_wide_path(path, |wide| unsafe {
             GetFileAttributesExW(
-                ptr,
+                wide.as_ptr(),
                 GetFileExInfoStandard,
                 (&mut data as *mut WIN32_FILE_ATTRIBUTE_DATA).cast(),
             )
-        };
+        })
+        .unwrap_or(0);
         if ok == 0 {
             return false;
         }
@@ -1481,44 +1543,19 @@ impl CharsetStore {
     pub fn is_small_regular_for_sync_read(path: &Path, max_bytes: u64) -> bool {
         #[cfg(windows)]
         {
-            use std::os::windows::ffi::OsStrExt;
             use windows_sys::Win32::Storage::FileSystem::{
                 GetFileAttributesExW, GetFileExInfoStandard, FILE_ATTRIBUTE_DIRECTORY,
                 FILE_ATTRIBUTE_REPARSE_POINT, WIN32_FILE_ATTRIBUTE_DATA,
             };
-            let mut stack = [0u16; 512];
-            let mut heap: Vec<u16> = Vec::new();
-            let mut len = 0usize;
-            for u in path.as_os_str().encode_wide() {
-                if u == 0 {
-                    return false;
-                }
-                if heap.is_empty() && len + 1 < stack.len() {
-                    stack[len] = u;
-                    len += 1;
-                } else {
-                    if heap.is_empty() {
-                        heap.extend_from_slice(&stack[..len]);
-                    }
-                    heap.push(u);
-                    len += 1;
-                }
-            }
-            let ptr = if heap.is_empty() {
-                stack[len] = 0;
-                stack.as_ptr()
-            } else {
-                heap.push(0);
-                heap.as_ptr()
-            };
             let mut data: WIN32_FILE_ATTRIBUTE_DATA = unsafe { std::mem::zeroed() };
-            let ok = unsafe {
+            let ok = with_windows_wide_path(path, |wide| unsafe {
                 GetFileAttributesExW(
-                    ptr,
+                    wide.as_ptr(),
                     GetFileExInfoStandard,
                     (&mut data as *mut WIN32_FILE_ATTRIBUTE_DATA).cast(),
                 )
-            };
+            })
+            .unwrap_or(0);
             if ok == 0 {
                 return false;
             }
@@ -1700,46 +1737,86 @@ impl CharsetStore {
                     Some(e) => (e.sampled, e.kind, e.encoding.clone(), e.eol),
                     None => {
                         drop(cache);
-                        let raw = match fs::read(p) {
-                            Ok(raw) => raw,
-                            Err(_) => {
-                                complete = false;
-                                continue;
-                            }
+                        // Reuse our own warm snapshot cache when it already holds the exact
+                        // `(len, mtime)` under default zero-config policy, avoiding redundant
+                        // disk reads and Defender scans on freshly committed siblings.
+                        let snap_vote = {
+                            let snap_key = normalize_path_key(p);
+                            let scache = self.cache.lock();
+                            scache.get(&snap_key).and_then(|s| {
+                                if s.stamp.size == *len
+                                    && s.stamp.mtime_ns == *mtime
+                                    && s.config_hint.source.is_none()
+                                    && !s.config_hint.prefer_source
+                                    && !s.config_hint.force
+                                {
+                                    let sampled = !matches!(s.verdict.kind, FileKind::Binary | FileKind::Unknown);
+                                    Some((sampled, s.verdict.kind, s.verdict.encoding.clone(), s.eol))
+                                } else {
+                                    None
+                                }
+                            })
                         };
-                        self.sibling_file_reads.fetch_add(1, Ordering::Relaxed);
-                        let v = classify_bytes(&raw, None, false);
-                        if v.kind == FileKind::Binary || v.kind == FileKind::Unknown {
+                        if let Some((sampled, kind, enc, eol)) = snap_vote {
                             let entry = SiblingFileEntry {
                                 len: *len,
                                 mtime_ns: *mtime,
-                                sampled: false,
-                                kind: v.kind,
-                                encoding: v.encoding.clone(),
-                                eol: LineEndingKind::NONE,
+                                sampled,
+                                kind,
+                                encoding: enc.clone(),
+                                eol: if sampled { eol } else { LineEndingKind::NONE },
                             };
                             let mut cache = self.sibling_file_cache.lock();
                             if cache.len() >= 4096 {
                                 cache.clear();
                             }
                             cache.insert(file_key, entry);
-                            continue;
+                            if !sampled {
+                                continue;
+                            }
+                            (true, kind, enc, eol)
+                        } else {
+                            let raw = match fs::read(p) {
+                                Ok(raw) => raw,
+                                Err(_) => {
+                                    complete = false;
+                                    continue;
+                                }
+                            };
+                            self.sibling_file_reads.fetch_add(1, Ordering::Relaxed);
+                            let v = classify_bytes(&raw, None, false);
+                            if v.kind == FileKind::Binary || v.kind == FileKind::Unknown {
+                                let entry = SiblingFileEntry {
+                                    len: *len,
+                                    mtime_ns: *mtime,
+                                    sampled: false,
+                                    kind: v.kind,
+                                    encoding: v.encoding.clone(),
+                                    eol: LineEndingKind::NONE,
+                                };
+                                let mut cache = self.sibling_file_cache.lock();
+                                if cache.len() >= 4096 {
+                                    cache.clear();
+                                }
+                                cache.insert(file_key, entry);
+                                continue;
+                            }
+                            let eol = detect_line_ending(&raw, &v.encoding);
+                            let entry = SiblingFileEntry {
+                                len: *len,
+                                mtime_ns: *mtime,
+                                sampled: true,
+                                kind: v.kind,
+                                encoding: v.encoding.clone(),
+                                eol,
+                            };
+                            let mut cache = self.sibling_file_cache.lock();
+                            if cache.len() >= 4096 {
+                                cache.clear();
+                            }
+                            cache.insert(file_key, entry);
+                            (true, v.kind, v.encoding, eol)
                         }
-                        let eol = detect_line_ending(&raw, &v.encoding);
-                        let entry = SiblingFileEntry {
-                            len: *len,
-                            mtime_ns: *mtime,
-                            sampled: true,
-                            kind: v.kind,
-                            encoding: v.encoding.clone(),
-                            eol,
-                        };
-                        let mut cache = self.sibling_file_cache.lock();
-                        if cache.len() >= 4096 {
-                            cache.clear();
-                        }
-                        cache.insert(file_key, entry);
-                        (true, v.kind, v.encoding, eol)
                     }
                 };
                 if !vote.0 {
@@ -3347,7 +3424,6 @@ fn open_writable_regular_fenced_status(
     abs_path: &Path,
     deny_write_share: bool,
 ) -> Result<(fs::File, FileStamp, Option<FileIdentity>, bool), String> {
-    use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::FromRawHandle;
     use windows_sys::Win32::Foundation::{
         GetLastError, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION,
@@ -3360,29 +3436,43 @@ fn open_writable_regular_fenced_status(
         FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
 
-    let wide: Vec<u16> = abs_path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
     let mut write_exclusive = deny_write_share;
-    let share_primary = if deny_write_share {
-        FILE_SHARE_READ | FILE_SHARE_DELETE
-    } else {
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
-    };
-    let mut handle = unsafe {
-        CreateFileW(
-            wide.as_ptr(),
-            FILE_GENERIC_READ,
-            share_primary,
-            std::ptr::null(),
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-            std::ptr::null_mut(),
-        )
-    };
-    if (handle == INVALID_HANDLE_VALUE || handle.is_null()) && deny_write_share {
-        let err = unsafe { GetLastError() };
-        if err == ERROR_SHARING_VIOLATION {
+    let mut handle = INVALID_HANDLE_VALUE;
+    let mut last_err: u32 = 0;
+
+    let open_ok = with_windows_wide_path(abs_path, |wide| {
+        if deny_write_share {
+            let h = unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    FILE_GENERIC_READ,
+                    FILE_SHARE_READ | FILE_SHARE_DELETE,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                    std::ptr::null_mut(),
+                )
+            };
+            if h != INVALID_HANDLE_VALUE && !h.is_null() {
+                handle = h;
+                return;
+            }
+            let err = unsafe { GetLastError() };
+            last_err = err;
+            if err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND {
+                return;
+            }
+            if err != ERROR_SHARING_VIOLATION && !is_windows_transient_code(err) {
+                return;
+            }
             write_exclusive = false;
-            handle = unsafe {
+        }
+        // Full-sharing open with bounded retry on transient Windows sharing/delete-pending errors.
+        for &delay in &[0u64, 2, 5, 10, 20] {
+            if delay > 0 {
+                std::thread::sleep(Duration::from_millis(delay));
+            }
+            let h = unsafe {
                 CreateFileW(
                     wide.as_ptr(),
                     FILE_GENERIC_READ,
@@ -3393,15 +3483,26 @@ fn open_writable_regular_fenced_status(
                     std::ptr::null_mut(),
                 )
             };
+            if h != INVALID_HANDLE_VALUE && !h.is_null() {
+                handle = h;
+                return;
+            }
+            let err = unsafe { GetLastError() };
+            last_err = err;
+            if !is_windows_transient_code(err) {
+                return;
+            }
         }
+    });
+    if open_ok.is_none() {
+        return Err(format!("[READ_FAILED; not_applied] Invalid path containing NUL: {}", abs_path.display()));
     }
     if handle == INVALID_HANDLE_VALUE || handle.is_null() {
-        let err = unsafe { GetLastError() };
-        if err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND {
+        if last_err == ERROR_FILE_NOT_FOUND || last_err == ERROR_PATH_NOT_FOUND {
             return Err(format!("[NOT_FOUND; not_applied] File not found: {}", abs_path.display()));
         }
         let _ = assert_writable_regular_target(abs_path)?;
-        let os_err = std::io::Error::from_raw_os_error(err as i32);
+        let os_err = std::io::Error::from_raw_os_error(last_err as i32);
         return Err(format!("[READ_FAILED; not_applied] Cannot open {}: {os_err}", abs_path.display()));
     }
     let file = unsafe { fs::File::from_raw_handle(handle as _) };
@@ -3820,10 +3921,6 @@ impl AdsGuard {
         drop(self.del_handle.take());
         std::mem::take(&mut self.path)
     }
-
-    pub(crate) fn has_del_handle(&self) -> bool {
-        self.del_handle.is_some()
-    }
 }
 
 /// Create the strict late-ADS recovery hardlink next to `abs_path`, confirm `old_pinned`
@@ -3835,7 +3932,6 @@ pub(crate) fn create_ads_guard_for_pinned(
     old_pinned: &fs::File,
     expected_identity: Option<FileIdentity>,
 ) -> Result<AdsGuard, String> {
-    use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::FromRawHandle;
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -3863,31 +3959,9 @@ pub(crate) fn create_ads_guard_for_pinned(
             abs_path.display()
         ));
     }
-    let mut stack = [0u16; 512];
-    let mut heap: Vec<u16> = Vec::new();
-    let mut len = 0usize;
-    for u in guard.as_os_str().encode_wide() {
-        if heap.is_empty() && len + 1 < stack.len() {
-            stack[len] = u;
-            len += 1;
-        } else {
-            if heap.is_empty() {
-                heap.extend_from_slice(&stack[..len]);
-            }
-            heap.push(u);
-            len += 1;
-        }
-    }
-    let ptr = if heap.is_empty() {
-        stack[len] = 0;
-        stack.as_ptr()
-    } else {
-        heap.push(0);
-        heap.as_ptr()
-    };
-    let h = unsafe {
+    let h = with_windows_wide_path(&guard, |wide| unsafe {
         CreateFileW(
-            ptr,
+            wide.as_ptr(),
             DELETE | FILE_READ_ATTRIBUTES,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             std::ptr::null(),
@@ -3895,7 +3969,8 @@ pub(crate) fn create_ads_guard_for_pinned(
             FILE_FLAG_OPEN_REPARSE_POINT,
             std::ptr::null_mut(),
         )
-    };
+    })
+    .unwrap_or(INVALID_HANDLE_VALUE);
     let del_handle = if h != INVALID_HANDLE_VALUE && !h.is_null() {
         let f = unsafe { fs::File::from_raw_handle(h as _) };
         if let (Some(cur_id), Some(dh_id)) = (cur, file_identity_for_file(&f)) {
@@ -3993,20 +4068,15 @@ pub(crate) fn finalize_staged_replace_with_pinned(
         })?;
         #[cfg(not(windows))]
         let _old_pinned = verify_before_replace_pinned(abs_path, previous, identity)?;
-        // Retain the verified source through rename. Strict mode also preserves a recovery link.
+        // Retain the verified source through rename. Strict mode also preserves a recovery link
+        // with a pre-opened DELETE handle so post-rename cleanup uses FileDispositionInfoEx.
         #[cfg(windows)]
-        let ads_guard_path: Option<PathBuf> = if old_pinned.is_some()
-            && named_streams_possible
-            && (stage.strict_durability || late_ads_rescue_enabled())
-        {
-            let dir = abs_path.parent().unwrap_or_else(|| Path::new("."));
-            let base = abs_path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
-            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let guard = dir.join(format!(".{base}.enpin.adsguard.{}.{seq}.tmp", std::process::id()));
-            fs::hard_link(abs_path, &guard).map_err(|e| format!(
-                "[WRITE_FAILED; not_applied] Cannot preserve source for stream recovery: {e}"
-            ))?;
-            Some(guard)
+        let ads_guard: Option<AdsGuard> = if let Some(ref old_file) = old_pinned {
+            if named_streams_possible && (stage.strict_durability || late_ads_rescue_enabled()) {
+                Some(create_ads_guard_for_pinned(abs_path, old_file, identity)?)
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -4037,7 +4107,8 @@ pub(crate) fn finalize_staged_replace_with_pinned(
                     if post_streams != Some(false) {
                         drop(old_file);
                         drop(stage);
-                        let rescued_note = if let Some(ref gp) = ads_guard_path {
+                        let rescued_note = if let Some(g) = ads_guard {
+                            let gp = g.preserve();
                             format!(" Preserved original object with late stream(s) at {}.", gp.display())
                         } else {
                             String::new()
@@ -4049,8 +4120,8 @@ pub(crate) fn finalize_staged_replace_with_pinned(
                     }
                     let cleanup = spawn_stage_task(move || {
                         crate::phase::scope("stage:drop_old", || drop(old_file));
-                        if let Some(gp) = ads_guard_path {
-                            let _ = fs::remove_file(&gp);
+                        if let Some(g) = ads_guard {
+                            g.remove();
                         }
                     });
                     return Ok(CommittedStage {
@@ -4074,14 +4145,14 @@ pub(crate) fn finalize_staged_replace_with_pinned(
                 #[cfg(windows)]
                 {
                     drop(old_pinned);
-                    if let Some(gp) = ads_guard_path {
-                        let _ = fs::remove_file(&gp);
+                    if let Some(g) = ads_guard {
+                        g.remove();
                     }
                     // If a non-NTFS filesystem rejected POSIX replace over an open source handle,
                     // retry once without holding the source handle open. On a stream-free volume
                     // strict mode may also unpin safely: there is no late-ADS window to audit.
                     if pin_source
-                        && e.kind() == std::io::ErrorKind::PermissionDenied
+                        && (e.kind() == std::io::ErrorKind::PermissionDenied || is_windows_transient_io_err(&e))
                         && ((!stage.strict_durability && !late_ads_rescue_enabled()) || !named_streams_possible)
                     {
                         pin_source = false;
@@ -4090,10 +4161,12 @@ pub(crate) fn finalize_staged_replace_with_pinned(
                     }
                 }
                 use std::io::ErrorKind;
-                let transient = matches!(
-                    e.kind(),
-                    ErrorKind::PermissionDenied | ErrorKind::AlreadyExists
-                );
+                #[cfg(windows)]
+                let win_transient = is_windows_transient_io_err(&e);
+                #[cfg(not(windows))]
+                let win_transient = false;
+                let transient = win_transient
+                    || matches!(e.kind(), ErrorKind::PermissionDenied | ErrorKind::AlreadyExists);
                 last_err = Some(e);
                 if !transient {
                     break;
@@ -4210,26 +4283,20 @@ fn finalize_pre_guarded_replace(
                     abs_path.display()
                 ));
             }
-            let (keep_old_on_main, cleanup) = match ads_guard {
-                Some(g) if g.has_del_handle() => {
-                    // Overlap `drop(old_pinned)` on the main thread (after Gate-2 read) with
-                    // handle-based deletion of `ads_guard` on the I/O worker.
-                    (Some(old_pinned), Some(spawn_stage_task(move || g.remove())))
+            // Overlap closing the already-audited unlinked source handle and removing any ADS guard
+            // on the I/O worker concurrently with Gate 2 read-back and writer close; Gate 2 joins
+            // synchronously before returning.
+            let cleanup = spawn_stage_task(move || {
+                crate::phase::scope("stage:drop_old", || drop(old_pinned));
+                if let Some(g) = ads_guard {
+                    g.remove();
                 }
-                Some(g) => (
-                    None,
-                    Some(spawn_stage_task(move || {
-                        crate::phase::scope("stage:drop_old", || drop(old_pinned));
-                        g.remove();
-                    })),
-                ),
-                None => (Some(old_pinned), None),
-            };
+            });
             Ok(CommittedStage {
                 identity: staged_id,
                 writer: Some(stage),
-                old_pinned: keep_old_on_main,
-                deferred_cleanup: cleanup,
+                old_pinned: None,
+                deferred_cleanup: Some(cleanup),
             })
         }
         Err(_) => {
@@ -4397,6 +4464,73 @@ fn verify_written_bytes_and_identity(
     Ok((stamp, id))
 }
 
+/// Open `abs_path` for path-based Gate 2 verification, retrying ONLY transient Windows OS
+/// sharing/access errors (e.g. AV scanner or indexer briefly holding the renamed target).
+/// Never retries `NotFound` or masks content/identity mismatches.
+fn open_for_gate2_verify(abs_path: &Path) -> std::io::Result<fs::File> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::FromRawHandle;
+        use windows_sys::Win32::Foundation::{GetLastError, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_READ, FILE_SHARE_DELETE,
+            FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        };
+        let mut last_err = 0u32;
+        for &delay in &[0u64, 4, 8, 16, 32, 64] {
+            if delay > 0 {
+                std::thread::sleep(Duration::from_millis(delay));
+            }
+            let Some(h) = with_windows_wide_path(abs_path, |wide| unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    FILE_GENERIC_READ,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS,
+                    std::ptr::null_mut(),
+                )
+            }) else {
+                return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+            };
+            if h != INVALID_HANDLE_VALUE && !h.is_null() {
+                return Ok(unsafe { fs::File::from_raw_handle(h as _) });
+            }
+            last_err = unsafe { GetLastError() };
+            if !is_windows_transient_code(last_err) {
+                break;
+            }
+        }
+        Err(std::io::Error::from_raw_os_error(last_err as i32))
+    }
+    #[cfg(not(windows))]
+    {
+        fs::File::open(abs_path)
+    }
+}
+
+/// Gate 2 stream check on the committed writer handle: provably stream-free volumes (FAT/exFAT)
+/// pass cleanly (matching `require_plain_streams`), while stream-capable volumes retry only
+/// transient `None` (incomplete/filter-busy) responses and immediately fail on `Some(true)`.
+#[cfg(windows)]
+fn verify_committed_writer_streams(file: &fs::File, observed: FileIdentity) -> bool {
+    if !volume_may_have_named_streams_cached(file, Some(observed)) {
+        return true;
+    }
+    for &delay in &[0u64, 2, 5, 10] {
+        if delay > 0 {
+            std::thread::sleep(Duration::from_millis(delay));
+        }
+        match check_named_stream_warning::observe(file) {
+            Some(false) => return true,
+            Some(true) => return false,
+            None => {}
+        }
+    }
+    false
+}
+
 fn verify_written_bytes_identity_and_usn(
     abs_path: &Path,
     expected: &[u8],
@@ -4412,8 +4546,8 @@ fn verify_written_bytes_identity_and_usn(
         };
         // 1. While the exclusive writer handle (`FILE_SHARE_READ`) blocks all external writes and
         //    deletes, prove from the handle itself (zero `CreateFileW`, zero AV scan):
-        //    (a) live OS identity == staged_id, nlink == 1, size == expected.len();
-        //    (b) zero additional named ADS streams;
+        //    (a) live OS identity matches staged_id, nlink == 1, size == expected.len();
+        //    (b) zero additional named ADS streams on stream-capable volumes;
         //    (c) exact byte-for-byte read-back through the handle with +1 trailing-byte guard.
         let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
         if unsafe { GetFileInformationByHandle(writer.file.as_raw_handle() as _, &mut info) } == 0 {
@@ -4428,7 +4562,15 @@ fn verify_written_bytes_identity_and_usn(
             ino: ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64),
             nlink: info.nNumberOfLinks as u64,
         };
-        if staged_id.is_some() && staged_id != Some(observed) {
+        let named_streams_possible = volume_may_have_named_streams_cached(&writer.file, Some(observed));
+        let id_ok = match staged_id {
+            None => true,
+            Some(expected_id) if named_streams_possible => expected_id == observed,
+            // On FAT/FAT32/exFAT, renaming the same open handle can update its synthesized
+            // directory-slot file index; volume serial and link count remain invariant.
+            Some(expected_id) => expected_id.dev == observed.dev && observed.nlink == 1,
+        };
+        if !id_ok {
             return Err(format!(
                 "[WRITE_VERIFY_FAILED; uncertain] Target identity changed after rename: {}",
                 abs_path.display()
@@ -4441,7 +4583,7 @@ fn verify_written_bytes_identity_and_usn(
                 abs_path.display()
             ));
         }
-        if check_named_stream_warning::observe(&writer.file) != Some(false) {
+        if !verify_committed_writer_streams(&writer.file, observed) {
             return Err(format!(
                 "[WRITE_VERIFY_FAILED; uncertain] Gate 2 stream check failed on {}",
                 abs_path.display()
@@ -4458,16 +4600,17 @@ fn verify_written_bytes_identity_and_usn(
             let max_read = expected.len() + 1;
             let mut total = 0usize;
             while total < max_read {
-                let n = writer.file.read(&mut stack_buf[total..max_read]).map_err(|e| {
-                    format!(
-                        "[WRITE_VERIFY_FAILED; uncertain] Gate 2 failed reading {}: {e}",
-                        abs_path.display()
-                    )
-                })?;
-                if n == 0 {
-                    break;
+                match writer.file.read(&mut stack_buf[total..max_read]) {
+                    Ok(0) => break,
+                    Ok(n) => total += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        return Err(format!(
+                            "[WRITE_VERIFY_FAILED; uncertain] Gate 2 failed reading {}: {e}",
+                            abs_path.display()
+                        ));
+                    }
                 }
-                total += n;
             }
             if total != expected.len() || &stack_buf[..total] != expected {
                 return Err(format!(
@@ -4513,7 +4656,7 @@ fn verify_written_bytes_identity_and_usn(
         return Ok((stamp, Some(observed), None));
     }
 
-    let mut f = fs::File::open(abs_path).map_err(|e| {
+    let mut f = open_for_gate2_verify(abs_path).map_err(|e| {
         format!(
             "[WRITE_VERIFY_FAILED; uncertain] Gate 2 cannot re-read {}: {e}",
             abs_path.display()
@@ -4548,11 +4691,8 @@ fn verify_written_bytes_identity_and_usn(
     if staged_id.is_some() && staged_id != observed {
         return Err(format!("[WRITE_VERIFY_FAILED; uncertain] Target identity changed after rename: {}", abs_path.display()));
     }
-    #[cfg(windows)]
-    let usn = read_ntfs_usn(&f);
-    #[cfg(not(windows))]
-    let usn = None;
-    Ok((stamp, observed, usn))
+    // Shared reopen did not exclude external writers; leave USN None so the next read upgrades cleanly.
+    Ok((stamp, observed, None))
 }
 
 pub fn strip_bom_len_from_raw(raw: &[u8], norm_enc: &str) -> usize {
@@ -4587,6 +4727,65 @@ mod tests {
         assert!(err.contains("uncertain"));
         assert_eq!(fs::read(&path).unwrap(), b"abcdef");
         fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn gate_two_fallback_retries_transient_sharing_violation_and_still_rejects_mismatch() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transient_gate2.c");
+        fs::write(&path, b"int verified = 42;\r\n").unwrap();
+        let id = file_identity_for_path(&path).unwrap();
+
+        // Hold an exclusive handle (share_mode = 0) briefly to simulate AV/indexer contention
+        // causing ERROR_SHARING_VIOLATION (os error 32) on Gate 2 path reopen.
+        let excl = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            drop(excl);
+        });
+        let detached = CommittedStage {
+            identity: Some(id),
+            writer: None,
+            old_pinned: None,
+            deferred_cleanup: None,
+        };
+        let (_, verified_id) =
+            verify_written_bytes_and_identity(&path, b"int verified = 42;\r\n", detached).unwrap();
+        releaser.join().unwrap();
+        assert_eq!(verified_id, Some(id));
+
+        // Genuine 1-byte content mismatch MUST NEVER be masked or retried into success.
+        let detached_mismatch = CommittedStage {
+            identity: Some(id),
+            writer: None,
+            old_pinned: None,
+            deferred_cleanup: None,
+        };
+        let err = verify_written_bytes_and_identity(&path, b"int verified = 99;\r\n", detached_mismatch)
+            .unwrap_err();
+        assert!(err.starts_with("[WRITE_VERIFY_FAILED; uncertain]"), "{err}");
+        assert_eq!(fs::read(&path).unwrap(), b"int verified = 42;\r\n");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn gate_two_committed_writer_rejects_late_ads_attached_after_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("late_writer_ads.c");
+        let committed = replace_with_identity(&path, b"int x = 1;\n", None, None).unwrap();
+        // Even while writer holds FILE_SHARE_READ on ::$DATA, NTFS allows creating a named ADS.
+        // Gate 2 stream verification must detect it and fail closed with WRITE_VERIFY_FAILED.
+        fs::write(format!("{}:injected:$DATA", path.display()), b"extra").unwrap();
+        let err = verify_written_bytes_and_identity(&path, b"int x = 1;\n", committed).unwrap_err();
+        assert!(err.starts_with("[WRITE_VERIFY_FAILED; uncertain]"), "{err}");
+        assert_eq!(fs::read(&path).unwrap(), b"int x = 1;\n");
     }
 
     #[test]

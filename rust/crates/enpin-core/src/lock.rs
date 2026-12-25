@@ -3,7 +3,8 @@
 //! - Uses the exact same `<lockRoot>/<sha256(canonicalKey)[..32]>.lock` path as Node `src/file-lock.ts`.
 //! - Derives lock-root user identity from OS APIs (`GetUserNameW` / `geteuid`+`getpwuid_r`) instead of spoofable env vars.
 //! - Uses `OpenOptions::create_new(true)` (`O_CREAT | O_EXCL` / `CREATE_NEW`) for atomic claim.
-//! - Pins single-file identities and closes batch descriptors before entering the critical section.
+//! - Pins single-file identities (and bounded small Windows batches <= 64 keys with fresh tokens)
+//!   to avoid redundant reopen AV scans, closing large batch descriptors before entering the critical section.
 //! - Verifies exact 64-bit OS `FileIdentity` `(dev, ino)` AND exact owner bytes before unlinking on release.
 
 use parking_lot::Mutex;
@@ -88,8 +89,112 @@ pub fn file_identity_for_path(path: &Path) -> Option<FileIdentity> {
 }
 
 #[cfg(windows)]
-pub fn file_identity_for_path(path: &Path) -> Option<FileIdentity> {
+pub(crate) fn is_windows_transient_code(code: u32) -> bool {
+    // ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32),
+    // ERROR_LOCK_VIOLATION (33), ERROR_DELETE_PENDING (303).
+    matches!(code, 5 | 32 | 33 | 303)
+}
+
+#[cfg(windows)]
+pub(crate) fn is_windows_transient_io_err(err: &std::io::Error) -> bool {
+    err.raw_os_error()
+        .is_some_and(|code| is_windows_transient_code(code as u32))
+}
+
+/// Encode a Windows path as a NUL-terminated UTF-16 slice using a stack buffer for ordinary paths,
+/// automatically promoting long paths (>= 248 UTF-16 code units) to verbatim `\\?\` / `\\?\UNC\`
+/// form so Win32 APIs never fail with `ERROR_PATH_NOT_FOUND` on deep worktrees.
+/// Returns `None` if the path contains an embedded NUL code unit.
+#[cfg(windows)]
+pub(crate) fn with_windows_wide_path<R>(path: &Path, f: impl FnOnce(&[u16]) -> R) -> Option<R> {
     use std::os::windows::ffi::OsStrExt;
+
+    let mut stack = [0u16; 512];
+    let mut heap: Vec<u16> = Vec::new();
+    let mut len = 0usize;
+    for u in path.as_os_str().encode_wide() {
+        if u == 0 {
+            return None;
+        }
+        if heap.is_empty() && len + 1 < stack.len() {
+            stack[len] = u;
+            len += 1;
+        } else {
+            if heap.is_empty() {
+                heap.extend_from_slice(&stack[..len]);
+            }
+            heap.push(u);
+            len += 1;
+        }
+    }
+
+    let is_verbatim = if heap.is_empty() {
+        len >= 4
+            && stack[0] == b'\\' as u16
+            && stack[1] == b'\\' as u16
+            && stack[2] == b'?' as u16
+            && stack[3] == b'\\' as u16
+    } else {
+        len >= 4
+            && heap[0] == b'\\' as u16
+            && heap[1] == b'\\' as u16
+            && heap[2] == b'?' as u16
+            && heap[3] == b'\\' as u16
+    };
+
+    if !is_verbatim && len >= 248 {
+        let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        let mut raw: Vec<u16> = Vec::with_capacity(len + 16);
+        for u in abs.as_os_str().encode_wide() {
+            if u == 0 {
+                return None;
+            }
+            raw.push(if u == b'/' as u16 { b'\\' as u16 } else { u });
+        }
+        let already_verbatim = raw.len() >= 4
+            && raw[0] == b'\\' as u16
+            && raw[1] == b'\\' as u16
+            && raw[2] == b'?' as u16
+            && raw[3] == b'\\' as u16;
+        if already_verbatim {
+            raw.push(0);
+            return Some(f(&raw));
+        }
+        let is_unc = raw.len() >= 2 && raw[0] == b'\\' as u16 && raw[1] == b'\\' as u16;
+        let is_drive = raw.len() >= 3
+            && raw[0] < 128
+            && (raw[0] as u8).is_ascii_alphabetic()
+            && raw[1] == b':' as u16
+            && raw[2] == b'\\' as u16;
+        let mut extended = Vec::with_capacity(raw.len() + 9);
+        if is_unc {
+            for b in b"\\\\?\\UNC\\" {
+                extended.push(*b as u16);
+            }
+            extended.extend_from_slice(&raw[2..]);
+        } else if is_drive {
+            for b in b"\\\\?\\" {
+                extended.push(*b as u16);
+            }
+            extended.extend_from_slice(&raw);
+        } else {
+            extended = raw;
+        }
+        extended.push(0);
+        return Some(f(&extended));
+    }
+
+    if heap.is_empty() {
+        stack[len] = 0;
+        Some(f(&stack[..len + 1]))
+    } else {
+        heap.push(0);
+        Some(f(&heap))
+    }
+}
+
+#[cfg(windows)]
+pub fn file_identity_for_path(path: &Path) -> Option<FileIdentity> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
@@ -97,8 +202,7 @@ pub fn file_identity_for_path(path: &Path) -> Option<FileIdentity> {
         FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
 
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-    unsafe {
+    with_windows_wide_path(path, |wide| unsafe {
         let handle = CreateFileW(
             wide.as_ptr(),
             0, // metadata-only query requires zero read/write access rights (skips AV data scans)
@@ -129,7 +233,7 @@ pub fn file_identity_for_path(path: &Path) -> Option<FileIdentity> {
             ino,
             nlink: info.nNumberOfLinks as u64,
         })
-    }
+    })?
 }
 
 /// Query and cache the real physical volume serial for ASCII drive letters `A..=Z`.
@@ -344,11 +448,61 @@ pub fn canonical_lock_path(abs_path: &Path) -> PathBuf {
     crate::phase::scope("lock:canonicalize", || canonical_lock_path_inner(abs_path))
 }
 
+/// Fast Windows canonicalization for an existing file or directory without MountPointManager RPC:
+/// opens with `desired_access = 0` following reparse points (identical to `fs::canonicalize`) and
+/// resolves via `FileNameInfo` when the object resides on a real non-`subst` physical volume.
+#[cfg(windows)]
+fn fast_canonicalize_existing_windows(path: &Path) -> Option<PathBuf> {
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        OPEN_EXISTING,
+    };
+
+    with_windows_wide_path(path, |wide| {
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+            return None;
+        }
+        let file = unsafe { fs::File::from_raw_handle(handle as _) };
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(handle as _, &mut info) } == 0 {
+            return None;
+        }
+        let id = FileIdentity {
+            dev: info.dwVolumeSerialNumber as u64,
+            ino: ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64),
+            nlink: info.nNumberOfLinks as u64,
+        };
+        canonical_path_from_handle_fast(&file, path, Some(id))
+    })?
+}
+
 fn canonical_lock_path_inner(abs_path: &Path) -> PathBuf {
     let normalized = validate_writable_path(abs_path).unwrap_or_else(|_| abs_path.to_path_buf());
     let mut cur = normalized.clone();
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
     loop {
+        #[cfg(windows)]
+        if let Some(real) = fast_canonicalize_existing_windows(&cur) {
+            let mut out = real;
+            for seg in tail.into_iter().rev() {
+                out.push(seg);
+            }
+            return out;
+        }
         if let Ok(real) = fs::canonicalize(&cur) {
             let mut out = strip_windows_verbatim(&real);
             for seg in tail.into_iter().rev() {
@@ -540,29 +694,48 @@ struct HeldKernelMutex {
 }
 
 #[cfg(windows)]
-struct CachedMutexHandle(*mut std::ffi::c_void);
+struct CachedLockMeta {
+    mutex_handle: *mut std::ffi::c_void,
+    claim_path: PathBuf,
+    key_hash32: String,
+    wakeup_event_name: Arc<Vec<u16>>,
+    pinned_owner_bytes: Arc<Vec<u8>>,
+}
 #[cfg(windows)]
-unsafe impl Send for CachedMutexHandle {}
+unsafe impl Send for CachedLockMeta {}
+#[cfg(windows)]
+unsafe impl Sync for CachedLockMeta {}
 
 #[cfg(windows)]
-static KERNEL_MUTEX_CACHE: OnceLock<Mutex<HashMap<String, CachedMutexHandle>>> = OnceLock::new();
+static LOCK_META_CACHE: OnceLock<Mutex<HashMap<(String, String), Arc<CachedLockMeta>>>> = OnceLock::new();
 
 #[cfg(windows)]
-fn acquire_windows_kernel_mutex_with_hashes(
-    root_hash16: &str,
-    key_hash32: &str,
+fn acquire_windows_lock_meta(
+    root: &Path,
+    canonical_key: &str,
     timeout_ms: u64,
-) -> Result<HeldKernelMutex, String> {
+) -> Result<(HeldKernelMutex, Arc<CachedLockMeta>), String> {
     use windows_sys::Win32::Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows_sys::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
 
-    let cache_key = format!("{root_hash16}:{key_hash32}");
-    let cache = KERNEL_MUTEX_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let (h, cached) = {
+    let default_cached = default_cross_process_lock_root_cached();
+    let is_default_root = root == default_cached.0.as_path() || normalize_path_key(root) == default_cached.1;
+    let (root_key_owned, root_hash16_owned);
+    let (root_key, root_hash16): (&str, &str) = if is_default_root {
+        (&default_cached.1, &default_cached.2)
+    } else {
+        root_key_owned = normalize_path_key(root);
+        root_hash16_owned = sha256_hex(&root_key_owned)[..16].to_string();
+        (&root_key_owned, &root_hash16_owned)
+    };
+
+    let cache = LOCK_META_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let (meta, cached) = {
         let mut map = cache.lock();
-        if let Some(entry) = map.get(&cache_key) {
-            (entry.0, true)
+        if let Some(entry) = map.get(&(root_key.to_string(), canonical_key.to_string())) {
+            (Arc::clone(entry), true)
         } else {
+            let key_hash32 = sha256_hex(canonical_key)[..32].to_string();
             let name: Vec<u16> = format!("Local\\pi-charset-lock-v2-{root_hash16}-{key_hash32}")
                 .encode_utf16()
                 .chain(std::iter::once(0))
@@ -571,17 +744,38 @@ fn acquire_windows_kernel_mutex_with_hashes(
             if h.is_null() {
                 return Err(format!("CreateMutexW failed: {}", std::io::Error::last_os_error()));
             }
+            let claim_path = root.join(format!("{key_hash32}.lock"));
+            let wakeup_event_name = Arc::new(wakeup_event_name_for_claim(&claim_path));
+            let (nonce, epoch_ms) = process_owner();
+            let pid = std::process::id();
+            let token_full = sha256_hex(&format!("{pid}:{nonce}:0:{canonical_key}"));
+            let token = &token_full[..24];
+            let pinned_owner_bytes = Arc::new(
+                format!(r#"{{"pid":{pid},"token":"{token}","createdAt":{epoch_ms},"mutex":true}}"#)
+                    .into_bytes(),
+            );
+            let entry = Arc::new(CachedLockMeta {
+                mutex_handle: h,
+                claim_path,
+                key_hash32,
+                wakeup_event_name,
+                pinned_owner_bytes,
+            });
             if map.len() < 2048 {
-                map.insert(cache_key, CachedMutexHandle(h));
-                (h, true)
+                map.insert((root_key.to_string(), canonical_key.to_string()), Arc::clone(&entry));
+                (entry, true)
             } else {
-                (h, false)
+                (entry, false)
             }
         }
     };
+    let h = meta.mutex_handle;
     let wait = unsafe { WaitForSingleObject(h, timeout_ms.min(u32::MAX as u64) as u32) };
     if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
-        return Ok(HeldKernelMutex { handle: h, cached, abandoned: wait == WAIT_ABANDONED });
+        return Ok((
+            HeldKernelMutex { handle: h, cached, abandoned: wait == WAIT_ABANDONED },
+            meta,
+        ));
     }
     if !cached {
         unsafe { CloseHandle(h); }
@@ -645,7 +839,7 @@ struct HeldFileClaim {
     #[cfg(windows)]
     expected_vol_rel_lower: Option<String>,
     #[cfg(windows)]
-    wakeup_event_name: Vec<u16>,
+    wakeup_event_name: Arc<Vec<u16>>,
 }
 
 /// Fast handle-only check proving `pin` is still bound to `expected_vol_rel_lower`, has link count 1,
@@ -730,7 +924,6 @@ impl Drop for HeldFileClaim {
         #[cfg(windows)]
         {
             use std::io::Seek;
-            use std::os::windows::ffi::OsStrExt;
             use std::os::windows::io::{AsRawHandle, FromRawHandle};
             use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
             use windows_sys::Win32::Storage::FileSystem::{
@@ -804,18 +997,35 @@ impl Drop for HeldFileClaim {
                 }
                 drop(pin);
             } else {
-                let wide: Vec<u16> = self.claim_path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-                let handle = unsafe {
-                    CreateFileW(
-                        wide.as_ptr(),
-                        FILE_READ_DATA | FILE_READ_ATTRIBUTES | DELETE,
-                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                        std::ptr::null(),
-                        OPEN_EXISTING,
-                        FILE_FLAG_OPEN_REPARSE_POINT,
-                        std::ptr::null_mut(),
-                    )
-                };
+                // Retry transient Windows sharing/access errors (e.g. AV scanner briefly holding a
+                // batch `.lock` claim) so a batch release never leaks an orphaned `.lock` file.
+                let mut handle = INVALID_HANDLE_VALUE;
+                for &delay in &[0u64, 2, 5, 10, 20, 40] {
+                    if delay > 0 {
+                        std::thread::sleep(Duration::from_millis(delay));
+                    }
+                    let Some(h) = with_windows_wide_path(&self.claim_path, |wide| unsafe {
+                        CreateFileW(
+                            wide.as_ptr(),
+                            FILE_READ_DATA | FILE_READ_ATTRIBUTES | DELETE,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            std::ptr::null(),
+                            OPEN_EXISTING,
+                            FILE_FLAG_OPEN_REPARSE_POINT,
+                            std::ptr::null_mut(),
+                        )
+                    }) else {
+                        break;
+                    };
+                    if h != INVALID_HANDLE_VALUE && !h.is_null() {
+                        handle = h;
+                        break;
+                    }
+                    let err = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+                    if !is_windows_transient_code(err) {
+                        break;
+                    }
+                }
                 if handle != INVALID_HANDLE_VALUE && !handle.is_null() {
                     let mut reopened = unsafe { fs::File::from_raw_handle(handle as _) };
                     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
@@ -925,13 +1135,11 @@ fn canonical_vol_rel_lower(dir: &Path) -> Option<String> {
 /// point, so the caller must fall back to the exact `symlink_metadata` predicate.
 #[cfg(windows)]
 fn lock_root_plain_directory(root: &Path) -> Option<bool> {
-    use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{
         GetFileAttributesW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, INVALID_FILE_ATTRIBUTES,
     };
 
-    let wide: Vec<u16> = root.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-    let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+    let attrs = with_windows_wide_path(root, |wide| unsafe { GetFileAttributesW(wide.as_ptr()) })?;
     if attrs == INVALID_FILE_ATTRIBUTES {
         return None;
     }
@@ -993,7 +1201,6 @@ fn is_abandoned_mutex_claim(bytes: &[u8], self_pid: u32) -> bool {
 #[cfg(windows)]
 fn remove_abandoned_mutex_claim(claim_path: &Path, self_pid: u32) -> bool {
     use std::io::Read;
-    use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::{AsRawHandle, FromRawHandle};
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -1004,8 +1211,7 @@ fn remove_abandoned_mutex_claim(claim_path: &Path, self_pid: u32) -> bool {
         FILE_SHARE_WRITE, FileDispositionInfo, FileDispositionInfoEx, OPEN_EXISTING,
     };
 
-    let wide: Vec<u16> = claim_path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-    let handle = unsafe {
+    let Some(handle) = with_windows_wide_path(claim_path, |wide| unsafe {
         CreateFileW(
             wide.as_ptr(),
             FILE_READ_DATA | FILE_READ_ATTRIBUTES | DELETE,
@@ -1015,6 +1221,8 @@ fn remove_abandoned_mutex_claim(claim_path: &Path, self_pid: u32) -> bool {
             FILE_FLAG_OPEN_REPARSE_POINT,
             std::ptr::null_mut(),
         )
+    }) else {
+        return false;
     };
     if handle == INVALID_HANDLE_VALUE || handle.is_null() {
         return false;
@@ -1067,8 +1275,16 @@ fn acquire_os_lock(
     timeout_ms: u64,
     pin_identity: bool,
 ) -> Result<HeldOsLock, String> {
-    let hash = sha256_hex(canonical_key);
-    let claim_path = root.join(format!("{}.lock", &hash[..32]));
+    acquire_os_lock_inner(root, canonical_key, timeout_ms, pin_identity, pin_identity)
+}
+
+fn acquire_os_lock_inner(
+    root: &Path,
+    canonical_key: &str,
+    timeout_ms: u64,
+    stable_token: bool,
+    pin_handle: bool,
+) -> Result<HeldOsLock, String> {
     // One shared deadline bounds the Windows kernel-mutex wait AND the file-claim retry
     // loop below; computing a fresh deadline per stage could block for up to 2x timeout_ms.
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
@@ -1076,25 +1292,14 @@ fn acquire_os_lock(
     // A mutex cannot exclude legacy or file-only clients that arrive after acquisition.
     // Keep the disk claim for the entire critical section on every backend.
     #[cfg(windows)]
-    let kernel_mutex = {
-        let default_cached = default_cross_process_lock_root_cached();
-        let is_default_root = root == default_cached.0.as_path() || normalize_path_key(root) == default_cached.1;
-        let root_hash16_owned;
-        let root_hash16: &str = if is_default_root {
-            &default_cached.2
-        } else {
-            root_hash16_owned = sha256_hex(&normalize_path_key(root))[..16].to_string();
-            &root_hash16_owned
-        };
+    let (kernel_mutex, abandoned, lock_meta) = {
         // The mutex wait consumes the REMAINING budget of the shared deadline so the
         // file-claim loop below never restarts the clock with a second full timeout.
         let mutex_timeout_ms = deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
-        let m = acquire_windows_kernel_mutex_with_hashes(root_hash16, &hash[..32], mutex_timeout_ms)?;
+        let (m, meta) = acquire_windows_lock_meta(root, canonical_key, mutex_timeout_ms)?;
         let abandoned = m.abandoned;
-        (Some(m), abandoned)
+        (Some(m), abandoned, meta)
     };
-    #[cfg(windows)]
-    let (kernel_mutex, abandoned) = kernel_mutex;
 
     // Guard so if file-claim acquisition fails we always release the kernel mutex cleanly.
     #[cfg(windows)]
@@ -1115,20 +1320,37 @@ fn acquire_os_lock(
     #[cfg(windows)]
     let mut mutex_guard = MutexGuard(kernel_mutex);
 
+    #[cfg(windows)]
+    let (claim_path, key_hash32) = (lock_meta.claim_path.clone(), lock_meta.key_hash32.as_str());
+    #[cfg(not(windows))]
+    let hash = sha256_hex(canonical_key);
+    #[cfg(not(windows))]
+    let claim_path = root.join(format!("{}.lock", &hash[..32]));
+
     let root_vol_rel = ensure_lock_root_cached(root)?;
     #[cfg(windows)]
-    let expected_vol_rel_lower = root_vol_rel.map(|prefix| format!("{prefix}\\{}.lock", &hash[..32]));
+    let expected_vol_rel_lower = root_vol_rel.map(|prefix| format!("{prefix}\\{key_hash32}.lock"));
     #[cfg(not(windows))]
     let _ = root_vol_rel;
-    let (nonce, epoch_ms) = process_owner();
-    let sequence = if pin_identity { 0 } else { CLAIM_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) };
     let pid = std::process::id();
-    let token_full = sha256_hex(&format!("{pid}:{nonce}:{sequence}:{canonical_key}"));
-    let token = &token_full[..24];
     #[cfg(windows)]
-    let owner_bytes = format!(r#"{{"pid":{pid},"token":"{token}","createdAt":{epoch_ms},"mutex":true}}"#).into_bytes();
+    let owner_bytes = if stable_token {
+        lock_meta.pinned_owner_bytes.as_ref().clone()
+    } else {
+        let (nonce, epoch_ms) = process_owner();
+        let sequence = CLAIM_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let token_full = sha256_hex(&format!("{pid}:{nonce}:{sequence}:{canonical_key}"));
+        let token = &token_full[..24];
+        format!(r#"{{"pid":{pid},"token":"{token}","createdAt":{epoch_ms},"mutex":true}}"#).into_bytes()
+    };
     #[cfg(not(windows))]
-    let owner_bytes = format!(r#"{{"pid":{pid},"token":"{token}","createdAt":{epoch_ms}}}"#).into_bytes();
+    let owner_bytes = {
+        let (nonce, epoch_ms) = process_owner();
+        let sequence = if stable_token { 0 } else { CLAIM_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) };
+        let token_full = sha256_hex(&format!("{pid}:{nonce}:{sequence}:{canonical_key}"));
+        let token = &token_full[..24];
+        format!(r#"{{"pid":{pid},"token":"{token}","createdAt":{epoch_ms}}}"#).into_bytes()
+    };
 
     // WAIT_ABANDONED is kernel proof that the previous mutex owner terminated abnormally. A claim tagged
     // "mutex":true is written under that mutex and unlinked before it is released, so it is stale once the
@@ -1138,9 +1360,10 @@ fn acquire_os_lock(
         crate::phase::scope("lock:recover_abandoned_claim", || remove_abandoned_mutex_claim(&claim_path, pid));
     }
 
-    let mut backoff_ms: u64 = 2;
+    let mut backoff_ms: u64 = 1;
+    let mut retry_iter: u64 = 0;
     #[cfg(windows)]
-    let wakeup_event_name = wakeup_event_name_for_claim(&claim_path);
+    let wakeup_event_name = Arc::clone(&lock_meta.wakeup_event_name);
     #[cfg(windows)]
     let mut wait_event: *mut std::ffi::c_void = std::ptr::null_mut();
 
@@ -1167,7 +1390,7 @@ fn acquire_os_lock(
             use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_ATTRIBUTE_TEMPORARY};
 
             open_opts.attributes(FILE_ATTRIBUTE_TEMPORARY);
-            if pin_identity {
+            if pin_handle {
                 // Read the owner and delete by handle when releasing this same claim.
                 open_opts.access_mode(GENERIC_READ | GENERIC_WRITE | DELETE);
             }
@@ -1183,7 +1406,7 @@ fn acquire_os_lock(
                     }
                     return Err(format!("Failed writing lock claim: {e}"));
                 }
-                let pin = pin_identity.then_some(f);
+                let pin = pin_handle.then_some(f);
                 return Ok(HeldOsLock {
                     #[cfg(windows)]
                     kernel_mutex: mutex_guard.0.take(),
@@ -1201,14 +1424,19 @@ fn acquire_os_lock(
             }
             Err(e) => {
                 use std::io::ErrorKind;
-                let retryable = matches!(
-                    e.kind(),
-                    ErrorKind::AlreadyExists | ErrorKind::PermissionDenied
-                );
                 if e.kind() == ErrorKind::NotFound {
-                    let _ = fs::create_dir_all(&root);
+                    if let Some(map) = ENSURED_LOCK_ROOT.get() {
+                        map.lock().remove(root);
+                    }
+                    let _ = fs::create_dir_all(root);
                     continue;
                 }
+                #[cfg(windows)]
+                let win_transient = is_windows_transient_io_err(&e);
+                #[cfg(not(windows))]
+                let win_transient = false;
+                let retryable = win_transient
+                    || matches!(e.kind(), ErrorKind::AlreadyExists | ErrorKind::PermissionDenied);
                 if !retryable {
                     return Err(format!("Lock acquisition failed for {}: {e}", claim_path.display()));
                 }
@@ -1220,7 +1448,9 @@ fn acquire_os_lock(
                     ));
                 }
                 let remaining_ms = deadline.saturating_duration_since(now).as_millis() as u64;
-                let wait_ms = backoff_ms.min(remaining_ms.max(1));
+                let jitter = (pid as u64).wrapping_add(retry_iter) % 3;
+                retry_iter = retry_iter.wrapping_add(1);
+                let wait_ms = backoff_ms.saturating_add(jitter).min(remaining_ms.max(1));
                 #[cfg(windows)]
                 {
                     use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
@@ -1242,7 +1472,7 @@ fn acquire_os_lock(
                 {
                     std::thread::sleep(Duration::from_millis(wait_ms));
                 }
-                backoff_ms = (backoff_ms * 16 / 10).clamp(2, 40);
+                backoff_ms = (backoff_ms * 16 / 10).clamp(1, 32);
             }
         }
     }
@@ -1302,14 +1532,23 @@ where
     }
 
     let timeout = lock_timeout_ms();
+    let stable_token = keys.len() == 1;
+    // On Windows, pin creator handles for bounded batches (<= 64 files) while still assigning
+    // fresh tokens per acquisition; this eliminates synchronous AV scans on lock-file reopen
+    // during release without risking descriptor exhaustion on very large batches.
+    #[cfg(windows)]
+    let pin_handle = keys.len() <= 64;
+    #[cfg(not(windows))]
+    let pin_handle = keys.len() == 1;
     let mut _os_guards = Vec::with_capacity(keys.len());
     for k in &keys {
         _os_guards.push(crate::phase::scope("lock:os_claim", || {
-            acquire_os_lock(
+            acquire_os_lock_inner(
                 &cross_process_lock_root(),
                 k,
                 timeout,
-                keys.len() == 1,
+                stable_token,
+                pin_handle,
             )
         })?);
     }
