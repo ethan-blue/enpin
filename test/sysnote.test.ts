@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -16,6 +16,11 @@ beforeEach(() => {
   clearClassifyCache();
   clearEncodingNotes();
   root = mkdtempSync(join(tmpdir(), "sysnote-"));
+});
+afterEach(() => {
+  if (root) {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 describe("conditional system note injection", () => {
@@ -39,11 +44,14 @@ describe("conditional system note injection", () => {
 
     clearConfigCache();
     const outer = mkdtempSync(join(tmpdir(), "sysnote-outer-"));
-    putConfig(outer, { sourceEncoding: "GBK" });
-    const inner = join(outer, "a", "b");
-    mkdirSync(inner, { recursive: true });
-    expect(await configAppliesTo(inner)).toBe(true);
-    rmSync(outer, { recursive: true, force: true });
+    try {
+      putConfig(outer, { sourceEncoding: "GBK" });
+      const inner = join(outer, "a", "b");
+      mkdirSync(inner, { recursive: true });
+      expect(await configAppliesTo(inner)).toBe(true);
+    } finally {
+      rmSync(outer, { recursive: true, force: true });
+    }
   });
 
   it("ENCODING_NOTE 包含核心约束且长度受控", () => {
