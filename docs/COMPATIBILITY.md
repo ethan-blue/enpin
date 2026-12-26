@@ -53,7 +53,7 @@ Direct MCP output follows Pi's limits: model-visible text is bounded to 20 KiB p
 
 CI (`.github/workflows/ci.yml`) runs `npm run build`, `check:release`, `typecheck`, and the full test suite on `ubuntu-latest` and `windows-latest` with Node 22 and 24 against the lockfile host `1.8.0` (`PI_HOST_VERSION` defaults to `1.8.0`), plus Node 24 jobs that install host `0.84.0` (Ubuntu), `1.4.0` (Ubuntu and Windows), and `1.7.0` (Ubuntu and Windows) with `PI_HOST_VERSION` pinned to each.
 
-Verified locally for this release (v0.3.4, Windows 11 / Node 24.18.0, lockfile host `1.8.0`, `PI_HOST_VERSION=1.8.0`, `ENPIN_REQUIRE_RUST=1`): `cargo test --release --workspace` 246 passed / 0 failed, `npm run build` PASS, `npm run typecheck` PASS, full Vitest suite 1,000 passed / 2 expected fail / 14 skipped across 85 files (5 files skipped), `check-release` PASS.
+Verified locally for this release (v0.3.5, Windows 11 / Node 24.18.0, lockfile host `1.8.0`, `PI_HOST_VERSION=1.8.0`, `ENPIN_REQUIRE_RUST=1`): `cargo test --release --workspace` 297 passed / 0 failed, `npm run build` PASS, `npm run typecheck` PASS, full Vitest suite 1,017 passed / 2 expected fail / 14 skipped across 87 files (5 files skipped), `check-release` PASS.
 
 Historical measurements on the v0.1.x line (counts reflect the suite at that time):
 
